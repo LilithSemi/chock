@@ -1185,8 +1185,6 @@ test "a name nothing holds is stored even when this login may not replace one" {
 }
 
 test "the driver's lock is taken inside the index's, and the two never wait on each other" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
-
     const gpa = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1217,10 +1215,8 @@ test "the driver's lock is taken inside the index's, and the two never wait on e
     try testing.expectEqualStrings("sk-personal-not-a-real-key", personal.token);
 
     comptime {
-        if (builtin.os.tag == .linux) {
-            const linux_driver = @import("linux/secrets.zig");
-            std.debug.assert(!std.mem.eql(u8, index_lock_name, linux_driver.lock_file_name));
-        }
+        const file_driver = @import("file.zig");
+        std.debug.assert(!std.mem.eql(u8, index_lock_name, file_driver.lock_file_name));
     }
 }
 

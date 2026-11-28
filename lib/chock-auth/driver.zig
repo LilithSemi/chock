@@ -6,7 +6,7 @@ const store = @import("store.zig");
 const config = @import("config.zig");
 
 // A comptime if analyses only the branch it takes, so a Linux build never reaches the Keychain and a macOS build never reaches the D-Bus library.
-const file = if (builtin.os.tag == .linux) @import("linux/secrets.zig") else void;
+const file = @import("file.zig");
 const secret_service = if (builtin.os.tag == .linux) @import("linux/secret_service.zig") else void;
 const keychain = if (builtin.os.tag == .macos) @import("darwin/secrets.zig") else void;
 const secretspec = @import("secretspec.zig");
@@ -33,7 +33,6 @@ pub const Driver = struct {
         const self: *Driver = @ptrCast(@alignCast(ptr));
         switch (self.store) {
             .file => {
-                if (builtin.os.tag != .linux) return error.StoreUnreadable;
                 var backing = file.Driver{ .data_dir = self.data_dir };
                 return backing.secrets().get(gpa, io, name, diag);
             },
@@ -67,7 +66,6 @@ pub const Driver = struct {
         const self: *Driver = @ptrCast(@alignCast(ptr));
         switch (self.store) {
             .file => {
-                if (builtin.os.tag != .linux) return error.StoreUnwritable;
                 var backing = file.Driver{ .data_dir = self.data_dir };
                 return backing.secrets().put(gpa, io, name, value, diag);
             },
@@ -94,7 +92,6 @@ pub const Driver = struct {
 const testing = std.testing;
 
 test "the file store reads back what it wrote, through the chooser" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
     const gpa = testing.allocator;
 
     var tmp = testing.tmpDir(.{});
@@ -116,7 +113,6 @@ test "the file store reads back what it wrote, through the chooser" {
 }
 
 test "a name the file store does not hold reads back as nothing" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
     const gpa = testing.allocator;
 
     var tmp = testing.tmpDir(.{});
@@ -151,7 +147,7 @@ test "the secret service store with no environment refuses rather than reaching 
 test "the store this platform does not have is refused and never dispatched" {
     const gpa = testing.allocator;
 
-    const absent: config.CredentialStore = if (builtin.os.tag == .macos) .file else .keychain;
+    const absent: config.CredentialStore = if (builtin.os.tag == .macos) .secret_service else .keychain;
     try testing.expect(!absent.availableHere());
 
     var driver = Driver{ .data_dir = "", .store = absent };

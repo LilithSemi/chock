@@ -8,10 +8,9 @@ chock login --provider openai-compat=http://127.0.0.1:5000/v1 --name local
 printf '%s' "$KEY" | chock login --provider aiand --password-method stdin
 ```
 
-The credential goes to your operating system's own keystore: the secret service
-on Linux, which is what gnome-keyring and kwallet answer, and the Keychain on
-macOS. It is checked against the provider before it is stored, so a mistyped key
-fails at login rather than on your first turn.
+Chock defaults to Secret Service on Linux and Keychain on macOS. It checks the
+credential against the provider before storing it, so a mistyped key fails at
+login.
 
 If `config.zon` already declares the instance name, Chock checks its provider
 kind before it asks for a credential or opens a browser. A conflicting login
@@ -57,9 +56,11 @@ Name the store in `~/.config/chock/config.zon`:
 | Store | What it is | Where |
 |---|---|---|
 | `secret_service` | the freedesktop secret service, over the session bus | Linux, and the default there |
-| `keychain` | the macOS Keychain | macOS, and the only store there |
-| `file` | a file in `~/.local/share/chock`, mode `0600` in a directory `0700` | Linux |
+| `keychain` | the macOS Keychain | macOS, and the default there |
+| `file` | an unencrypted `credentials.zon` file in `~/.local/share/chock` (or `$XDG_DATA_HOME/chock`), mode `0600` in a directory `0700` | Linux and macOS |
 | `secretspec` | [SecretSpec](https://secretspec.dev), asked over its own protocol | every platform |
+
+Select the file store with `.credentials = .{ .store = "file" }`.
 
 Nothing is guessed, and nothing falls back. A keystore can look reachable
 and still be unusable: on a machine with no desktop session the bus is there,
@@ -147,7 +148,7 @@ The same check is made again while the index lock is held, so a login that
 started while another one sat at its prompt is told the name is taken rather
 than writing over what that one stored.
 
-On macOS the lock is also held while the Keychain is written. The Keychain is
+With the `keychain` store, the lock is also held while the Keychain is written. The Keychain is
 never allowed to ask you anything, so it cannot sit waiting: a locked one is
 refused at once, with a message naming what to do about it. Unlock it with
 `security unlock-keychain` and run the login again.

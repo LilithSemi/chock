@@ -1,8 +1,8 @@
-//! The Linux credential driver: a file in the data directory, mode `0600`.
+//! The file credential driver: a file in the data directory, mode `0600`.
 
 const std = @import("std");
-const store = @import("../store.zig");
-const paths = @import("../paths.zig");
+const store = @import("store.zig");
+const paths = @import("paths.zig");
 
 pub const file_name = "credentials.zon";
 

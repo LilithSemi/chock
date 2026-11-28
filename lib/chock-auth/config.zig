@@ -90,16 +90,16 @@ pub const CredentialStore = enum {
     }
 
     pub fn availableHere(self: CredentialStore) bool {
-        if (self == .secretspec) return true;
-        return switch (builtin.os.tag) {
-            .macos => self == .keychain,
-            else => self != .keychain,
+        return switch (self) {
+            .file, .secretspec => true,
+            .keychain => builtin.os.tag == .macos,
+            .secret_service => builtin.os.tag == .linux,
         };
     }
 
     pub fn hereText() []const u8 {
         return switch (builtin.os.tag) {
-            .macos => "keychain or secretspec",
+            .macos => "keychain, file, or secretspec",
             else => "file, secret_service, or secretspec",
         };
     }
@@ -1102,6 +1102,10 @@ test "no two faults of this module read the same" {
 
 test "the credentials block names where a credential is kept" {
     const gpa = testing.allocator;
+
+    var file = try parse(gpa, ".{ .credentials = .{ .store = \"file\" } }", null);
+    defer file.deinit();
+    try testing.expectEqual(CredentialStore.file, file.credential_store);
 
     var named = try parse(gpa, ".{ .credentials = .{ .store = \"secretspec\" } }", null);
     defer named.deinit();
