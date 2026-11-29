@@ -21,8 +21,8 @@
             .hash = "fix-0.3.0-2pqVLBb6VwAhdqOLW-5k2ikVrtYAW0Z-yl8HnsNwZOg0",
         },
         .dbus = .{
-            .url = "git+https://git.lilithsemi.com/LilithSemi/dbus.zig#ac21c343ceee75c0a5ea1793096751ca851abfa1",
-            .hash = "dbus-0.1.0-8F4MwG8vBAC1eyINQZ4xQIwrt9zl9M5D1LgTdzoFlvMl",
+            .url = "git+https://git.lilithsemi.com/LilithSemi/dbus.zig#93d41bf8ff07dc8895a85f7a0ddec31996092fce",
+            .hash = "dbus-0.1.0-8F4MwMFwBAAaaz9m1Wqw7wR7EG9CDLAmHonix5BQXJvF",
         },
         .mirage = .{
             .url = "git+https://git.lilithsemi.com/LilithSemi/mirage#f96e2bd1ff9a159e32cec93dfe665488a2401f2b",

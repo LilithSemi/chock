@@ -7,7 +7,7 @@ const paths = @import("paths.zig");
 const config = @import("config.zig");
 const lock = @import("lock.zig");
 const darwin_status = @import("darwin/status.zig");
-const secret_fault = @import("linux/secret_fault.zig");
+const secret_fault = @import("secret_fault.zig");
 const secretspec_driver = @import("secretspec.zig");
 
 pub const index_file_name = "instances.zon";

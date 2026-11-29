@@ -5,9 +5,9 @@ const builtin = @import("builtin");
 const store = @import("store.zig");
 const config = @import("config.zig");
 
-// A comptime if analyses only the branch it takes, so a Linux build never reaches the Keychain and a macOS build never reaches the D-Bus library.
+// Only compile the drivers that the build can dispatch.
 const file = @import("file.zig");
-const secret_service = if (builtin.os.tag == .linux) @import("linux/secret_service.zig") else void;
+const secret_service = if (config.secret_service_available) @import("secret_service.zig") else void;
 const keychain = if (builtin.os.tag == .macos) @import("darwin/secrets.zig") else void;
 const secretspec = @import("secretspec.zig");
 
@@ -15,7 +15,7 @@ pub const Driver = struct {
     data_dir: []const u8,
     store: config.CredentialStore = .file,
     env: ?*const std.process.Environ.Map = null,
-    last_fault: ?(if (builtin.os.tag == .linux) secret_service.Fault else void) = null,
+    last_fault: ?(if (config.secret_service_available) secret_service.Fault else void) = null,
 
     pub fn secrets(self: *const Driver) store.Secrets {
         return .{ .ptr = @constCast(self), .vtable = &vtable };
@@ -37,7 +37,7 @@ pub const Driver = struct {
                 return backing.secrets().get(gpa, io, name, diag);
             },
             .secret_service => {
-                if (builtin.os.tag != .linux) return error.StoreUnreadable;
+                if (!config.secret_service_available) return error.StoreUnreadable;
                 const env = self.env orelse return error.StoreUnreadable;
                 var backing = secret_service.Driver{ .env = env };
                 defer self.last_fault = backing.last_fault;
@@ -70,7 +70,7 @@ pub const Driver = struct {
                 return backing.secrets().put(gpa, io, name, value, diag);
             },
             .secret_service => {
-                if (builtin.os.tag != .linux) return error.StoreUnwritable;
+                if (!config.secret_service_available) return error.StoreUnwritable;
                 const env = self.env orelse return error.StoreUnwritable;
                 var backing = secret_service.Driver{ .env = env };
                 defer self.last_fault = backing.last_fault;
@@ -130,7 +130,7 @@ test "a name the file store does not hold reads back as nothing" {
 }
 
 test "the secret service store with no environment refuses rather than reaching a bus" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!config.secret_service_available) return error.SkipZigTest;
     const gpa = testing.allocator;
 
     var driver = Driver{ .data_dir = "", .store = .secret_service };
@@ -148,7 +148,7 @@ test "the store this platform does not have is refused and never dispatched" {
     const gpa = testing.allocator;
 
     const absent: config.CredentialStore = if (builtin.os.tag == .macos) .secret_service else .keychain;
-    try testing.expect(!absent.availableHere());
+    if (absent.availableHere()) return error.SkipZigTest;
 
     var driver = Driver{ .data_dir = "", .store = absent };
     try testing.expectError(

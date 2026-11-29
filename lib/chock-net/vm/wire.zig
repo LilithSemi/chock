@@ -196,6 +196,8 @@ const host_only = [_][]const u8{
     "owned_directories",
     "deny_notice",
     "hide_helpers",
+    // The exec context is defined by the host's SELinux policy.
+    "selinux_context",
 };
 
 pub fn requestFor(
@@ -203,7 +205,7 @@ pub fn requestFor(
     config: iface.Config,
     argv: []const []const u8,
 ) std.mem.Allocator.Error!?Request {
-    if (config.containment == .supplied) return null;
+    if (config.containment == .supplied or config.selinux_context != null) return null;
 
     const mounts = try allocator.alloc(Mount, config.mounts.len);
     for (config.mounts, mounts) |from, *into| into.* = switch (from) {
@@ -465,6 +467,13 @@ test "a config a guest cannot be asked for is refused rather than narrowed" {
     try testing.expectEqual(
         @as(?Request, null),
         try requestFor(arena, supplied, &.{"/bin/true"}),
+    );
+
+    var labeled = base;
+    labeled.selinux_context = "system_u:system_r:chock_t:s0";
+    try testing.expectEqual(
+        @as(?Request, null),
+        try requestFor(arena, labeled, &.{"/bin/true"}),
     );
 
     try testing.expect(try requestFor(arena, base, &.{"/bin/true"}) != null);

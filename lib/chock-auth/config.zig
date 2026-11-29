@@ -76,6 +76,12 @@ const FileCredentials = struct {
     store: ?[]const u8 = null,
 };
 
+pub const secret_service_available = switch (builtin.os.tag) {
+    .linux => true,
+    .macos => @hasDecl(@import("dbus"), "stream_client"),
+    else => false,
+};
+
 pub const CredentialStore = enum {
     file,
     secret_service,
@@ -93,13 +99,13 @@ pub const CredentialStore = enum {
         return switch (self) {
             .file, .secretspec => true,
             .keychain => builtin.os.tag == .macos,
-            .secret_service => builtin.os.tag == .linux,
+            .secret_service => secret_service_available,
         };
     }
 
     pub fn hereText() []const u8 {
         return switch (builtin.os.tag) {
-            .macos => "keychain, file, or secretspec",
+            .macos => if (secret_service_available) "keychain, file, secret_service, or secretspec" else "keychain, file, or secretspec",
             else => "file, secret_service, or secretspec",
         };
     }
@@ -1140,6 +1146,7 @@ test "a store this platform does not have is refused when the file is read" {
     var diag: ?Diagnostic = null;
     defer if (diag) |*d| d.deinit(gpa);
 
+    if (builtin.os.tag == .macos and secret_service_available) return error.SkipZigTest;
     const absent = if (builtin.os.tag == .macos) "secret_service" else "keychain";
     const source = ".{ .credentials = .{ .store = \"" ++ absent ++ "\" } }";
 

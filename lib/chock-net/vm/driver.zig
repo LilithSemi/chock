@@ -60,12 +60,14 @@ pub const Guest = struct {
     pub const NotExpressible = enum {
         supplied_cgroup,
         device_tree,
+        selinux_context,
 
         pub fn sentence(self: NotExpressible) []const u8 {
             return switch (self) {
                 .supplied_cgroup => "a cgroup the host opened names a directory of the host's, " ++
                     "and a guest places a call in one of its own",
                 .device_tree => "a host device node is not in a guest",
+                .selinux_context => "an SELinux exec context depends on the host's loaded policy",
             };
         }
     };
@@ -300,6 +302,10 @@ pub const Guest = struct {
             self.fault = .{ .not_expressible = .supplied_cgroup };
             return error.RemoteCannotExpress;
         }
+        if (config.selinux_context != null) {
+            self.fault = .{ .not_expressible = .selinux_context };
+            return error.RemoteCannotExpress;
+        }
         if (set.device_tree != null or set.device_source != null) {
             self.fault = .{ .not_expressible = .device_tree };
             return error.RemoteCannotExpress;
@@ -321,7 +327,7 @@ pub const Guest = struct {
 
         const request = wire.requestFor(arena, moved, argv) catch
             return error.OutOfMemory;
-        // requestFor already handled the two checked cases; reaching here with none means a third was added without a check.
+        // Every config refusal from requestFor is checked above with a specific reason.
         const asked = request orelse {
             self.fault = .{ .not_expressible = .supplied_cgroup };
             return error.RemoteCannotExpress;
@@ -468,6 +474,14 @@ test "a config a guest cannot be asked for never reaches the wire" {
         guest.spawn(testing.allocator, supplied, &.{"/bin/true"}, .{}),
     );
     try testing.expectEqual(Guest.NotExpressible.supplied_cgroup, guest.fault.?.not_expressible);
+
+    var labeled = plain;
+    labeled.selinux_context = "system_u:system_r:chock_t:s0";
+    try testing.expectError(
+        error.RemoteCannotExpress,
+        guest.spawn(testing.allocator, labeled, &.{"/bin/true"}, .{}),
+    );
+    try testing.expectEqual(Guest.NotExpressible.selinux_context, guest.fault.?.not_expressible);
 }
 
 test "a path no share holds is refused before the wire, and names the path" {

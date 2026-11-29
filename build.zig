@@ -901,10 +901,8 @@ pub fn build(b: *std.Build) void {
         }
     }
 
-    // The Linux credential driver can keep a value in the freedesktop secret
-    // service, which is reached over the session bus. Imported for Linux alone,
-    // because the driver that names it is compiled for Linux alone.
-    if (target.result.os.tag == .linux) {
+    // Secret Service talks to a local or forwarded session bus on Unix.
+    if (target.result.os.tag == .linux or target.result.os.tag == .macos) {
         const dbus = b.dependency("dbus", .{ .target = target, .optimize = optimize });
         chock_auth.addImport("dbus", dbus.module("dbus"));
     }

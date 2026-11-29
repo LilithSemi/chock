@@ -1,10 +1,25 @@
-//! A second Linux credential driver, over the freedesktop secret service.
+//! The credential driver for the freedesktop Secret Service.
 
 const std = @import("std");
 const dbus = @import("dbus");
-const store = @import("../store.zig");
+const store = @import("store.zig");
 
-const linux = std.os.linux;
+// Linux also accepts abstract addresses, which the existing transport handles.
+const portable = @import("builtin").os.tag == .macos;
+const Bus = if (portable) dbus.stream_client.Bus else dbus.client.Bus;
+const Loop = if (portable) void else *dbus.event_loop.EventLoop;
+const SignalHandler = if (portable) dbus.stream_client.SignalHandler else void;
+
+fn busEndian(bus: *Bus) std.builtin.Endian {
+    return if (portable) dbus.stream_client.endian else bus.conn.endian;
+}
+
+fn timeoutAfter(io: std.Io, milliseconds: i64) std.Io.Timeout {
+    return .{ .deadline = std.Io.Clock.Timestamp.now(io, .awake).addDuration(.{
+        .raw = .fromNanoseconds(milliseconds * std.time.ns_per_ms),
+        .clock = .awake,
+    }) };
+}
 
 pub const call_deadline_ms: i64 = 5000;
 
@@ -68,7 +83,7 @@ const Resolved = struct {
 fn resolveSessionAddress(
     gpa: std.mem.Allocator,
     env: *const std.process.Environ.Map,
-    uid: linux.uid_t,
+    uid: std.posix.uid_t,
 ) std.mem.Allocator.Error!Resolved {
     if (env.get("DBUS_SESSION_BUS_ADDRESS")) |value| {
         if (try parseFirstUnix(gpa, value)) |resolved| return resolved;
@@ -143,12 +158,42 @@ const Waiter = struct {
 
 fn callAndWait(
     io: std.Io,
-    bus: *dbus.client.Bus,
-    loop: *dbus.event_loop.EventLoop,
+    bus: *Bus,
+    loop: Loop,
     gpa: std.mem.Allocator,
     msg: dbus.Message,
     deadline_ms: i64,
 ) InternalError!Reply {
+    return callAndWaitWithSignal(io, bus, loop, gpa, msg, deadline_ms, null);
+}
+
+fn callAndWaitWithSignal(
+    io: std.Io,
+    bus: *Bus,
+    loop: Loop,
+    gpa: std.mem.Allocator,
+    msg: dbus.Message,
+    deadline_ms: i64,
+    signals: ?SignalHandler,
+) InternalError!Reply {
+    if (portable) {
+        const frame = bus.call(msg, timeoutAfter(io, deadline_ms), signals) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else error.CallFailed;
+        defer frame.deinit(gpa);
+        const reply = frame.message;
+        if (reply.msg_type != .method_return) {
+            if (isLockedErrorName(reply.error_name orelse "")) return error.CollectionLocked;
+            return error.CallFailed;
+        }
+        const body = try gpa.dupe(u8, reply.body);
+        errdefer gpa.free(body);
+        return .{
+            .body = body,
+            .signature = try gpa.dupe(u8, reply.body_signature orelse ""),
+            .endian = reply.endian,
+        };
+    }
+
     var waiter = Waiter{ .gpa = gpa };
     _ = bus.call(msg, Waiter.onReply, &waiter) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -176,49 +221,63 @@ fn callAndWait(
 }
 
 const Opened = struct {
-    loop: *dbus.event_loop.EventLoop,
-    bus: *dbus.client.Bus,
+    loop: Loop,
+    bus: *Bus,
     session_path: []u8,
 
     fn deinit(self: *Opened, gpa: std.mem.Allocator) void {
         gpa.free(self.session_path);
-        self.bus.deinit();
-        self.loop.deinit();
-        gpa.destroy(self.loop);
+        closeBus(gpa, self.bus, self.loop);
     }
 };
 
-fn open(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) InternalError!Opened {
+fn closeBus(gpa: std.mem.Allocator, bus: *Bus, loop: Loop) void {
+    bus.deinit();
+    if (portable) {
+        gpa.destroy(bus);
+    } else {
+        loop.deinit();
+        gpa.destroy(loop);
+    }
+}
+
+fn openBus(gpa: std.mem.Allocator, io: std.Io, resolved: Resolved, uid: std.posix.uid_t) !struct { bus: *Bus, loop: Loop } {
+    if (portable) {
+        if (resolved.abstract) return error.AddressFamilyUnsupported;
+        const bus = try gpa.create(Bus);
+        errdefer gpa.destroy(bus);
+        bus.* = try Bus.connect(gpa, io, try std.Io.net.UnixAddress.init(resolved.path), uid, timeoutAfter(io, call_deadline_ms));
+        return .{ .bus = bus, .loop = {} };
+    }
+
     const loop = try gpa.create(dbus.event_loop.EventLoop);
     errdefer gpa.destroy(loop);
-    loop.* = dbus.event_loop.EventLoop.init(gpa) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.NoSessionBus,
-    };
+    loop.* = try dbus.event_loop.EventLoop.init(gpa);
     errdefer loop.deinit();
+    return .{ .bus = try Bus.connectUnix(gpa, loop, io, resolved.path, resolved.abstract, uid), .loop = loop };
+}
 
-    const uid = linux.getuid();
+fn open(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) InternalError!Opened {
+    const uid = std.posix.system.getuid();
     var resolved = try resolveSessionAddress(gpa, env, uid);
     defer resolved.deinit(gpa);
 
-    const bus = dbus.client.Bus.connectUnix(gpa, loop, io, resolved.path, resolved.abstract, uid) catch |err| {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        return error.NoSessionBus;
-    };
-    errdefer bus.deinit();
+    const connection = openBus(gpa, io, resolved, uid) catch |err|
+        return if (err == error.OutOfMemory) error.OutOfMemory else error.NoSessionBus;
+    errdefer closeBus(gpa, connection.bus, connection.loop);
 
-    const session_path = openSecretSession(gpa, io, bus, loop) catch |err| switch (err) {
+    const session_path = openSecretSession(gpa, io, connection.bus, connection.loop) catch |err| switch (err) {
         error.CallFailed => return error.ServiceUnavailable,
         else => |e| return e,
     };
 
-    return .{ .loop = loop, .bus = bus, .session_path = session_path };
+    return .{ .loop = connection.loop, .bus = connection.bus, .session_path = session_path };
 }
 
-fn openSecretSession(gpa: std.mem.Allocator, io: std.Io, bus: *dbus.client.Bus, loop: *dbus.event_loop.EventLoop) InternalError![]u8 {
+fn openSecretSession(gpa: std.mem.Allocator, io: std.Io, bus: *Bus, loop: Loop) InternalError![]u8 {
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(gpa);
-    var w = dbus.Writer.init(gpa, &body, bus.conn.endian);
+    var w = dbus.Writer.init(gpa, &body, busEndian(bus));
     try w.string(plain_algorithm);
     try w.beginVariant("s");
     try w.string("");
@@ -252,13 +311,13 @@ const SearchResult = union(enum) {
 fn searchItem(
     gpa: std.mem.Allocator,
     io: std.Io,
-    bus: *dbus.client.Bus,
-    loop: *dbus.event_loop.EventLoop,
+    bus: *Bus,
+    loop: Loop,
     name: []const u8,
 ) InternalError!SearchResult {
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(gpa);
-    var w = dbus.Writer.init(gpa, &body, bus.conn.endian);
+    var w = dbus.Writer.init(gpa, &body, busEndian(bus));
     try writeAttributes(&w, name);
 
     const msg = dbus.Message{
@@ -299,14 +358,14 @@ fn writeAttributes(w: *dbus.Writer, name: []const u8) dbus.Writer.Error!void {
 fn getSecret(
     gpa: std.mem.Allocator,
     io: std.Io,
-    bus: *dbus.client.Bus,
-    loop: *dbus.event_loop.EventLoop,
+    bus: *Bus,
+    loop: Loop,
     item_path: []const u8,
     session_path: []const u8,
 ) InternalError![]u8 {
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(gpa);
-    var w = dbus.Writer.init(gpa, &body, bus.conn.endian);
+    var w = dbus.Writer.init(gpa, &body, busEndian(bus));
     try w.objectPath(session_path);
 
     const msg = dbus.Message{
@@ -363,8 +422,8 @@ fn writeSecret(
 fn createItem(
     gpa: std.mem.Allocator,
     io: std.Io,
-    bus: *dbus.client.Bus,
-    loop: *dbus.event_loop.EventLoop,
+    bus: *Bus,
+    loop: Loop,
     session_path: []const u8,
     name: []const u8,
     value: []const u8,
@@ -377,7 +436,7 @@ fn createItem(
         std.crypto.secureZero(u8, body.items);
         body.deinit(gpa);
     }
-    var w = dbus.Writer.init(gpa, &body, bus.conn.endian);
+    var w = dbus.Writer.init(gpa, &body, busEndian(bus));
 
     const props_ctx = try w.beginArray(8);
     try w.beginStruct();
@@ -417,9 +476,13 @@ const PromptWaiter = struct {
     done: bool = false,
     dismissed: bool = true,
 
-    fn onSignal(ctx: ?*anyopaque, bus: *dbus.client.Bus, signal: *const dbus.Message) void {
+    fn onSignal(ctx: ?*anyopaque, bus: *Bus, signal: *const dbus.Message) void {
         _ = bus;
-        const self: *PromptWaiter = @ptrCast(@alignCast(ctx.?));
+        onStreamSignal(ctx.?, signal);
+    }
+
+    fn onStreamSignal(ctx: *anyopaque, signal: *const dbus.Message) void {
+        const self: *PromptWaiter = @ptrCast(@alignCast(ctx));
         var r = dbus.Reader.init(signal.body, signal.endian);
         self.dismissed = r.boolean() catch true;
         self.done = true;
@@ -429,12 +492,12 @@ const PromptWaiter = struct {
 fn unlockDefault(
     gpa: std.mem.Allocator,
     io: std.Io,
-    bus: *dbus.client.Bus,
-    loop: *dbus.event_loop.EventLoop,
+    bus: *Bus,
+    loop: Loop,
 ) InternalError!bool {
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(gpa);
-    var w = dbus.Writer.init(gpa, &body, bus.conn.endian);
+    var w = dbus.Writer.init(gpa, &body, busEndian(bus));
 
     const objects = try w.beginArray(4);
     try w.objectPath(default_collection_path);
@@ -460,22 +523,31 @@ fn unlockDefault(
     if (std.mem.eql(u8, prompt_path, "/")) return true;
 
     var waiter = PromptWaiter{};
-    bus.addSignalHandler(.{
+    const rule: dbus.match.MatchRule = .{
         .msg_type = .signal,
         .interface = prompt_iface,
         .member = "Completed",
         .path = prompt_path,
-    }, PromptWaiter.onSignal, &waiter) catch |err| {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        return error.CallFailed;
     };
+    const handler: ?SignalHandler = if (portable) .{
+        .rule = rule,
+        .callback = PromptWaiter.onStreamSignal,
+        .context = &waiter,
+    } else null;
+    if (portable) {
+        bus.addMatch(rule, timeoutAfter(io, call_deadline_ms)) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else error.CallFailed;
+    } else {
+        bus.addSignalHandler(rule, PromptWaiter.onSignal, &waiter) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else error.CallFailed;
+    }
 
     var show: std.ArrayList(u8) = .empty;
     defer show.deinit(gpa);
-    var sw = dbus.Writer.init(gpa, &show, bus.conn.endian);
+    var sw = dbus.Writer.init(gpa, &show, busEndian(bus));
     try sw.string("");
 
-    var shown = callAndWait(io, bus, loop, gpa, .{
+    var shown = callAndWaitWithSignal(io, bus, loop, gpa, .{
         .msg_type = .method_call,
         .serial = 0,
         .path = prompt_path,
@@ -484,11 +556,20 @@ fn unlockDefault(
         .destination = bus_name,
         .body_signature = "s",
         .body = show.items,
-    }, call_deadline_ms) catch |err| return switch (err) {
+    }, call_deadline_ms, handler) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => false,
     };
     shown.deinit(gpa);
+
+    if (portable) {
+        const timeout = timeoutAfter(io, unlock_deadline_ms);
+        while (!waiter.done) {
+            bus.dispatchSignal(timeout, handler.?) catch |err|
+                return if (err == error.OutOfMemory) error.OutOfMemory else false;
+        }
+        return !waiter.dismissed;
+    }
 
     const slice_ms: i32 = 50;
     const deadline = std.Io.Clock.Timestamp.now(io, .awake).addDuration(.{
@@ -647,7 +728,7 @@ test "with no DBUS_SESSION_BUS_ADDRESS, the fallback names this process's own ui
     var env = std.process.Environ.Map.init(gpa);
     defer env.deinit();
 
-    const uid = linux.getuid();
+    const uid = std.posix.system.getuid();
     var resolved = try resolveSessionAddress(gpa, &env, uid);
     defer resolved.deinit(gpa);
 
@@ -689,7 +770,7 @@ test "a malformed DBUS_SESSION_BUS_ADDRESS falls back rather than failing" {
     defer env.deinit();
     try env.put("DBUS_SESSION_BUS_ADDRESS", "not-an-address-at-all");
 
-    const uid: linux.uid_t = 7;
+    const uid: std.posix.uid_t = 7;
     var resolved = try resolveSessionAddress(gpa, &env, uid);
     defer resolved.deinit(gpa);
 

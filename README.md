@@ -173,6 +173,13 @@ page per subject.
 On ARM64 Linux, `nix build .#darwin` uses the PureDarwin SDK to build
 `result/bin/chock` for Apple Silicon.
 
+In a PureDarwin shell, start Chock with eager dyld binding
+to avoid a crash during Foundation initialization.
+
+```sh
+DYLD_BIND_AT_LAUNCH=1 ./result/bin/chock doctor
+```
+
 ## Contributing
 
 [CONTRIBUTING.md](CONTRIBUTING.md) has the repository layout, the coding

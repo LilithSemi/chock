@@ -62,6 +62,13 @@ Name the store in `~/.config/chock/config.zon`:
 
 Select the file store with `.credentials = .{ .store = "file" }`.
 
+An ARM64 Darwin build using the portable D-Bus client also accepts
+`secret_service`. To test it with local checkouts, build Chock with
+`zig build --fork ../dbus.zig -Dtarget=aarch64-macos` and the PureDarwin SDK
+in `SDKROOT`. Run the resulting `zig-out/bin/chock`. Set
+`DBUS_SESSION_BUS_ADDRESS` to a session bus reachable from Darwin to use the
+same Secret Service entries as native Linux Chock.
+
 Nothing is guessed, and nothing falls back. A keystore can look reachable
 and still be unusable: on a machine with no desktop session the bus is there,
 the service starts when asked, and opening a session works, and then the
