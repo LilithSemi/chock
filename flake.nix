@@ -6,6 +6,7 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     flakever.url = "github:numinit/flakever";
+    puredarwin.url = "git+https://github.com/LilithSemi/PureDarwin.git?ref=chock-linux-brackish&submodules=1";
   };
 
   outputs =
@@ -14,6 +15,7 @@
       nixpkgs,
       treefmt-nix,
       flakever,
+      puredarwin,
       ...
     }@inputs:
     let
@@ -72,6 +74,11 @@
         chock = final.callPackage ./pkgs/chock {
           flakever = flakeverConfig;
           zig = final.zig_0_17;
+          darwinSdk =
+            if final.stdenv.hostPlatform.system == "aarch64-linux" then
+              puredarwin.legacyPackages.aarch64-linux.toolchain.apple-sdk
+            else
+              null;
         };
       };
 
@@ -127,6 +134,9 @@
         }
         // lib.optionalAttrs (pkgs.stdenv.hostPlatform.isLinux && pkgs.stdenv.hostPlatform.isx86_64) {
           inherit (pkgs.chock) android;
+        }
+        // lib.optionalAttrs (system == "aarch64-linux") {
+          inherit (pkgs.chock) darwin;
         }
       );
 

@@ -15,6 +15,7 @@
   gradle_8,
   pkgs,
   versionCheckHook,
+  darwinSdk ? null,
 }:
 let
   # A reference MCP server over streamable HTTP, for test/core/mcp_remote_real.zig.
@@ -186,6 +187,20 @@ stdenv.mkDerivation (finalAttrs: {
         export GRADLE_OPTS="-Dorg.gradle.project.android.aapt2FromMavenOverride=$(echo "$ANDROID_HOME/build-tools/"*/aapt2) ''${GRADLE_OPTS:-}"
       '';
     };
+  }
+  // lib.optionalAttrs (darwinSdk != null) {
+    darwin = finalAttrs.finalPackage.overrideAttrs (old: {
+      pname = "chock-darwin";
+
+      env = (old.env or { }) // {
+        SDKROOT = "${darwinSdk}/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk";
+      };
+      zigBuildFlags = old.zigBuildFlags ++ [ "-Dtarget=aarch64-macos" ];
+
+      # The test and version-check executables require Darwin.
+      doCheck = false;
+      doInstallCheck = false;
+    });
   }
   // lib.optionalAttrs useAndroidSdk {
     android = finalAttrs.finalPackage.overrideAttrs (old: {

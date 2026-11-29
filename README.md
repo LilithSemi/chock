@@ -170,6 +170,9 @@ planned work and known faults.
 Build with `zig build`. See [docs/](docs/README.md) for how Chock works, one
 page per subject.
 
+On ARM64 Linux, `nix build .#darwin` uses the PureDarwin SDK to build
+`result/bin/chock` for Apple Silicon.
+
 ## Contributing
 
 [CONTRIBUTING.md](CONTRIBUTING.md) has the repository layout, the coding
