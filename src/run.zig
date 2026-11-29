@@ -12004,6 +12004,9 @@ fn runSession(
         .anthropic => chock_provider.Client.HttpClient.initAnthropic(gpa, io, started.base_url, started.credential.token),
     };
     defer http.deinit();
+    if (std.Uri.parse(started.base_url)) |uri| {
+        try chock_auth.check.prepareHttpTrust(&http.http, uri);
+    } else |_| {}
 
     var supervisor_audit: palisade.Sandbox.SupervisorAudit = .{};
     defer logSupervisorAudit(gpa, io, started.storage, &supervisor_audit);

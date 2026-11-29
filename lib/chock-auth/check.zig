@@ -112,6 +112,24 @@ fn waitUntil(deadline: std.Io.Clock.Timestamp, io: std.Io) std.Io.Cancelable!voi
     return deadline.wait(io);
 }
 
+/// PureDarwin ships system roots as a PEM bundle. Keep the normal macOS keychain
+/// lookup when it is available.
+pub fn prepareHttpTrust(client: *std.http.Client, uri: std.Uri) !void {
+    if (@import("builtin").os.tag != .macos or
+        std.http.Client.Protocol.fromUri(uri) != .tls or client.now != null) return;
+
+    const now = std.Io.Clock.real.now(client.io);
+    var bundle: std.crypto.Certificate.Bundle = .empty;
+    defer bundle.deinit(client.allocator);
+    bundle.rescan(client.allocator, client.io, now) catch |err| {
+        if (err != error.FileNotFound or bundle.map.count() != 0) return err;
+        try bundle.addCertsFromFilePathAbsolute(client.allocator, client.io, now, "/etc/ssl/cert.pem");
+    };
+    if (bundle.map.count() == 0) return error.CertificateBundleLoadFailure;
+    std.mem.swap(std.crypto.Certificate.Bundle, &client.ca_bundle, &bundle);
+    client.now = now;
+}
+
 fn credentialRequest(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -125,6 +143,10 @@ fn credentialRequest(
 
     var http: std.http.Client = .{ .allocator = gpa, .io = io };
     defer http.deinit();
+    prepareHttpTrust(&http, uri) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return .{ .not_reached = @errorName(err) };
+    };
 
     // Built once and wiped before it is freed: a credential sitting freed but unzeroed in the heap is still readable in a crash dump or a swapped page.
     const header_value = try switch (kind) {

@@ -1033,6 +1033,7 @@ const max_trust_store_bytes = 4 << 20;
 fn trustEnvironment(
     allocator: std.mem.Allocator,
     base: []const []const u8,
+    path: []const u8,
 ) std.mem.Allocator.Error![]const []const u8 {
     var entries: std.ArrayList([]const u8) = .empty;
     errdefer {
@@ -1043,7 +1044,7 @@ fn trustEnvironment(
         if (std.mem.startsWith(u8, entry, "SSL_CERT_FILE=")) continue;
         try entries.append(allocator, try allocator.dupe(u8, entry));
     }
-    try entries.append(allocator, try allocator.dupe(u8, "SSL_CERT_FILE=" ++ trust_store_inside));
+    try entries.append(allocator, try std.fmt.allocPrint(allocator, "SSL_CERT_FILE={s}", .{path}));
     return entries.toOwnedSlice(allocator);
 }
 
@@ -1624,18 +1625,19 @@ fn runCommand(
                 defer allocator.free(bytes);
 
                 if (stageContent(allocator, io, env, bytes)) |staged| {
+                    const inside = if (palisade.Sandbox.expresses.moved_paths) trust_store_inside else staged.host_path;
                     trust_staged = staged;
                     if (in_background) try handed.append(allocator, staged.host_path);
                     try extra_mounts.append(allocator, .{ .bind = .{
                         .source = staged.host_path,
-                        .target = trust_store_inside,
+                        .target = inside,
                         .read_only = true,
                     } });
                     try extra_rules.append(allocator, .{
-                        .path = trust_store_inside,
+                        .path = inside,
                         .access = .{ .read_file = true },
                     });
-                    const with_trust = try trustEnvironment(allocator, config.config.env);
+                    const with_trust = try trustEnvironment(allocator, config.config.env, inside);
                     try owned_envs.append(allocator, with_trust);
                     config.config.env = with_trust;
                 } else |err| switch (err) {
@@ -4021,7 +4023,8 @@ pub fn prepare(
     errdefer mounts.deinit(allocator);
     try mounts.appendSlice(allocator, workspace_config.config.mounts);
     if (bind_source) |source| {
-        try mounts.append(allocator, .{ .bind = .{ .source = source, .target = bin_target, .read_only = true } });
+        const target = if (palisade.Sandbox.expresses.moved_paths) bin_target else source;
+        try mounts.append(allocator, .{ .bind = .{ .source = source, .target = target, .read_only = true } });
     }
     try mounts.append(allocator, .{ .bind = .{ .source = "/dev/null", .target = "/dev/null", .read_only = false } });
     if (palisade.Sandbox.expresses.procfs) try mounts.append(allocator, .{ .proc = .{} });
