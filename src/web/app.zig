@@ -658,12 +658,12 @@ pub const App = struct {
                     .child = ctx.new(phantom.Text{ .text = "Connect an identity provider", .size = 22, .color = colors.fg }).widget(),
                 }).widget()) catch {};
                 children.append(ctx.arena, ctx.new(phantom.Text{
-                    .text = "Supported providers: Kanidm, Authentik, and Authelia. Configure the public service URL before enabling OIDC.",
+                    .text = "Supported providers: generic, Kanidm, Authentik, and Authelia. Configure the public service URL before enabling OIDC.",
                     .wrap = true,
                     .color = colors.fg_muted,
                 }).widget()) catch {};
                 inline for (.{
-                    .{ "chock-oidc-provider", "Provider (kanidm, authentik, or authelia)", &self.oidc_provider },
+                    .{ "chock-oidc-provider", "Provider (generic, kanidm, authentik, or authelia)", &self.oidc_provider },
                     .{ "chock-oidc-issuer", "Issuer URL", &self.oidc_issuer },
                     .{ "chock-oidc-discovery", "Discovery URL (optional)", &self.oidc_discovery_url },
                     .{ "chock-oidc-client-id", "Client ID", &self.oidc_client_id },

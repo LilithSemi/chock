@@ -10,6 +10,8 @@ const oauth = @import("oauth-core");
 const quarry = @import("quarry");
 
 pub const Provider = enum {
+    /// Standard OIDC discovery, with no provider quirk.
+    generic,
     kanidm,
     authentik,
     authelia,

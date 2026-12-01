@@ -86,7 +86,7 @@ const usage_text =
     \\                   prints it. Default 7373.
     \\  --database <url> Quarry database URL. Defaults to daemon.sqlite in the
     \\                   state directory. CHOCK_DATABASE_URL is the environment default.
-    \\  --oidc-provider <name> kanidm, authentik, or authelia. Also CHOCK_OIDC_PROVIDER.
+    \\  --oidc-provider <name> generic, kanidm, authentik, or authelia. Also CHOCK_OIDC_PROVIDER.
     \\  --oidc-issuer <url>   Exact issuer URL. Also CHOCK_OIDC_ISSUER.
     \\  --oidc-client-id <id> Public OIDC client ID. Also CHOCK_OIDC_CLIENT_ID.
     \\  --oidc-discovery-url <url> Override discovery metadata URL when needed.
@@ -491,7 +491,7 @@ pub fn main(
             return Exit.usage.code();
         },
         error.InvalidOidcProvider => {
-            tty.print(.err, "chock daemon: OIDC provider must be kanidm, authentik, or authelia.\n", .{});
+            tty.print(.err, "chock daemon: OIDC provider must be generic, kanidm, authentik, or authelia.\n", .{});
             return Exit.usage.code();
         },
         error.InvalidOidcConfiguration => {
@@ -5661,7 +5661,7 @@ test "OIDC provider configuration is explicit and validates the selected issuer"
         .oidc_admin_values = "owner,,admin",
     }, &env));
 
-    for ([_][]const u8{ "kanidm", "authentik", "authelia" }) |provider_name| {
+    for ([_][]const u8{ "generic", "kanidm", "authentik", "authelia" }) |provider_name| {
         const provider_config = (try configuredOidc(arena, .{
             .oidc_provider = provider_name,
             .oidc_issuer = "https://identity.example",
