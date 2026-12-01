@@ -16,6 +16,9 @@ pub const Config = struct {
     client_id: []const u8,
     client_secret: ?[]const u8 = null,
     admin_subject: []const u8,
+    admin_claim: ?[]const u8 = null,
+    admin_values: []const []const u8 = &.{},
+    session_max_age: ?u32 = null,
 
     pub fn deinit(self: *Config, gpa: std.mem.Allocator) void {
         gpa.free(self.issuer);
@@ -23,6 +26,8 @@ pub const Config = struct {
         if (self.client_id.len != 0) gpa.free(self.client_id);
         if (self.client_secret) |secret| gpa.free(secret);
         if (self.admin_subject.len != 0) gpa.free(self.admin_subject);
+        if (self.admin_claim) |claim| gpa.free(claim);
+        freeValues(gpa, self.admin_values);
         self.* = undefined;
     }
 
@@ -36,9 +41,32 @@ pub const Config = struct {
             .client_id = self.client_id,
             .client_secret = self.client_secret,
             .discovery_url = self.discovery_url,
+            .admin_claim = self.admin_claim,
+            .admin_values = self.admin_values,
+            .session_max_age = self.session_max_age,
         }).validate() catch return error.InvalidConfiguration;
     }
 };
+
+/// Copy a claim value list, so the loaded configuration owns every string.
+pub fn dupeValues(
+    gpa: std.mem.Allocator,
+    values: []const []const u8,
+) std.mem.Allocator.Error![]const []const u8 {
+    const copied = try gpa.alloc([]const u8, values.len);
+    var filled: usize = 0;
+    errdefer {
+        for (copied[0..filled]) |value| gpa.free(value);
+        gpa.free(copied);
+    }
+    while (filled < values.len) : (filled += 1) copied[filled] = try gpa.dupe(u8, values[filled]);
+    return copied;
+}
+
+pub fn freeValues(gpa: std.mem.Allocator, values: []const []const u8) void {
+    for (values) |value| gpa.free(value);
+    gpa.free(values);
+}
 
 pub fn load(gpa: std.mem.Allocator, io: std.Io, path: []const u8) anyerror!Config {
     var file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch |err| return switch (err) {
@@ -72,6 +100,9 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, path: []const u8) anyerror!Confi
     loaded.client_id = try gpa.dupe(u8, parsed.value.client_id);
     loaded.client_secret = if (parsed.value.client_secret) |secret| try gpa.dupe(u8, secret) else null;
     loaded.admin_subject = try gpa.dupe(u8, parsed.value.admin_subject);
+    loaded.admin_claim = if (parsed.value.admin_claim) |claim| try gpa.dupe(u8, claim) else null;
+    loaded.admin_values = try dupeValues(gpa, parsed.value.admin_values);
+    loaded.session_max_age = parsed.value.session_max_age;
     return loaded;
 }
 
