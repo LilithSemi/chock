@@ -174,6 +174,11 @@ secrets in a protected daemon environment file or secret manager, not in Nix
 source, the gateway environment, the database, or browser settings. A public
 PKCE client may omit the secret.
 
+- **Generic:** any identity provider with standard OpenID Connect discovery.
+  Use the exact issuer and leave the discovery override unset, unless the
+  deployment serves metadata at a nonstandard location. Register the callback
+  URI with the authorization-code grant and PKCE `S256`. Chock applies no
+  provider-specific behaviour under this name.
 - **Kanidm:** create a dedicated OAuth2 client, add the exact callback URI, and
   grant the `openid` scope (plus `profile` and `email` when those attributes
   should be provided). Kanidm uses a client-specific issuer:

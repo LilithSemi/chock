@@ -111,6 +111,7 @@ in
     oidcProvider = lib.mkOption {
       type = lib.types.nullOr (
         lib.types.enum [
+          "generic"
           "kanidm"
           "authentik"
           "authelia"
