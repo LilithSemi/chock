@@ -67,15 +67,15 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, options: Options) Error!?DevShel
     const nix_program = try proc.resolve(allocator, io, options.host_env, "nix");
     const env_program = try proc.resolve(allocator, io, options.host_env, "env");
 
-    const script = try dev_env.printDevEnv(
-        allocator,
-        io,
-        nix_program,
-        options.project_root,
-        options.shell_name,
-        options.host_env,
-        sink,
-    );
+    // Evaluated in this process. `nix` is still the program that builds what
+    // the evaluation named, and nothing else.
+    const script = try dev_env.evaluate(allocator, io, .{
+        .project_root = options.project_root,
+        .shell_name = options.shell_name,
+        .nix_program = nix_program,
+        .host_env = options.host_env,
+        .diag = sink,
+    });
     const script_path = try std.fs.path.join(allocator, &.{ options.cache_dir, script_name });
     try writeFile(io, script_path, script);
 
@@ -387,15 +387,20 @@ test "a fault outlives the arena that load throws away" {
     try tmp.dir.createDir(std.testing.io, "bin", .default_dir);
     var bin = try tmp.dir.openDir(std.testing.io, "bin", .{});
     defer bin.close(std.testing.io);
+    const ran_path = try std.fmt.allocPrint(gpa, "{s}/nix-ran", .{dir_path});
+    defer gpa.free(ran_path);
     {
         var file = try bin.createFile(std.testing.io, "nix", .{
             .permissions = .fromMode(0o755),
         });
         defer file.close(std.testing.io);
-        try file.writeStreamingAll(
-            std.testing.io,
-            "#!/bin/sh\necho 'error: this flake does not evaluate' >&2\nexit 1\n",
+        const text = try std.fmt.allocPrint(
+            gpa,
+            "#!/bin/sh\necho ran >> {s}\necho 'error: this nix was asked to evaluate' >&2\nexit 1\n",
+            .{ran_path},
         );
+        defer gpa.free(text);
+        try file.writeStreamingAll(std.testing.io, text);
     }
 
     var host_env = try std.testing.environ.createMap(gpa);
@@ -426,10 +431,18 @@ test "a fault outlives the arena that load throws away" {
         try std.testing.expectEqual(@as(anyerror, error.EvalFailed), err);
     }
 
-    var line: [512]u8 = undefined;
+    var line: [4096]u8 = undefined;
     const text = try std.fmt.bufPrint(&line, "{f}", .{&diag.?});
-    try std.testing.expect(std.mem.indexOf(u8, text, "nix print-dev-env failed") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "this flake does not evaluate") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "evaluating the dev shell failed") != null);
+
+    // The flake states no dev shell, so the evaluator refused on its own. A
+    // `nix` that was never asked wrote no mark, which is what makes this a
+    // test of the evaluation and not of the program beside it.
+    try std.testing.expect(std.mem.indexOf(u8, text, "this nix was asked to evaluate") == null);
+    try std.testing.expectError(
+        error.FileNotFound,
+        std.Io.Dir.cwd().statFile(std.testing.io, ran_path, .{}),
+    );
 }
 
 test "the stamp follows both flake files" {

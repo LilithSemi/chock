@@ -14,14 +14,16 @@ pub const Diagnostic = union(enum) {
     store_paths_dropped: PathsDropped,
 
     pub const What = enum {
-        nix_print_dev_env,
+        dev_env_evaluation,
+        dev_env_build,
         dev_env_shell,
         nix_path_info,
         nix_store_add_root,
 
         pub fn text(self: What) []const u8 {
             return switch (self) {
-                .nix_print_dev_env => "nix print-dev-env",
+                .dev_env_evaluation => "evaluating the dev shell",
+                .dev_env_build => "nix build of the dev environment",
                 .dev_env_shell => "the shell that sources the dev environment",
                 .nix_path_info => "nix path-info",
                 .nix_store_add_root => "nix-store --add-root",
@@ -186,7 +188,7 @@ test "a refusal keeps the tail of what nix said, which is the part a user acts o
     @memset(long, 'x');
     @memcpy(long[long.len - 5 ..], "endin");
 
-    try noteRefusal(sinkOf(testing.allocator, &diag), .nix_print_dev_env, long);
+    try noteRefusal(sinkOf(testing.allocator, &diag), .dev_env_evaluation, long);
     try testing.expectEqual(max_shown_bytes, diag.?.command_refused.said.len);
     try testing.expect(std.mem.endsWith(u8, diag.?.command_refused.said, "endin"));
 }
@@ -212,12 +214,12 @@ test "a message outlives the memory the call that filled it was working in" {
         diag.?.deinit(gpa);
         diag = null;
 
-        try noteRefusal(sinkOf(gpa, &diag), .nix_print_dev_env, said);
+        try noteRefusal(sinkOf(gpa, &diag), .dev_env_evaluation, said);
     }
 
     var buffer: [256]u8 = undefined;
     const line = try std.fmt.bufPrint(&buffer, "{f}", .{&diag.?});
-    try testing.expect(std.mem.indexOf(u8, line, "nix print-dev-env failed:") != null);
+    try testing.expect(std.mem.indexOf(u8, line, "evaluating the dev shell failed:") != null);
     try testing.expect(std.mem.indexOf(u8, line, "this flake does not evaluate") != null);
 }
 

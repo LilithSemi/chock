@@ -129,6 +129,16 @@ Landlock ruleset failed to load has no sandbox at all.
 A threat model that only lists what holds is marketing. These are gaps that
 were found by trying, and not a hedge.
 
+The dev shell evaluation reaches the network before any sandbox exists.
+`lib/chock-nix/dev_env.zig`'s `evaluate` runs fix in this process with
+`network = true`, so a flake input is fetched by Chock itself, through fix's
+own transports and not through the broker. `nix print-dev-env` fetched the
+same inputs in a process of its own before, so this is the same reach by
+another program and not a new one. What is fetched is named by the project's
+own `flake.nix`, and the session that would carry a policy has not started
+yet, so no decision covers it. A project whose inputs are in fix's cache
+already fetches nothing, and fix does not reuse what the Nix store holds.
+
 A language server cannot start in a project that permits a host. The language
 server config is built by `lib/chock-core/tools.zig`'s `prepare`, which carries
 the session's network mode through and attaches no router, because only a tool

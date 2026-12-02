@@ -7,6 +7,7 @@ pub const Diagnostic = @import("chock-nix/diagnostic.zig").Diagnostic;
 
 pub const backend = @import("chock-nix/backend.zig");
 pub const build = @import("chock-nix/build.zig");
+pub const diagnostic = @import("chock-nix/diagnostic.zig");
 pub const DevShell = @import("chock-nix/DevShell.zig");
 pub const dev_env = @import("chock-nix/dev_env.zig");
 pub const eval = @import("chock-nix/eval.zig");

@@ -1,4 +1,5 @@
 //! Nix evaluation inside Chock's own process, through fix rather than through
+//! a `nix` program.
 
 const std = @import("std");
 const expr = @import("expr");
@@ -15,6 +16,17 @@ pub const Options = struct {
     flakes: bool = false,
     store_backend: ?store.backend.Driver = null,
     store_writes: bool = false,
+    /// Keep each forced derivation's whole recipe. A caller that has to rebuild
+    /// a derivation needs it, and the ordinary path throws it away.
+    derivation_debug: bool = false,
+    /// Where the store lives, and how to reach the daemon that owns it. Null
+    /// leaves fix's own defaults, which is what an evaluation with no store
+    /// wants.
+    store_dir: ?[]const u8 = null,
+    daemon_socket: ?[]const u8 = null,
+    ssl_cert_file: ?[]const u8 = null,
+    /// What `builtins.getEnv` answers from. Only an impure evaluation reads it.
+    environment: ?*const std.process.Environ.Map = null,
 };
 
 pub const default_call_depth: u32 = (expr.LanguagePolicy{}).max_call_depth;
@@ -47,8 +59,13 @@ pub const Session = struct {
                 engine.store.realization.setIo(io);
             }
         }
+        if (options.store_dir) |dir| try engine.setStoreDir(dir);
+        if (options.daemon_socket) |socket| try engine.setDaemonSocket(socket);
+        if (options.ssl_cert_file) |path| try engine.setSslCertFile(path);
+        if (options.environment) |env| try engine.setEnvironment(env);
         if (options.store_backend) |driver| try engine.setStoreBackend(driver);
         if (options.store_writes) engine.enableStoreWrites();
+        if (options.derivation_debug) engine.setDerivationDebug(true);
         try engine.setPureEval(options.pure, options.roots);
         return .{ .engine = engine };
     }

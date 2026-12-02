@@ -13,6 +13,10 @@ const testing = std.testing;
 /// No machine is this system, so a build of it never runs for real.
 const no_such_system = "chock-test-not-a-system";
 
+/// How much of a refusal a failing test carries. A `nix build` log is the
+/// longest of them.
+const diagnostic_bytes = 8192;
+
 fn evaluateDerivation(
     allocator: std.mem.Allocator,
     driver: *chock_nix.backend.Driver,
@@ -860,5 +864,80 @@ test "the provenance this machine records is read by the reader that judges it" 
         );
         const fault = std.meta.activeTag(refused.refused.fault);
         try testing.expect(fault == .built_by or fault == .build_host_unknown);
+    }
+}
+
+// The dev environment, end to end against the real store: fix evaluates the
+// flake in this process, writes the get-env derivation, and `nix build` runs
+// it. A machine with no `nix`, or a bash outside the store, is a skip.
+test "a dev shell's environment is evaluated in this process and built by nix" {
+    if (nix_path.len == 0) return error.SkipZigTest;
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var env = try std.testing.environ.createMap(arena);
+    defer env.deinit();
+
+    // The get-env build needs a builder the sandbox can see, so it has to be a
+    // store path. A host bash outside the store cannot run in a build.
+    const bash = chock_nix.proc.resolve(arena, testing.io, &env, "bash") catch
+        return error.SkipZigTest;
+    if (!std.mem.startsWith(u8, bash, chock_nix.store.default_prefix)) return error.SkipZigTest;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // `storePath` and not a bare string: the builder has to be an input of the
+    // derivation, or the build sandbox cannot see the program it names.
+    const bash_package = std.fs.path.dirname(std.fs.path.dirname(bash) orelse
+        return error.SkipZigTest) orelse return error.SkipZigTest;
+
+    const flake = try std.fmt.allocPrint(arena,
+        \\{{
+        \\  outputs = _: let shell = builtins.storePath "{s}"; in {{
+        \\    devShells.${{builtins.currentSystem}}.default = derivation {{
+        \\      name = "chock-test-dev-shell";
+        \\      system = builtins.currentSystem;
+        \\      builder = "${{shell}}/bin/bash";
+        \\      args = [ "-c" "echo nothing builds this > $out" ];
+        \\      CHOCK_TEST_MARK = "yes";
+        \\    }};
+        \\  }};
+        \\}}
+        \\
+    , .{bash_package});
+    try writeAt(testing.io, tmp.dir, "flake.nix", flake);
+
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buffer[0..try tmp.dir.realPath(testing.io, &buffer)];
+
+    var diag: ?chock_nix.Diagnostic = null;
+    defer if (diag) |*d| d.deinit(arena);
+
+    const script = chock_nix.dev_env.evaluate(arena, testing.io, .{
+        .project_root = root,
+        .nix_program = nix_path,
+        .host_env = &env,
+        .diag = chock_nix.diagnostic.sinkOf(arena, &diag),
+    }) catch {
+        // A refusal is a fault here, not a skip: this suite exists to run
+        // against a real store, and a skip would hide the one thing it tests.
+        // The reason travels in the failed comparison, because a refusal with
+        // no reason is itself the bug.
+        try testing.expect(diag != null);
+        var said: [diagnostic_bytes]u8 = undefined;
+        try testing.expectEqualStrings("", try std.fmt.bufPrint(&said, "{f}", .{&diag.?}));
+        return error.TheDevEnvironmentWasRefused;
+    };
+
+    // What the derivation states reaches the script, which is the whole point.
+    try testing.expect(std.mem.indexOf(u8, script, "CHOCK_TEST_MARK=\"yes\"") != null);
+
+    // The build's own names must not: a kept TMPDIR would point every tool
+    // call at the builder's scratch directory.
+    for ([_][]const u8{ "declare -x TMPDIR=", "declare -x out=", "declare -x NIX_BUILD_TOP=" }) |name| {
+        try testing.expect(std.mem.indexOf(u8, script, name) == null);
     }
 }
