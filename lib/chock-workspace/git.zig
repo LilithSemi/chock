@@ -1,5 +1,9 @@
-//! Reads facts out of a repository, and runs `git` for what ziggit cannot do
-//! yet. A call to `run` goes straight to `execve`.
+//! Reads facts out of a repository through ziggit. Nothing here falls back to
+//! `git`: a repository ziggit cannot read is refused with `Unsupported`,
+//! because a `git` process runs the hooks and the filters the repository's own
+//! configuration names. `run` stays for the tests, which read git as their
+//! oracle, and for `chock workspace select`, whose patch application ziggit
+//! cannot do.
 
 const std = @import("std");
 const ziggit = @import("ziggit");
@@ -11,6 +15,10 @@ pub const Error = error{
     NotFound,
     Unexpected,
     OutOfMemory,
+    /// A repository, an index version or a revision that ziggit does not read.
+    /// The caller refuses the work, because git would read it and run the
+    /// repository's own hooks and filters while it did.
+    Unsupported,
 };
 
 pub const Output = struct {
@@ -108,19 +116,26 @@ pub fn topLevel(
     path: []const u8,
     diag: ?*?Diagnostic,
 ) Error!?[]u8 {
-    var output = try run(allocator, io, env, path, &.{ "rev-parse", "--show-toplevel" }, diag);
-    defer output.deinit(allocator);
-
-    const code = switch (output.term) {
-        .exited => |c| c,
-        else => return null,
+    var start = try openStart(io, path, diag);
+    defer start.close(io);
+    var layout = openLayout(allocator, io, env, start, null, diag) catch |err| switch (err) {
+        error.NotARepository => return null,
+        else => |e| return e,
     };
-    if (code != 0) return null;
+    defer layout.deinit(io);
 
-    const trimmed = std.mem.trimEnd(u8, output.stdout, "\n");
-    return try allocator.dupe(u8, trimmed);
+    // A bare repository has no working tree, and no caller of this wants one.
+    const work_tree = layout.work_tree orelse return null;
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = work_tree.realPath(io, &buffer) catch |err| return fail(diag, err);
+    return try allocator.dupe(u8, buffer[0..len]);
 }
 
+/// Says why a repository is refused, so the person can read the reason and act.
+fn unsupported(diag: ?*?Diagnostic, words: []const u8) error{Unsupported} {
+    diagnostic.note(diag, .{ .repository_unsupported = .ofText(words) });
+    return error.Unsupported;
+}
 const LayoutError = Error || error{NotARepository};
 
 /// A repository format or index version ziggit refuses and git reads.
@@ -207,7 +222,7 @@ fn openRepository(
         layout.deinit(io);
         return switch (err) {
             error.NotARepository => error.NotARepository,
-            error.UnsupportedRepositoryFormat, error.UnsupportedExtension => error.Unsupported,
+            error.UnsupportedRepositoryFormat, error.UnsupportedExtension => unsupported(diag, "its format or one of its extensions is one ziggit does not read"),
             else => fail(diag, err),
         };
     };
@@ -255,26 +270,11 @@ pub fn headCommit(
     defer start.close(io);
     var repo = openRepository(allocator, io, env, start, git_dir, diag) catch |err| switch (err) {
         error.NotARepository => return null,
-        error.Unsupported => return headCommitByGit(allocator, io, env, path, git_dir, diag),
         else => |e| return e,
     };
     defer repo.deinit();
     const oid = try headOid(allocator, &repo, diag) orelse return null;
     return try hex(allocator, oid);
-}
-
-fn headCommitByGit(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    env: *const std.process.Environ.Map,
-    path: []const u8,
-    git_dir: ?[]const u8,
-    diag: ?*?Diagnostic,
-) Error!?[]u8 {
-    var own_env = try env.clone(allocator);
-    defer own_env.deinit();
-    if (git_dir) |dir| try own_env.put("GIT_DIR", dir);
-    return firstLine(allocator, io, &own_env, path, &.{ "rev-parse", "HEAD" }, diag);
 }
 
 /// The object the full ref `name` holds, as hex, or null when there is no such ref.
@@ -290,7 +290,6 @@ pub fn resolveRef(
     defer start.close(io);
     var repo = openRepository(allocator, io, env, start, null, diag) catch |err| switch (err) {
         error.NotARepository => return null,
-        error.Unsupported => return firstLine(allocator, io, env, path, &.{ "rev-parse", "--verify", name }, diag),
         else => |e| return e,
     };
     defer repo.deinit();
@@ -327,10 +326,12 @@ pub fn addWorktree(
     };
     defer repo.deinit();
 
-    if (copiesPerWorktreeState(io, &repo)) return error.Unsupported;
+    if (copiesPerWorktreeState(io, &repo))
+        return unsupported(diag, "it keeps a config.worktree or a sparse checkout, which only git copies into a new worktree");
 
     const commit = try resolveCommit(allocator, &repo, revision, diag);
-    if (needsFiltering(allocator, io, env, &repo, commit)) return error.Unsupported;
+    if (needsFiltering(allocator, io, env, &repo, commit))
+        return unsupported(diag, "a checkout of it converts content, by an attribute or a filter driver, which only git applies");
 
     const existed = if (std.Io.Dir.cwd().statFile(io, path, .{})) |_| true else |_| false;
     std.Io.Dir.cwd().createDirPath(io, path) catch |err| {
@@ -525,23 +526,6 @@ fn resolveCommit(
     };
 }
 
-fn firstLine(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    env: *const std.process.Environ.Map,
-    path: []const u8,
-    argv: []const []const u8,
-    diag: ?*?Diagnostic,
-) Error!?[]u8 {
-    var output = try run(allocator, io, env, path, argv, diag);
-    defer output.deinit(allocator);
-    switch (output.term) {
-        .exited => |code| if (code != 0) return null,
-        else => return null,
-    }
-    return try allocator.dupe(u8, std.mem.trimEnd(u8, output.stdout, "\n"));
-}
-
 /// A path that differs from HEAD or the index. `untracked` is git's `??`.
 pub const Change = struct {
     path: []u8,
@@ -567,7 +551,6 @@ pub fn changes(
     defer start.close(io);
     const found = readChangesFrom(allocator, io, env, start, diag) catch |err| switch (err) {
         error.NotARepository => return null,
-        error.Unsupported => return changesByGit(allocator, io, env, path, diag),
         else => |e| return e,
     };
     return found;
@@ -602,7 +585,7 @@ fn readChanges(
 
     var index = ziggit.WorktreeIndex.open(allocator, io, repo.layout.git_dir, repo.format) catch |err| switch (err) {
         error.IndexNotFound => ziggit.WorktreeIndex{ .gpa = allocator, .entries = &.{} },
-        error.UnsupportedIndexVersion => return error.Unsupported,
+        error.UnsupportedIndexVersion => return unsupported(diag, "its index is a version ziggit does not read"),
         else => return fail(diag, err),
     };
     defer index.deinit();
@@ -778,42 +761,6 @@ fn globalExcludesPath(
     }
     const home = env.get("HOME") orelse return null;
     return std.fmt.bufPrint(buffer, "{s}/.config/git/ignore", .{std.mem.trimEnd(u8, home, "/")}) catch null;
-}
-
-/// The one `git status` call this file makes, spelled once.
-const status_argv = &[_][]const u8{
-    "--no-optional-locks",   "status",       "--porcelain=v1", "-z",
-    "--untracked-files=all", "--no-renames",
-};
-
-fn changesByGit(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    env: *const std.process.Environ.Map,
-    path: []const u8,
-    diag: ?*?Diagnostic,
-) Error!?[]Change {
-    var output = try run(allocator, io, env, path, status_argv, diag);
-    defer output.deinit(allocator);
-    switch (output.term) {
-        .exited => |code| if (code != 0) return null,
-        else => return null,
-    }
-
-    var out: std.ArrayList(Change) = .empty;
-    errdefer {
-        for (out.items) |one| allocator.free(one.path);
-        out.deinit(allocator);
-    }
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
-    defer seen.deinit(allocator);
-    // -z turns off git's own quoting, so slicing off the leading "XY " gives back the exact bytes.
-    var entries = std.mem.splitScalar(u8, output.stdout, 0);
-    while (entries.next()) |entry| {
-        if (entry.len < 4) continue; // too short to hold "XY " plus a path
-        try add(allocator, &out, &seen, entry[3..], std.mem.startsWith(u8, entry, "??"));
-    }
-    return try out.toOwnedSlice(allocator);
 }
 
 fn buildEnviron(allocator: std.mem.Allocator, env: *const std.process.Environ.Map) Error!std.process.Environ.Map {
@@ -1029,6 +976,43 @@ test "a caller that wants no diagnostic gets the same answer and stores nothing"
     try std.testing.expectEqual(@as(?Diagnostic, null), diag);
 }
 
+/// The oracle for the tests below: what git itself reports. Production asks
+/// ziggit and refuses what it cannot read, so this status call is the only one
+/// left and nothing outside a test reaches it.
+const status_argv = &[_][]const u8{
+    "--no-optional-locks",   "status",       "--porcelain=v1", "-z",
+    "--untracked-files=all", "--no-renames",
+};
+
+fn changesByGit(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    path: []const u8,
+    diag: ?*?Diagnostic,
+) Error!?[]Change {
+    var output = try run(allocator, io, env, path, status_argv, diag);
+    defer output.deinit(allocator);
+    switch (output.term) {
+        .exited => |code| if (code != 0) return null,
+        else => return null,
+    }
+
+    var out: std.ArrayList(Change) = .empty;
+    errdefer {
+        for (out.items) |one| allocator.free(one.path);
+        out.deinit(allocator);
+    }
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(allocator);
+    // -z turns off git's own quoting, so slicing off the leading "XY " gives back the exact bytes.
+    var entries = std.mem.splitScalar(u8, output.stdout, 0);
+    while (entries.next()) |entry| {
+        if (entry.len < 4) continue; // too short to hold "XY " plus a path
+        try add(allocator, &out, &seen, entry[3..], std.mem.startsWith(u8, entry, "??"));
+    }
+    return try out.toOwnedSlice(allocator);
+}
 const Fixture = struct {
     allocator: std.mem.Allocator,
     tmp: std.testing.TmpDir,
@@ -1259,7 +1243,7 @@ test "changes treats a submodule and a nested repository the way git does" {
     try fixture.expectChangesLikeGit(fixture.path);
 }
 
-test "changes falls back to git for a repository format ziggit does not read" {
+test "changes refuses a repository format ziggit does not read, and says why" {
     var fixture = try Fixture.init(std.testing.allocator);
     defer fixture.deinit();
     try fixture.write("a.txt", "a\n");
@@ -1270,23 +1254,33 @@ test "changes falls back to git for a repository format ziggit does not read" {
 
     try fixture.git(&.{ "update-index", "--index-version", "4" });
     try fixture.expectUnsupported();
-    const first = (try changes(std.testing.allocator, std.testing.io, &fixture.env, fixture.path, null)).?;
-    defer freeChanges(std.testing.allocator, first);
-    try std.testing.expectEqual(@as(usize, 2), first.len);
+    var index_diag: ?Diagnostic = null;
+    try std.testing.expectError(
+        error.Unsupported,
+        changes(std.testing.allocator, std.testing.io, &fixture.env, fixture.path, &index_diag),
+    );
+    try std.testing.expect(index_diag.? == .repository_unsupported);
 
     try fixture.git(&.{ "update-index", "--index-version", "2" });
     try fixture.git(&.{ "config", "core.repositoryformatversion", "1" });
     try fixture.git(&.{ "config", "extensions.partialclone", "origin" });
     try fixture.expectUnsupported();
-    const second = (try changes(std.testing.allocator, std.testing.io, &fixture.env, fixture.path, null)).?;
-    defer freeChanges(std.testing.allocator, second);
-    try std.testing.expectEqual(@as(usize, 2), second.len);
+    var format_diag: ?Diagnostic = null;
+    try std.testing.expectError(
+        error.Unsupported,
+        changes(std.testing.allocator, std.testing.io, &fixture.env, fixture.path, &format_diag),
+    );
+    try std.testing.expect(format_diag.? == .repository_unsupported);
 
-    const head = (try headCommit(std.testing.allocator, std.testing.io, &fixture.env, fixture.path, null, null)).?;
-    defer std.testing.allocator.free(head);
-    const want = try fixture.gitOutput(fixture.path, &.{ "rev-parse", "HEAD" });
-    defer std.testing.allocator.free(want);
-    try std.testing.expectEqualStrings(want, head);
+    // Every reader refuses the same repository, so none of them reaches git by another door.
+    try std.testing.expectError(
+        error.Unsupported,
+        headCommit(std.testing.allocator, std.testing.io, &fixture.env, fixture.path, null, null),
+    );
+    try std.testing.expectError(
+        error.Unsupported,
+        resolveRef(std.testing.allocator, std.testing.io, &fixture.env, fixture.path, "refs/heads/master", null),
+    );
 }
 
 test "changes counts a repository that has no commit yet" {

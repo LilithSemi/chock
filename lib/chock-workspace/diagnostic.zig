@@ -9,6 +9,10 @@ pub const Diagnostic = union(enum) {
     chock_zon_not_valid: Said,
     deny_block_not_valid: Said,
     chock_zon_too_large: usize,
+    /// Something in the repository that only git could handle. Chock refuses
+    /// rather than start git, which would run the hooks and the filters the
+    /// repository's own configuration names.
+    repository_unsupported: Said,
 
     pub const CallFailed = struct {
         call: Call,
@@ -194,6 +198,10 @@ pub const Diagnostic = union(enum) {
             .chock_zon_too_large => |bytes| try writer.print(
                 "{s} is larger than the {d} bytes this reader accepts",
                 .{ chock_zon_name, bytes },
+            ),
+            .repository_unsupported => |*said| try writer.print(
+                "this repository needs git, which Chock does not run: {s}",
+                .{said.text()},
             ),
         }
     }

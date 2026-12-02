@@ -432,7 +432,7 @@ pub const Worktree = struct {
         env: *const std.process.Environ.Map,
         diag: ?*?Diagnostic,
     ) Error!void {
-        const failed = try removeLinked(allocator, io, env, self.project_root, self.worktree_id, self.path, diag);
+        const failed = try removeLinked(allocator, io, env, self.project_root, self.worktree_id, diag);
 
         deleteFileAbsolute(io, self.pointer_path, diag) catch {};
         // The project's own real config.worktree is never touched here.
@@ -575,7 +575,7 @@ pub fn createAtWithLayout(
     const worktree_id = try addLinked(allocator, io, env, project_root, session_id, worktree_path, revision, diag);
     errdefer allocator.free(worktree_id);
     // From here on the worktree is registered; a failure below must undo that.
-    errdefer cleanupFailedAdd(allocator, io, env, project_root, worktree_id, worktree_path);
+    errdefer cleanupFailedAdd(allocator, io, env, project_root, worktree_id);
 
     const base_commit = try readHeadWith(allocator, io, env, worktree_path, null, diag);
     errdefer allocator.free(base_commit);
@@ -1005,33 +1005,10 @@ fn addLinked(
     diag: ?*?Diagnostic,
 ) Error![]u8 {
     git.addWorktree(allocator, io, env, project_root, name, worktree_path, revision, diag) catch |err| switch (err) {
-        error.Unsupported => return addLinkedByGit(allocator, io, env, project_root, worktree_path, revision, diag),
         error.Refused => return error.GitFailed,
         else => |e| return e,
     };
     return allocator.dupe(u8, name);
-}
-
-fn addLinkedByGit(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    env: *const std.process.Environ.Map,
-    project_root: []const u8,
-    worktree_path: []const u8,
-    revision: []const u8,
-    diag: ?*?Diagnostic,
-) Error![]u8 {
-    var output = try git.run(allocator, io, env, project_root, &.{
-        "worktree", "add", "--detach", worktree_path, revision,
-    }, diag);
-    defer output.deinit(allocator);
-    switch (output.term) {
-        .exited => |code| if (code != 0) return error.GitFailed,
-        else => return error.GitFailed,
-    }
-    const dotgit_path = try std.fs.path.join(allocator, &.{ worktree_path, ".git" });
-    defer allocator.free(dotgit_path);
-    return readWorktreeId(allocator, io, dotgit_path, diag);
 }
 
 /// True when the worktree could not be removed.
@@ -1041,33 +1018,13 @@ fn removeLinked(
     env: *const std.process.Environ.Map,
     project_root: []const u8,
     worktree_id: []const u8,
-    worktree_path: []const u8,
     diag: ?*?Diagnostic,
 ) Error!bool {
     git.removeWorktree(allocator, io, env, project_root, worktree_id, diag) catch |err| switch (err) {
-        error.Unsupported => return removeLinkedByGit(allocator, io, env, project_root, worktree_path, diag),
         error.Refused => return true,
         else => |e| return e,
     };
     return false;
-}
-
-fn removeLinkedByGit(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    env: *const std.process.Environ.Map,
-    project_root: []const u8,
-    worktree_path: []const u8,
-    diag: ?*?Diagnostic,
-) Error!bool {
-    var output = try git.run(allocator, io, env, project_root, &.{
-        "worktree", "remove", "--force", worktree_path,
-    }, diag);
-    defer output.deinit(allocator);
-    return switch (output.term) {
-        .exited => |code| code != 0,
-        else => true,
-    };
 }
 
 fn cleanupFailedAdd(
@@ -1076,9 +1033,8 @@ fn cleanupFailedAdd(
     env: *const std.process.Environ.Map,
     project_root: []const u8,
     worktree_id: []const u8,
-    worktree_path: []const u8,
 ) void {
-    _ = removeLinked(allocator, io, env, project_root, worktree_id, worktree_path, null) catch {};
+    _ = removeLinked(allocator, io, env, project_root, worktree_id, null) catch {};
 }
 
 fn readWorktreeId(
@@ -1626,7 +1582,7 @@ test "the mount list keeps commondir and gitdir of the worktree's own metadata r
     try worktree.remove(allocator, std.testing.io, &project.env, null);
 }
 
-test "config.worktree stays read only when a project has one" {
+test "a project that already keeps a config.worktree is refused" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1645,19 +1601,15 @@ test "config.worktree stays read only when a project has one" {
     defer worktree_config_output.deinit(allocator);
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, worktree_config_output.term);
 
-    var worktree = try createWithLayout(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", .remapped, null);
-    errdefer worktree.remove(allocator, std.testing.io, &project.env, null) catch {};
-
-    try std.testing.expect(!worktree.worktree_config_worktree_is_scratch);
-
-    const list = try worktree.mounts(allocator);
-    defer allocator.free(list);
-
-    const path = try std.fs.path.join(allocator, &.{ worktree.worktree_meta_target, "config.worktree" });
-    defer allocator.free(path);
-    const mount = mostSpecificMount(list, path) orelse return error.NoMountCoversTheFile;
-    try std.testing.expectEqual(true, mount.read_only);
-    try worktree.remove(allocator, std.testing.io, &project.env, null);
+    // Only git copies this file into a new worktree, so the session is refused
+    // and the reason is said. A project with the extension on and no file of
+    // its own is still made, and the scratch redirect covers it.
+    var diag: ?Diagnostic = null;
+    try std.testing.expectError(
+        error.Unsupported,
+        createWithLayout(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", .remapped, &diag),
+    );
+    try std.testing.expect(diag.? == .repository_unsupported);
 }
 
 test "config.worktree is absent, so create writes an empty scratch file and mounts it read only" {
@@ -3090,50 +3042,6 @@ test "adopt writes over the scratch files of the session and leaves the same byt
     try made.remove(allocator, std.testing.io, &project.env, null);
 }
 
-test "adopt binds the project's own config.worktree when the project has one" {
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try TestProject.init(allocator, tmp);
-    defer project.deinit();
-
-    var config_output = try git.run(allocator, std.testing.io, &project.env, project.root_path, &.{
-        "config", "extensions.worktreeConfig", "true",
-    }, null);
-    defer config_output.deinit(allocator);
-    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, config_output.term);
-
-    var worktree_config_output = try git.run(allocator, std.testing.io, &project.env, project.root_path, &.{
-        "config", "--worktree", "chock.probe", "1",
-    }, null);
-    defer worktree_config_output.deinit(allocator);
-    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, worktree_config_output.term);
-
-    var made = try createWithLayout(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", .remapped, null);
-    errdefer made.remove(allocator, std.testing.io, &project.env, null) catch {};
-    try std.testing.expect(!made.worktree_config_worktree_is_scratch);
-
-    var taken = try adoptWithLayout(
-        allocator,
-        std.testing.io,
-        &project.env,
-        project.root_path,
-        project.scratch_path,
-        "sess1",
-        project.head_sha,
-        .remapped,
-        null,
-    );
-    defer taken.keep(allocator);
-
-    try std.testing.expect(!taken.worktree_config_worktree_is_scratch);
-    try std.testing.expectEqualStrings(
-        made.worktree_config_worktree_source,
-        taken.worktree_config_worktree_source,
-    );
-    try made.remove(allocator, std.testing.io, &project.env, null);
-}
-
 test "git accepts a worktree that ziggit made, and works inside it" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -3259,14 +3167,17 @@ fn projectFile(allocator: std.mem.Allocator, project: *TestProject, rel: []const
     try writeFile(path, contents);
 }
 
-/// The session worktree must hold the bytes real git writes, and ziggit must have declined it.
-fn expectGitFilteredCheckout(allocator: std.mem.Allocator, project: *TestProject, tracked: []const u8, want: []const u8) !void {
+/// A checkout that converts content is refused, and git's own answer shows what
+/// the conversion would have been.
+fn expectRefusedConvertingCheckout(allocator: std.mem.Allocator, project: *TestProject, tracked: []const u8, want: []const u8) !void {
     const probe = try std.fs.path.join(allocator, &.{ project.scratch_path, "probe" });
     defer allocator.free(probe);
+    var diag: ?Diagnostic = null;
     try std.testing.expectError(
         error.Unsupported,
-        git.addWorktree(allocator, std.testing.io, &project.env, project.root_path, "probe", probe, "HEAD", null),
+        git.addWorktree(allocator, std.testing.io, &project.env, project.root_path, "probe", probe, "HEAD", &diag),
     );
+    try std.testing.expect(diag.? == .repository_unsupported);
 
     const oracle = try std.fs.path.join(allocator, &.{ project.scratch_path, "oracle" });
     defer allocator.free(oracle);
@@ -3277,16 +3188,15 @@ fn expectGitFilteredCheckout(allocator: std.mem.Allocator, project: *TestProject
     defer allocator.free(expected);
     try std.testing.expectEqualStrings(want, expected);
 
-    var made = try createWithLayout(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", .remapped, null);
-    defer made.remove(allocator, std.testing.io, &project.env, null) catch {};
-    const made_file = try std.fs.path.join(allocator, &.{ made.path, tracked });
-    defer allocator.free(made_file);
-    const got = try readFile(allocator, made_file);
-    defer allocator.free(got);
-    try std.testing.expectEqualStrings(expected, got);
+    // No session worktree is made at all. A conversion only git applies is a
+    // refusal here, because a git process would run the repository's own hooks.
+    try std.testing.expectError(
+        error.Unsupported,
+        createWithLayout(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", .remapped, null),
+    );
 }
 
-test "a clean and smudge filter makes the worktree come from git" {
+test "a clean and smudge filter refuses the worktree" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3299,10 +3209,10 @@ test "a clean and smudge filter makes the worktree come from git" {
     try gitOk(allocator, &project, project.root_path, &.{ "add", ".gitattributes" });
     try gitOk(allocator, &project, project.root_path, &.{ "commit", "-m", "filter" });
 
-    try expectGitFilteredCheckout(allocator, &project, "tracked.txt", "HELLO\n");
+    try expectRefusedConvertingCheckout(allocator, &project, "tracked.txt", "HELLO\n");
 }
 
-test "core.autocrlf makes the worktree come from git" {
+test "core.autocrlf refuses the worktree" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3310,10 +3220,10 @@ test "core.autocrlf makes the worktree come from git" {
     defer project.deinit();
 
     try gitOk(allocator, &project, project.root_path, &.{ "config", "core.autocrlf", "true" });
-    try expectGitFilteredCheckout(allocator, &project, "tracked.txt", "hello\r\n");
+    try expectRefusedConvertingCheckout(allocator, &project, "tracked.txt", "hello\r\n");
 }
 
-test "an eol attribute in a subdirectory makes the worktree come from git" {
+test "an eol attribute in a subdirectory refuses the worktree" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3325,10 +3235,10 @@ test "an eol attribute in a subdirectory makes the worktree come from git" {
     try gitOk(allocator, &project, project.root_path, &.{ "add", "sub" });
     try gitOk(allocator, &project, project.root_path, &.{ "commit", "-m", "sub" });
 
-    try expectGitFilteredCheckout(allocator, &project, "sub/a.txt", "line\r\n");
+    try expectRefusedConvertingCheckout(allocator, &project, "sub/a.txt", "line\r\n");
 }
 
-test "an eol attribute in info/attributes makes the worktree come from git" {
+test "an eol attribute in info/attributes refuses the worktree" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3336,7 +3246,7 @@ test "an eol attribute in info/attributes makes the worktree come from git" {
     defer project.deinit();
 
     try projectFile(allocator, &project, ".git/info/attributes", "*.txt text eol=crlf\n");
-    try expectGitFilteredCheckout(allocator, &project, "tracked.txt", "hello\r\n");
+    try expectRefusedConvertingCheckout(allocator, &project, "tracked.txt", "hello\r\n");
 }
 
 test "an attribute that does not change file bytes leaves the worktree to ziggit" {
