@@ -20,6 +20,15 @@ let
     // lib.optionalAttrs (cfg.oidcDiscoveryUrl != null) {
       CHOCK_OIDC_DISCOVERY_URL = cfg.oidcDiscoveryUrl;
     }
+    // lib.optionalAttrs (cfg.oidcAdminClaim != null) {
+      CHOCK_OIDC_ADMIN_CLAIM = cfg.oidcAdminClaim;
+    }
+    // lib.optionalAttrs (cfg.oidcAdminValues != [ ]) {
+      CHOCK_OIDC_ADMIN_VALUES = lib.concatStringsSep "," cfg.oidcAdminValues;
+    }
+    // lib.optionalAttrs (cfg.oidcSessionMaxAge != null) {
+      CHOCK_OIDC_SESSION_MAX_AGE = builtins.toString cfg.oidcSessionMaxAge;
+    }
     // lib.optionalAttrs (cfg.oidcAdminSubject != null) {
       CHOCK_OIDC_ADMIN_SUBJECT = cfg.oidcAdminSubject;
     };
@@ -102,6 +111,7 @@ in
     oidcProvider = lib.mkOption {
       type = lib.types.nullOr (
         lib.types.enum [
+          "generic"
           "kanidm"
           "authentik"
           "authelia"
@@ -133,6 +143,30 @@ in
       type = lib.types.nullOr lib.types.str;
       default = null;
       description = "Exact OIDC subject to bootstrap as instance administrator.";
+    };
+
+    oidcAdminClaim = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "chock_role";
+      description = "ID token claim that names the instance role on every OIDC login.";
+    };
+
+    oidcAdminValues = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      example = [
+        "owner"
+        "admin"
+      ];
+      description = "Claim values that give the instance administrator role.";
+    };
+
+    oidcSessionMaxAge = lib.mkOption {
+      type = lib.types.nullOr lib.types.ints.positive;
+      default = null;
+      example = 300;
+      description = "Lifetime in seconds of a login session that came from OIDC.";
     };
 
     web = {
@@ -212,6 +246,18 @@ in
       {
         assertion = cfg.oidcAdminSubject == null || oidcConfigured;
         message = "services.chock-daemon.oidcAdminSubject requires OIDC to be configured.";
+      }
+      {
+        assertion = cfg.oidcAdminClaim == null || oidcConfigured;
+        message = "services.chock-daemon.oidcAdminClaim requires OIDC to be configured.";
+      }
+      {
+        assertion = (cfg.oidcAdminClaim != null) == (cfg.oidcAdminValues != [ ]);
+        message = "services.chock-daemon.oidcAdminClaim and oidcAdminValues must be set together, or every OIDC login becomes a member.";
+      }
+      {
+        assertion = cfg.oidcSessionMaxAge == null || oidcConfigured;
+        message = "services.chock-daemon.oidcSessionMaxAge requires OIDC to be configured.";
       }
       {
         assertion = cfg.oidcDiscoveryUrl == null || oidcConfigured;

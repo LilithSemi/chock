@@ -578,6 +578,8 @@ test "every local documentation link reaches a file and heading" {
         while (try entries.next(testing.io)) |entry| {
             if (entry.kind != .directory) continue;
             if (std.mem.startsWith(u8, entry.name, ".")) continue;
+            // The build writes zig-out, so a path there is an output and not repo content.
+            if (std.mem.eql(u8, entry.name, "zig-out")) continue;
             try tops.append(arena, try std.fmt.allocPrint(arena, "{s}/", .{entry.name}));
         }
     }

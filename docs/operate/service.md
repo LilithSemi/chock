@@ -132,10 +132,27 @@ advertised issuer at startup. Issuers and metadata URLs require HTTPS;
 lookalike hostnames, malformed hostnames, and URL user-info are refused. The
 browser-facing external URL may use HTTP only on exact `localhost`,
 `127.0.0.1`, or `[::1]` hosts during local development.
+
 Set `--oidc-admin-subject` / `CHOCK_OIDC_ADMIN_SUBJECT` to the exact `sub` of
 the operator who should receive the initial instance-admin role. This is an
-explicit OIDC bootstrap mapping, never an email or provider-group mapping; the
-role is persisted locally and profile updates cannot grant or remove it.
+explicit OIDC bootstrap mapping, never an email mapping, and a profile update
+cannot grant or remove it.
+
+To give the provider the role instead, set `--oidc-admin-claim` /
+`CHOCK_OIDC_ADMIN_CLAIM` to the ID token claim that names the role, and
+`--oidc-admin-values` / `CHOCK_OIDC_ADMIN_VALUES` to the comma separated values
+that give instance admin. The claim holds one string or an array of strings.
+Each OIDC login then writes the role: a login whose claim holds one of the
+values becomes an instance admin, and a login whose claim holds none of them
+becomes a member. The bootstrap subject stays an instance admin, so leave that
+subject unset if the provider must be the only authority. With no claim
+configured, no login lowers a role, and only the bootstrap subject reaches
+instance admin.
+
+Set `--oidc-session-max-age` / `CHOCK_OIDC_SESSION_MAX_AGE` to the lifetime in
+seconds of a login session that came from OIDC. The default is 30 days. A short
+lifetime sends the browser back to the provider sooner, which is how a person
+who was removed at the provider loses access to the daemon.
 
 ### Register an OIDC client
 
@@ -157,6 +174,11 @@ secrets in a protected daemon environment file or secret manager, not in Nix
 source, the gateway environment, the database, or browser settings. A public
 PKCE client may omit the secret.
 
+- **Generic:** any identity provider with standard OpenID Connect discovery.
+  Use the exact issuer and leave the discovery override unset, unless the
+  deployment serves metadata at a nonstandard location. Register the callback
+  URI with the authorization-code grant and PKCE `S256`. Chock applies no
+  provider-specific behaviour under this name.
 - **Kanidm:** create a dedicated OAuth2 client, add the exact callback URI, and
   grant the `openid` scope (plus `profile` and `email` when those attributes
   should be provided). Kanidm uses a client-specific issuer:
@@ -567,9 +589,12 @@ environment-configured OIDC credentials in daemon `environmentFiles`; do not
 place OIDC secrets in `web.environmentFiles`. UI-provisioned OIDC secrets are
 stored in daemon private state. Set
 `oidcAdminSubject` only to the exact subject that should bootstrap as an
-instance administrator. `gitAllowedHosts` configures the exact HTTPS Git host
-allowlist. Put database URLs with passwords and other sensitive environment
-values in `environmentFiles`, not inline in a Nix expression. The OIDC NixOS
+instance administrator.
+`oidcAdminClaim` with `oidcAdminValues` gives the provider the instance-admin
+role instead, and `oidcSessionMaxAge` shortens an OIDC login session.
+`gitAllowedHosts` configures the exact HTTPS Git host allowlist. Put database
+URLs with passwords and other sensitive environment values in
+`environmentFiles`, not inline in a Nix expression. The OIDC NixOS
 test boots the daemon and gateway against PostgreSQL, checks schema and state
 persistence, verifies environment isolation and private sockets, and confirms
 that the raw daemon port stays closed. A second NixOS test exercises local

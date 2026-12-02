@@ -10,9 +10,19 @@ const oauth = @import("oauth-core");
 const quarry = @import("quarry");
 
 pub const Provider = enum {
+    /// Standard OIDC discovery, with no provider quirk.
+    generic,
     kanidm,
     authentik,
     authelia,
+};
+
+/// What one verified OIDC login does to the stored instance role.
+pub const RoleDecision = enum {
+    /// The configuration says nothing about roles, so the stored role stands.
+    keep,
+    admin,
+    member,
 };
 
 pub const Oidc = struct {
@@ -26,6 +36,17 @@ pub const Oidc = struct {
     /// not derived from `issuer`. Null uses standard OIDC discovery for every
     /// provider, including Authentik installations configured that way.
     discovery_url: ?[]const u8 = null,
+    /// The ID token claim that names the instance role, such as `chock_role`.
+    /// Null keeps the configured subject as the only way to reach instance
+    /// admin, and then no login lowers a role.
+    admin_claim: ?[]const u8 = null,
+    /// The claim values that give instance admin. A login whose claim holds
+    /// none of them becomes a member.
+    admin_values: []const []const u8 = &.{},
+    /// How long a login session from this provider lives, in seconds. Null
+    /// keeps the daemon default. A short age makes a removed member lose
+    /// daemon access sooner, because the next login goes to the provider.
+    session_max_age: ?u32 = null,
 
     pub fn validate(self: Oidc) error{InvalidOidcConfiguration}!void {
         if (self.issuer.len == 0 or self.client_id.len == 0)
@@ -33,6 +54,60 @@ pub const Oidc = struct {
         if (!isIssuerUrl(self.issuer)) return error.InvalidOidcConfiguration;
         if (self.discovery_url) |url| {
             if (!isHttpsUrl(url)) return error.InvalidOidcConfiguration;
+        }
+        if (self.admin_claim) |claim| {
+            if (claim.len == 0 or claim.len > 128) return error.InvalidOidcConfiguration;
+            if (std.mem.indexOfAny(u8, claim, " \t\r\n\x00") != null)
+                return error.InvalidOidcConfiguration;
+            // With no value to match, every person who signs in becomes a member.
+            if (self.admin_values.len == 0) return error.InvalidOidcConfiguration;
+        } else if (self.admin_values.len != 0) return error.InvalidOidcConfiguration;
+        for (self.admin_values) |value| {
+            if (value.len == 0 or value.len > 256) return error.InvalidOidcConfiguration;
+        }
+        if (self.session_max_age) |seconds| {
+            if (seconds == 0) return error.InvalidOidcConfiguration;
+        }
+    }
+
+    /// Decide the instance role from the values the configured claim holds.
+    /// A claim this provider does not send gives no values, which is not a grant.
+    pub fn roleForClaim(self: Oidc, values: []const []const u8) RoleDecision {
+        if (self.admin_claim == null) return .keep;
+        for (values) |value| {
+            for (self.admin_values) |granted| {
+                if (std.mem.eql(u8, value, granted)) return .admin;
+            }
+        }
+        return .member;
+    }
+
+    /// Read the configured claim out of a verified ID token payload. The claim
+    /// holds one string or an array of strings, and any other shape gives no
+    /// values.
+    pub fn claimValues(
+        self: Oidc,
+        arena: std.mem.Allocator,
+        payload: []const u8,
+    ) std.mem.Allocator.Error![]const []const u8 {
+        const claim = self.admin_claim orelse return &.{};
+        const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, payload, .{}) catch return &.{};
+        if (parsed != .object) return &.{};
+        switch (parsed.object.get(claim) orelse return &.{}) {
+            .string => |one| {
+                const single = try arena.alloc([]const u8, 1);
+                single[0] = one;
+                return single;
+            },
+            .array => |items| {
+                var values: std.ArrayList([]const u8) = .empty;
+                for (items.items) |item| switch (item) {
+                    .string => |one| try values.append(arena, one),
+                    else => {},
+                };
+                return values.toOwnedSlice(arena);
+            },
+            else => return &.{},
         }
     }
 
@@ -618,8 +693,8 @@ pub const Database = struct {
     }
 
     /// Resolve a verified OIDC identity into this daemon's local identity.
-    /// Profile changes update attributes but cannot change local roles. Only
-    /// an explicitly configured OIDC subject can bootstrap or regain admin.
+    /// Profile changes update attributes. The stored role changes only when
+    /// the configuration decides it, by a configured subject or an admin claim.
     pub fn resolveIdentity(
         self: *Database,
         gpa: std.mem.Allocator,
@@ -627,7 +702,7 @@ pub const Database = struct {
         issuer: []const u8,
         verified: oauth.oidc.Verified,
         display_name: ?[]const u8,
-        instance_admin: bool,
+        role: RoleDecision,
         now_ms: i64,
     ) (quarry.Error || std.Io.RandomSecureError || error{ InvalidIdentity, UnexpectedResult })!Identity {
         if (issuer.len == 0 or verified.subject.len == 0) return error.InvalidIdentity;
@@ -672,21 +747,28 @@ pub const Database = struct {
         if (stored_id.len != id.len or !isUuid(stored_id)) return error.UnexpectedResult;
         @memcpy(&id, stored_id);
         try cursor.finish();
-        if (instance_admin) {
-            const admin_types = [_]quarry.TypeId{self.text_type};
-            const promote = try connection.prepare(
-                "UPDATE identities SET instance_role = 'instance_admin' WHERE id = $1",
-                &admin_types,
+        const target = switch (role) {
+            .keep => return .{ .id = id, .instance_role = stored_role },
+            .admin => "instance_admin",
+            .member => "member",
+        };
+        if (!std.mem.eql(u8, stored_role, target)) {
+            const role_types = [_]quarry.TypeId{ self.text_type, self.text_type };
+            const update = try connection.prepare(
+                "UPDATE identities SET instance_role = $1 WHERE id = $2",
+                &role_types,
                 null,
             );
-            const promote_params = [_]quarry.Param{textParam(self.text_type, &id)};
-            var promote_cursor = try connection.execute(promote, &promote_params, null);
-            try promote_cursor.finish();
-            const admin_role = try gpa.dupe(u8, "instance_admin");
-            gpa.free(stored_role);
-            return .{ .id = id, .instance_role = admin_role };
+            const role_params = [_]quarry.Param{
+                textParam(self.text_type, target),
+                textParam(self.text_type, &id),
+            };
+            var role_cursor = try connection.execute(update, &role_params, null);
+            try role_cursor.finish();
         }
-        return .{ .id = id, .instance_role = stored_role };
+        const decided_role = try gpa.dupe(u8, target);
+        gpa.free(stored_role);
+        return .{ .id = id, .instance_role = decided_role };
     }
 
     /// Atomically create the first service-managed account and select local
@@ -4643,6 +4725,52 @@ test "OIDC issuer and discovery configuration requires safe HTTPS URLs" {
     }).validate());
 }
 
+test "an admin claim decides the role, and a claim with no value is refused" {
+    const unmanaged: Oidc = .{ .provider = .authentik, .issuer = "https://id.example", .client_id = "chock" };
+    try unmanaged.validate();
+    try std.testing.expectEqual(RoleDecision.keep, unmanaged.roleForClaim(&.{"owner"}));
+
+    const managed: Oidc = .{
+        .provider = .authentik,
+        .issuer = "https://id.example",
+        .client_id = "chock",
+        .admin_claim = "chock_role",
+        .admin_values = &.{ "owner", "admin" },
+        .session_max_age = 300,
+    };
+    try managed.validate();
+    try std.testing.expectEqual(RoleDecision.admin, managed.roleForClaim(&.{ "member", "admin" }));
+    try std.testing.expectEqual(RoleDecision.member, managed.roleForClaim(&.{"viewer"}));
+    try std.testing.expectEqual(RoleDecision.member, managed.roleForClaim(&.{}));
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const one = try managed.claimValues(arena, "{\"chock_role\":\"owner\"}");
+    try std.testing.expectEqual(@as(usize, 1), one.len);
+    try std.testing.expectEqualStrings("owner", one[0]);
+    const many = try managed.claimValues(arena, "{\"chock_role\":[\"viewer\",\"admin\"]}");
+    try std.testing.expectEqual(@as(usize, 2), many.len);
+    try std.testing.expectEqualStrings("admin", many[1]);
+    try std.testing.expectEqual(RoleDecision.admin, managed.roleForClaim(many));
+    // A number, a missing claim, and a payload that is not an object give nothing.
+    try std.testing.expectEqual(@as(usize, 0), (try managed.claimValues(arena, "{\"chock_role\":7}")).len);
+    try std.testing.expectEqual(@as(usize, 0), (try managed.claimValues(arena, "{\"sub\":\"a\"}")).len);
+    try std.testing.expectEqual(@as(usize, 0), (try managed.claimValues(arena, "[]")).len);
+    try std.testing.expectEqual(@as(usize, 0), (try unmanaged.claimValues(arena, "{\"chock_role\":\"owner\"}")).len);
+
+    for ([_]Oidc{
+        .{ .provider = .kanidm, .issuer = "https://id.example", .client_id = "chock", .admin_claim = "chock_role" },
+        .{ .provider = .kanidm, .issuer = "https://id.example", .client_id = "chock", .admin_claim = "", .admin_values = &.{"owner"} },
+        .{ .provider = .kanidm, .issuer = "https://id.example", .client_id = "chock", .admin_claim = "chock role", .admin_values = &.{"owner"} },
+        .{ .provider = .kanidm, .issuer = "https://id.example", .client_id = "chock", .admin_claim = "chock_role", .admin_values = &.{""} },
+        .{ .provider = .kanidm, .issuer = "https://id.example", .client_id = "chock", .admin_values = &.{"owner"} },
+        .{ .provider = .kanidm, .issuer = "https://id.example", .client_id = "chock", .session_max_age = 0 },
+    }) |config| {
+        try std.testing.expectError(error.InvalidOidcConfiguration, config.validate());
+    }
+}
+
 test "Authentik application discovery stays bound to the configured issuer" {
     const config: Oidc = .{
         .provider = .authentik,
@@ -4845,7 +4973,7 @@ test "verified identity resolution uses UUIDs and preserves local roles" {
         .subject = "person-1",
         .email = "old@example.test",
         .payload = "{}",
-    }, "Old", false, 2);
+    }, "Old", .keep, 2);
     defer gpa.free(first.instance_role);
     try std.testing.expect(isUuid(&first.id));
     try std.testing.expectEqualStrings("member", first.instance_role);
@@ -4854,7 +4982,7 @@ test "verified identity resolution uses UUIDs and preserves local roles" {
         .subject = "person-1",
         .email = "new@example.test",
         .payload = "{}",
-    }, "New", false, 3);
+    }, "New", .keep, 3);
     defer gpa.free(second.instance_role);
     try std.testing.expectEqualStrings(&first.id, &second.id);
     try std.testing.expectEqualStrings("member", second.instance_role);
@@ -4896,20 +5024,20 @@ test "verified identity resolution uses UUIDs and preserves local roles" {
         .subject = "person-2",
         .email = "shared@example.test",
         .payload = "{}",
-    }, "Shared", false, 4);
+    }, "Shared", .keep, 4);
     defer gpa.free(shared.instance_role);
     try std.testing.expectError(error.NotProjectManager, database.setProjectArchived(&shared.id, &git_project_id, true));
     const invited_identity = try database.resolveIdentity(gpa, std.testing.io, "https://id.example", .{
         .subject = "person-3",
         .email = "invited@example.test",
         .payload = "{}",
-    }, "Invited", false, 4);
+    }, "Invited", .keep, 4);
     defer gpa.free(invited_identity.instance_role);
     const outside_identity = try database.resolveIdentity(gpa, std.testing.io, "https://id.example", .{
         .subject = "person-4",
         .email = "outside@example.test",
         .payload = "{}",
-    }, "Outside", false, 4);
+    }, "Outside", .keep, 4);
     defer gpa.free(outside_identity.instance_role);
     const team_id = try database.createTeam(std.testing.io, &second.id, "Reviewers", 5);
     try std.testing.expect(isUuid(&team_id));
@@ -5573,7 +5701,7 @@ test "verified identity resolution uses UUIDs and preserves local roles" {
         .subject = "person-1",
         .email = "new@example.test",
         .payload = "{}",
-    }, "New", true, 8);
+    }, "New", .admin, 8);
     defer gpa.free(promoted.instance_role);
     try std.testing.expectEqualStrings(&first.id, &promoted.id);
     try std.testing.expectEqualStrings("instance_admin", promoted.instance_role);
@@ -5604,7 +5732,7 @@ test "verified identity resolution uses UUIDs and preserves local roles" {
         "https://id.example",
         .{ .subject = "person-2", .email = "shared@example.test", .payload = "{}" },
         "Shared",
-        false,
+        .keep,
         10,
     );
     defer gpa.free(promoted_second.instance_role);
@@ -5618,7 +5746,7 @@ test "verified identity resolution uses UUIDs and preserves local roles" {
         .subject = "person-1",
         .email = "new@example.test",
         .payload = "{}",
-    }, "New", false, 9);
+    }, "New", .keep, 9);
     defer gpa.free(still_admin.instance_role);
     try std.testing.expectEqualStrings("instance_admin", still_admin.instance_role);
 
@@ -5632,11 +5760,28 @@ test "verified identity resolution uses UUIDs and preserves local roles" {
         18,
     ));
 
+    // A claim that no longer grants admin lowers the stored role, and the next
+    // login reads that role back.
+    const lowered = try database.resolveIdentity(gpa, std.testing.io, "https://id.example", .{
+        .subject = "person-1",
+        .email = "new@example.test",
+        .payload = "{}",
+    }, "New", .member, 19);
+    defer gpa.free(lowered.instance_role);
+    try std.testing.expectEqualStrings("member", lowered.instance_role);
+    const stays_member = try database.resolveIdentity(gpa, std.testing.io, "https://id.example", .{
+        .subject = "person-1",
+        .email = "new@example.test",
+        .payload = "{}",
+    }, "New", .keep, 20);
+    defer gpa.free(stays_member.instance_role);
+    try std.testing.expectEqualStrings("member", stays_member.instance_role);
+
     try std.testing.expectError(error.InvalidIdentity, database.resolveIdentity(gpa, std.testing.io, "https://id.example", .{
         .subject = "",
         .email = null,
         .payload = "{}",
-    }, null, false, 4));
+    }, null, .keep, 4));
 }
 
 test "first local administrator uses Argon2id and setup is one-time" {
@@ -5849,13 +5994,13 @@ test "instance access export includes shared ACL state without invitation bearer
         .subject = "admin",
         .email = "admin@example.test",
         .payload = "{}",
-    }, "Admin", true, 10);
+    }, "Admin", .admin, 10);
     defer std.testing.allocator.free(admin.instance_role);
     const member = try database.resolveIdentity(std.testing.allocator, std.testing.io, "https://id.example", .{
         .subject = "member",
         .email = "member@example.test",
         .payload = "{}",
-    }, "Member", false, 11);
+    }, "Member", .keep, 11);
     defer std.testing.allocator.free(member.instance_role);
 
     const team = try database.createTeam(std.testing.io, &admin.id, "Reviewers", 12);
@@ -5915,13 +6060,13 @@ test "PostgreSQL persists identities teams shared sessions and revocation" {
         .subject = "admin",
         .email = "admin@example.test",
         .payload = "{}",
-    }, "Admin", true, now_ms);
+    }, "Admin", .admin, now_ms);
     defer gpa.free(admin.instance_role);
     const member = try database.resolveIdentity(gpa, std.testing.io, issuer, .{
         .subject = "member",
         .email = "member@example.test",
         .payload = "{}",
-    }, "Member", false, now_ms + 1);
+    }, "Member", .keep, now_ms + 1);
     defer gpa.free(member.instance_role);
 
     const team_id = try database.createTeam(std.testing.io, &admin.id, "PostgreSQL team", now_ms + 2);
@@ -5964,13 +6109,13 @@ test "a wildcard project is not a directory, and an administrator is never denie
         .subject = "admin",
         .email = "admin@example.test",
         .payload = "{}",
-    }, "Admin", true, 1);
+    }, "Admin", .admin, 1);
     defer gpa.free(admin.instance_role);
     const member = try database.resolveIdentity(gpa, std.testing.io, "https://id.example", .{
         .subject = "member",
         .email = "member@example.test",
         .payload = "{}",
-    }, "Member", false, 2);
+    }, "Member", .keep, 2);
     defer gpa.free(member.instance_role);
     const admin_login = try database.createLoginSession(std.testing.io, &admin.id, 3, 1000);
     const member_login = try database.createLoginSession(std.testing.io, &member.id, 3, 1000);

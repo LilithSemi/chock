@@ -86,11 +86,14 @@ const usage_text =
     \\                   prints it. Default 7373.
     \\  --database <url> Quarry database URL. Defaults to daemon.sqlite in the
     \\                   state directory. CHOCK_DATABASE_URL is the environment default.
-    \\  --oidc-provider <name> kanidm, authentik, or authelia. Also CHOCK_OIDC_PROVIDER.
+    \\  --oidc-provider <name> generic, kanidm, authentik, or authelia. Also CHOCK_OIDC_PROVIDER.
     \\  --oidc-issuer <url>   Exact issuer URL. Also CHOCK_OIDC_ISSUER.
     \\  --oidc-client-id <id> Public OIDC client ID. Also CHOCK_OIDC_CLIENT_ID.
     \\  --oidc-discovery-url <url> Override discovery metadata URL when needed.
     \\  --oidc-admin-subject <sub> Explicit OIDC subject to grant instance admin. Also CHOCK_OIDC_ADMIN_SUBJECT.
+    \\  --oidc-admin-claim <name> ID token claim that names the instance role. Also CHOCK_OIDC_ADMIN_CLAIM.
+    \\  --oidc-admin-values <a,b> Claim values that give instance admin. Also CHOCK_OIDC_ADMIN_VALUES.
+    \\  --oidc-session-max-age <seconds> Login session lifetime for OIDC logins. Also CHOCK_OIDC_SESSION_MAX_AGE.
     \\  CHOCK_GIT_ALLOWED_HOSTS Comma-separated exact HTTPS Git host allowlist for project provisioning.
     \\
     \\Chock does no authentication over a network, and a TCP connection carries
@@ -482,19 +485,20 @@ pub fn main(
         return Exit.usage.code();
     };
 
-    var oidc = configuredOidc(options, &env) catch |err| switch (err) {
+    var oidc = configuredOidc(arena, options, &env) catch |err| switch (err) {
         error.IncompleteOidcConfiguration => {
             tty.print(.err, "chock daemon: OIDC needs a provider, issuer, and client ID.\n", .{});
             return Exit.usage.code();
         },
         error.InvalidOidcProvider => {
-            tty.print(.err, "chock daemon: OIDC provider must be kanidm, authentik, or authelia.\n", .{});
+            tty.print(.err, "chock daemon: OIDC provider must be generic, kanidm, authentik, or authelia.\n", .{});
             return Exit.usage.code();
         },
         error.InvalidOidcConfiguration => {
             tty.print(.err, "chock daemon: OIDC issuer and discovery URLs must use HTTPS (HTTP is allowed only for loopback development).\n", .{});
             return Exit.usage.code();
         },
+        error.OutOfMemory => return Exit.faulted.code(),
     };
     if (oidc == null) {
         daemon.persisted_oidc_config = service_oidc_config.load(gpa, io, daemon.oidc_config_path) catch |err| switch (err) {
@@ -511,6 +515,9 @@ pub fn main(
                 .client_id = stored.client_id,
                 .client_secret = stored.client_secret,
                 .discovery_url = stored.discovery_url,
+                .admin_claim = stored.admin_claim,
+                .admin_values = stored.admin_values,
+                .session_max_age = stored.session_max_age,
             };
         }
     }
@@ -959,6 +966,8 @@ const AuthAssertion = struct {
     subject: []const u8,
     email: ?[]const u8 = null,
     display_name: ?[]const u8 = null,
+    /// The values the configured admin claim held in the verified ID token.
+    claim_values: []const []const u8 = &.{},
 };
 
 const LocalCredentials = struct { username: []const u8, password: []const u8 };
@@ -978,6 +987,9 @@ fn cloneOidcConfig(gpa: std.mem.Allocator, input: service_oidc_config.Config) !s
     owned.client_id = try gpa.dupe(u8, input.client_id);
     owned.client_secret = if (input.client_secret) |secret| try gpa.dupe(u8, secret) else null;
     owned.admin_subject = try gpa.dupe(u8, input.admin_subject);
+    owned.admin_claim = if (input.admin_claim) |claim| try gpa.dupe(u8, claim) else null;
+    owned.admin_values = try service_oidc_config.dupeValues(gpa, input.admin_values);
+    owned.session_max_age = input.session_max_age;
     return owned;
 }
 
@@ -1059,6 +1071,9 @@ fn handleAuthOidcSetup(
         .client_id = input.client_id,
         .client_secret = input.client_secret,
         .discovery_url = input.discovery_url,
+        .admin_claim = input.admin_claim,
+        .admin_values = input.admin_values,
+        .session_max_age = input.session_max_age,
     };
     var transport = oidc_transport.init(daemon.io, daemon.env.get("SSL_CERT_FILE"));
     const metadata = config.discover(daemon.arena, transport.transport()) catch {
@@ -1082,6 +1097,9 @@ fn handleAuthOidcSetup(
         .client_id = owned.client_id,
         .client_secret = owned.client_secret,
         .discovery_url = owned.discovery_url,
+        .admin_claim = owned.admin_claim,
+        .admin_values = owned.admin_values,
+        .session_max_age = owned.session_max_age,
     };
     daemon.oidc_admin_subject = owned.admin_subject;
     daemon.oidc_metadata = metadata;
@@ -1336,11 +1354,16 @@ fn handleAuthOidcExchange(
     };
     const Profile = struct { name: ?[]const u8 = null };
     const profile = std.json.parseFromSliceLeaky(Profile, arena, verified.payload, .{ .ignore_unknown_fields = true }) catch Profile{};
+    const claim_values = oidc.claimValues(arena, verified.payload) catch {
+        fail(writer, "the verified identity could not be read");
+        return;
+    };
     const assertion = std.json.Stringify.valueAlloc(arena, .{
         .issuer = oidc.issuer,
         .subject = verified.subject,
         .email = verified.email,
         .display_name = profile.name,
+        .claim_values = claim_values,
     }, .{ .emit_null_optional_fields = false }) catch {
         fail(writer, "the verified identity could not be encoded");
         return;
@@ -1386,16 +1409,24 @@ fn handleAuthLogin(daemon: *Daemon, arena: std.mem.Allocator, writer: *std.Io.Wr
         return;
     };
     const now_ms = std.Io.Timestamp.now(daemon.io, .real).toMilliseconds();
+    var role = oidc.roleForClaim(assertion.claim_values);
+    if (daemon.oidc_admin_subject) |subject| {
+        if (std.mem.eql(u8, subject, assertion.subject)) role = .admin;
+    }
     const identity = database.resolveIdentity(daemon.gpa, daemon.io, assertion.issuer, .{
         .subject = assertion.subject,
         .email = assertion.email,
         .payload = decoded,
-    }, assertion.display_name, if (daemon.oidc_admin_subject) |subject| std.mem.eql(u8, subject, assertion.subject) else false, now_ms) catch {
+    }, assertion.display_name, role, now_ms) catch {
         fail(writer, "the verified identity could not be recorded");
         return;
     };
     defer daemon.gpa.free(identity.instance_role);
-    const expires_ms = std.math.add(i64, now_ms, login_session_ms) catch {
+    const lifetime_ms: i64 = if (oidc.session_max_age) |seconds|
+        @as(i64, seconds) * std.time.ms_per_s
+    else
+        login_session_ms;
+    const expires_ms = std.math.add(i64, now_ms, lifetime_ms) catch {
         fail(writer, "the login session expiry overflowed");
         return;
     };
@@ -5266,18 +5297,47 @@ const Options = struct {
     oidc_client_id: ?[]const u8 = null,
     oidc_discovery_url: ?[]const u8 = null,
     oidc_admin_subject: ?[]const u8 = null,
+    oidc_admin_claim: ?[]const u8 = null,
+    oidc_admin_values: ?[]const u8 = null,
+    oidc_session_max_age: ?u32 = null,
 };
 
+/// Split a comma separated list of claim values. An empty element is a
+/// mistake in the configuration and not an empty list.
+fn claimValueList(
+    arena: std.mem.Allocator,
+    text: []const u8,
+) error{ InvalidOidcConfiguration, OutOfMemory }![]const []const u8 {
+    var values: std.ArrayList([]const u8) = .empty;
+    var parts = std.mem.splitScalar(u8, text, ',');
+    while (parts.next()) |part| {
+        const value = std.mem.trim(u8, part, " \t");
+        if (value.len == 0) return error.InvalidOidcConfiguration;
+        try values.append(arena, value);
+    }
+    return values.toOwnedSlice(arena);
+}
+
 fn configuredOidc(
+    arena: std.mem.Allocator,
     options: Options,
     env: *const std.process.Environ.Map,
-) error{ IncompleteOidcConfiguration, InvalidOidcProvider, InvalidOidcConfiguration }!?daemon_state.Oidc {
+) error{ IncompleteOidcConfiguration, InvalidOidcProvider, InvalidOidcConfiguration, OutOfMemory }!?daemon_state.Oidc {
     const provider_name = options.oidc_provider orelse env.get("CHOCK_OIDC_PROVIDER");
     const issuer = options.oidc_issuer orelse env.get("CHOCK_OIDC_ISSUER");
     const client_id = options.oidc_client_id orelse env.get("CHOCK_OIDC_CLIENT_ID");
     const discovery_url = options.oidc_discovery_url orelse env.get("CHOCK_OIDC_DISCOVERY_URL");
     const admin_subject = options.oidc_admin_subject orelse env.get("CHOCK_OIDC_ADMIN_SUBJECT");
-    if (provider_name == null and issuer == null and client_id == null and discovery_url == null and admin_subject == null) return null;
+    const admin_claim = options.oidc_admin_claim orelse env.get("CHOCK_OIDC_ADMIN_CLAIM");
+    const admin_values_text = options.oidc_admin_values orelse env.get("CHOCK_OIDC_ADMIN_VALUES");
+    var session_max_age = options.oidc_session_max_age;
+    if (session_max_age == null) {
+        if (env.get("CHOCK_OIDC_SESSION_MAX_AGE")) |text|
+            session_max_age = std.fmt.parseInt(u32, text, 10) catch return error.InvalidOidcConfiguration;
+    }
+    if (provider_name == null and issuer == null and client_id == null and discovery_url == null and
+        admin_subject == null and admin_claim == null and admin_values_text == null and
+        session_max_age == null) return null;
     if (admin_subject) |subject| if (subject.len == 0 or subject.len > 512 or
         std.mem.indexOfAny(u8, subject, "\t\r\n\x00") != null) return error.InvalidOidcConfiguration;
     const provider_text = provider_name orelse return error.IncompleteOidcConfiguration;
@@ -5290,6 +5350,9 @@ fn configuredOidc(
         .client_id = configured_client_id,
         .client_secret = env.get("CHOCK_OIDC_CLIENT_SECRET"),
         .discovery_url = discovery_url,
+        .admin_claim = admin_claim,
+        .admin_values = if (admin_values_text) |text| try claimValueList(arena, text) else &.{},
+        .session_max_age = session_max_age,
     };
     try config.validate();
     return config;
@@ -5372,7 +5435,21 @@ fn parseOptions(args: []const []const u8) ParseError!Options {
             continue;
         }
 
-        const oidc_option: ?*?[]const u8 = if (std.mem.eql(u8, argument, "--oidc-provider")) &options.oidc_provider else if (std.mem.eql(u8, argument, "--oidc-issuer")) &options.oidc_issuer else if (std.mem.eql(u8, argument, "--oidc-client-id")) &options.oidc_client_id else if (std.mem.eql(u8, argument, "--oidc-discovery-url")) &options.oidc_discovery_url else if (std.mem.eql(u8, argument, "--oidc-admin-subject")) &options.oidc_admin_subject else null;
+        if (std.mem.eql(u8, argument, "--oidc-session-max-age")) {
+            index += 1;
+            if (index >= args.len) {
+                tty.print(.err, "chock daemon: --oidc-session-max-age needs a value.\n\n", .{});
+                tty.print(.err, "{s}", .{usage_text});
+                return error.BadArguments;
+            }
+            options.oidc_session_max_age = std.fmt.parseInt(u32, args[index], 10) catch {
+                tty.print(.err, "chock daemon: --oidc-session-max-age takes seconds, and \"{s}\" is not a count.\n", .{args[index]});
+                return error.BadArguments;
+            };
+            continue;
+        }
+
+        const oidc_option: ?*?[]const u8 = if (std.mem.eql(u8, argument, "--oidc-provider")) &options.oidc_provider else if (std.mem.eql(u8, argument, "--oidc-issuer")) &options.oidc_issuer else if (std.mem.eql(u8, argument, "--oidc-client-id")) &options.oidc_client_id else if (std.mem.eql(u8, argument, "--oidc-discovery-url")) &options.oidc_discovery_url else if (std.mem.eql(u8, argument, "--oidc-admin-subject")) &options.oidc_admin_subject else if (std.mem.eql(u8, argument, "--oidc-admin-claim")) &options.oidc_admin_claim else if (std.mem.eql(u8, argument, "--oidc-admin-values")) &options.oidc_admin_values else null;
         if (oidc_option) |destination| {
             index += 1;
             if (index >= args.len or args[index].len == 0) {
@@ -5531,7 +5608,10 @@ test "nothing but the unix socket is listened on until --host says so" {
 test "OIDC provider configuration is explicit and validates the selected issuer" {
     var env = std.process.Environ.Map.init(testing.allocator);
     defer env.deinit();
-    try testing.expect((try configuredOidc(Options{}, &env)) == null);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expect((try configuredOidc(arena, Options{}, &env)) == null);
 
     const options = try parseOptions(&.{
         "--oidc-provider",      "authentik",
@@ -5540,15 +5620,49 @@ test "OIDC provider configuration is explicit and validates the selected issuer"
         "--oidc-discovery-url", "https://auth.example/application/o/chock/.well-known/openid-configuration",
         "--oidc-admin-subject", "a4e0d-owner-subject",
     });
-    const configured = (try configuredOidc(options, &env)).?;
+    const configured = (try configuredOidc(arena, options, &env)).?;
     try testing.expectEqual(daemon_state.Provider.authentik, configured.provider);
     try testing.expectEqualStrings("https://auth.example/application/o/chock/", configured.issuer);
     try testing.expectEqualStrings("chock-mobile-and-web", configured.client_id);
     try testing.expectEqualStrings("https://auth.example/application/o/chock/.well-known/openid-configuration", configured.discovery_url.?);
     try testing.expectEqualStrings("a4e0d-owner-subject", options.oidc_admin_subject.?);
+    try testing.expect(configured.admin_claim == null);
+    try testing.expect(configured.session_max_age == null);
 
-    for ([_][]const u8{ "kanidm", "authentik", "authelia" }) |provider_name| {
-        const provider_config = (try configuredOidc(.{
+    const by_claim = try parseOptions(&.{
+        "--oidc-provider",        "authentik",
+        "--oidc-issuer",          "https://auth.example",
+        "--oidc-client-id",       "chock",
+        "--oidc-admin-claim",     "chock_role",
+        "--oidc-admin-values",    "owner, admin",
+        "--oidc-session-max-age", "300",
+    });
+    const claimed = (try configuredOidc(arena, by_claim, &env)).?;
+    try testing.expectEqualStrings("chock_role", claimed.admin_claim.?);
+    try testing.expectEqual(@as(usize, 2), claimed.admin_values.len);
+    try testing.expectEqualStrings("owner", claimed.admin_values[0]);
+    try testing.expectEqualStrings("admin", claimed.admin_values[1]);
+    try testing.expectEqual(@as(?u32, 300), claimed.session_max_age);
+    try testing.expectEqual(daemon_state.RoleDecision.admin, claimed.roleForClaim(&.{"admin"}));
+    try testing.expectEqual(daemon_state.RoleDecision.member, claimed.roleForClaim(&.{"viewer"}));
+
+    // A claim with nothing to match, and a list with a hole in it, are refused.
+    try testing.expectError(error.InvalidOidcConfiguration, configuredOidc(arena, .{
+        .oidc_provider = "authentik",
+        .oidc_issuer = "https://auth.example",
+        .oidc_client_id = "chock",
+        .oidc_admin_claim = "chock_role",
+    }, &env));
+    try testing.expectError(error.InvalidOidcConfiguration, configuredOidc(arena, .{
+        .oidc_provider = "authentik",
+        .oidc_issuer = "https://auth.example",
+        .oidc_client_id = "chock",
+        .oidc_admin_claim = "chock_role",
+        .oidc_admin_values = "owner,,admin",
+    }, &env));
+
+    for ([_][]const u8{ "generic", "kanidm", "authentik", "authelia" }) |provider_name| {
+        const provider_config = (try configuredOidc(arena, .{
             .oidc_provider = provider_name,
             .oidc_issuer = "https://identity.example",
             .oidc_client_id = "chock-service",
@@ -5557,18 +5671,19 @@ test "OIDC provider configuration is explicit and validates the selected issuer"
         try testing.expectEqualStrings("https://identity.example", provider_config.issuer);
     }
     try testing.expectError(error.IncompleteOidcConfiguration, configuredOidc(
+        arena,
         try parseOptions(&.{ "--oidc-admin-subject", "owner-subject" }),
         &env,
     ));
 
     const partial = try parseOptions(&.{ "--oidc-issuer", "https://auth.example" });
-    try testing.expectError(error.IncompleteOidcConfiguration, configuredOidc(partial, &env));
+    try testing.expectError(error.IncompleteOidcConfiguration, configuredOidc(arena, partial, &env));
     const bad_provider = try parseOptions(&.{
         "--oidc-provider",  "other",
         "--oidc-issuer",    "https://auth.example",
         "--oidc-client-id", "chock",
     });
-    try testing.expectError(error.InvalidOidcProvider, configuredOidc(bad_provider, &env));
+    try testing.expectError(error.InvalidOidcProvider, configuredOidc(arena, bad_provider, &env));
 }
 
 test "the control socket serves the user that started the daemon and nobody else" {
@@ -5715,11 +5830,15 @@ test "the port and the socket parse, and a value that is not one is refused by n
     try testing.expectError(error.BadArguments, parseOptions(&.{ "--socket", "d.sock" }));
     try testing.expect(std.mem.indexOf(u8, said.err(), "absolute") != null);
 
-    for ([_][]const u8{ "--port", "--host", "--socket", "--socket-group" }) |flag| {
+    for ([_][]const u8{ "--port", "--host", "--socket", "--socket-group", "--oidc-session-max-age" }) |flag| {
         said.clear();
         try testing.expectError(error.BadArguments, parseOptions(&.{flag}));
         try testing.expect(std.mem.indexOf(u8, said.err(), flag) != null);
     }
+
+    said.clear();
+    try testing.expectError(error.BadArguments, parseOptions(&.{ "--oidc-session-max-age", "soon" }));
+    try testing.expect(std.mem.indexOf(u8, said.err(), "--oidc-session-max-age") != null);
 
     said.clear();
     try testing.expectError(error.BadArguments, parseOptions(&.{"--nonsense"}));
