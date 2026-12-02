@@ -94,6 +94,97 @@ pub fn writeCommit(gpa: std.mem.Allocator, repo: *ziggit.Repository, what: Commi
     return repo.odb.write(.commit, payload.written(), null);
 }
 
+/// What HEAD names where a commit is about to land.
+const Head = struct {
+    /// The branch HEAD points at, or null for a detached HEAD.
+    branch: ?[]const u8,
+    /// The commit that branch holds, or null for a branch with no commit yet.
+    tip: ?ziggit.Oid,
+};
+
+fn headOf(gpa: std.mem.Allocator, repo: *ziggit.Repository) !Head {
+    var ref = repo.refs.lookup("HEAD", null) catch |err| switch (err) {
+        error.RefNotFound => return .{ .branch = null, .tip = null },
+        else => |e| return e,
+    };
+    defer ref.deinit(gpa);
+    switch (ref.target) {
+        .oid => |oid| return .{ .branch = null, .tip = oid },
+        .symbolic => |name| {
+            const owned = try gpa.dupe(u8, name);
+            const tip = repo.refs.resolve(owned, null) catch |err| switch (err) {
+                error.RefNotFound => null,
+                else => |e| return e,
+            };
+            return .{ .branch = owned, .tip = tip };
+        },
+    }
+}
+
+/// What a commit records besides its tree.
+pub const Recording = struct {
+    /// Null takes every change in the worktree, the way `git commit -a` does.
+    /// A path named here is taken from the worktree and every other path stays
+    /// at HEAD, the way `git commit -- <paths>` does.
+    paths: ?[]const []const u8,
+    message: []const u8,
+    /// Seconds since the epoch, for both the author and the committer line.
+    when: i64,
+};
+
+/// Records the worktree as one commit, moves what HEAD names onto it, and leaves
+/// the index holding the committed tree. This is `git commit` without a git
+/// process, so none of the repository's own hooks and filters run.
+///
+/// The author and the committer both come from `user.name` and `user.email` in
+/// the repository's own config. With neither set this refuses, exactly as git
+/// refuses a commit it cannot attribute.
+pub fn commit(gpa: std.mem.Allocator, io: std.Io, repo: *ziggit.Repository, what: Recording) !ziggit.Oid {
+    const who = repo.refs.committer orelse return error.NoCommitterIdentity;
+    const head = try headOf(gpa, repo);
+    defer if (head.branch) |name| gpa.free(name);
+    const head_tree: ?ziggit.Oid = if (head.tip) |tip|
+        try ziggit.peel(gpa, repo, tip, .tree)
+    else
+        null;
+
+    var index = try commitIndex(gpa, io, repo, head_tree, what.paths);
+    defer index.deinit();
+    const tree = try ziggit.writeTreeFromIndex(gpa, &repo.odb, index, null);
+    // Git refuses a commit that records nothing, and so does this: a named path
+    // that is already committed would otherwise make an empty commit.
+    if (head_tree) |held| if (tree.eql(held)) return error.NothingToCommit;
+
+    const identity = who.at(what.when);
+    const parents: []const ziggit.Oid = if (head.tip) |tip| &.{tip} else &.{};
+    const id = try writeCommit(gpa, repo, .{
+        .tree = tree,
+        .parents = parents,
+        .message = what.message,
+        .author = identity,
+        .committer = identity,
+    });
+
+    // The index before the ref. A ref move that then fails leaves the index
+    // holding the work as staged, which reads as a `git add` and nothing worse.
+    // The other order would leave a reader seeing the commit staged in reverse.
+    try ziggit.writeWorktreeIndex(index, io, repo.layout.git_dir, repo.format);
+
+    const reflog = try std.fmt.allocPrint(gpa, "commit: {s}", .{reflogSubject(what.message)});
+    defer gpa.free(reflog);
+    if (head.branch) |name|
+        try repo.refs.update(name, id, head.tip, reflog, null)
+    else
+        try repo.refs.setHeadDetached(id, reflog, null);
+    return id;
+}
+
+/// A reflog line holds one line and no tab, so only the message's first line goes in it.
+fn reflogSubject(message: []const u8) []const u8 {
+    const first = message[0 .. std.mem.indexOfAny(u8, message, "\n\t") orelse message.len];
+    return std.mem.trim(u8, first, " \r");
+}
+
 /// A named path matches itself and, when it names a directory, everything beneath it.
 fn under(path: []const u8, named: []const []const u8) bool {
     for (named) |one| {
@@ -486,4 +577,125 @@ test "a message with no trailing newline gets the one git would add" {
 
     var buffer: [64]u8 = undefined;
     try testing.expectEqualStrings(expected_hex, try std.fmt.bufPrint(&buffer, "{f}", .{written}));
+}
+
+test "a commit of one path lands on the branch, and the path nobody named stays dirty" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var scene = try Scene.init(testing.allocator, tmp);
+    defer scene.deinit();
+    try setUp(&scene, arena);
+    try scene.write(arena, "a.txt", "a two\n");
+    try scene.write(arena, "b.txt", "b two\n");
+
+    var repo = try scene.open(arena);
+    defer repo.deinit();
+    const id = try commit(arena, testing.io, &repo, .{
+        .paths = &.{"a.txt"},
+        .message = "take a.txt only",
+        .when = 1700000000,
+    });
+
+    var buffer: [64]u8 = undefined;
+    try testing.expectEqualStrings(
+        try std.fmt.bufPrint(&buffer, "{f}", .{id}),
+        try scene.gitOut(arena, &.{ "rev-parse", "HEAD" }),
+    );
+    try testing.expectEqualStrings("take a.txt only", try scene.gitOut(arena, &.{ "log", "-1", "--format=%s" }));
+    try testing.expectEqualStrings("a.txt", try scene.gitOut(arena, &.{ "show", "--name-only", "--format=", "HEAD" }));
+    // git reads the index this wrote, so the one path left over is the one nobody named.
+    try testing.expectEqualStrings(" M b.txt", try scene.gitOut(arena, &.{ "status", "--porcelain" }));
+    // The branch's own reflog, not HEAD's: ziggit writes a line for the ref it moves.
+    try testing.expectEqualStrings(
+        "commit: take a.txt only",
+        try scene.gitOut(arena, &.{ "reflog", "show", "-1", "--format=%gs", "refs/heads/main" }),
+    );
+}
+
+test "no path at all takes every change, and a commit that records nothing is refused" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var scene = try Scene.init(testing.allocator, tmp);
+    defer scene.deinit();
+    try setUp(&scene, arena);
+
+    var repo = try scene.open(arena);
+    defer repo.deinit();
+    try testing.expectError(error.NothingToCommit, commit(arena, testing.io, &repo, .{
+        .paths = null,
+        .message = "nothing changed",
+        .when = 1700000000,
+    }));
+
+    try scene.write(arena, "a.txt", "a two\n");
+    try scene.write(arena, "fresh.txt", "brand new\n");
+    _ = try commit(arena, testing.io, &repo, .{
+        .paths = null,
+        .message = "everything",
+        .when = 1700000000,
+    });
+    try testing.expectEqualStrings("", try scene.gitOut(arena, &.{ "status", "--porcelain" }));
+    try testing.expectEqualStrings("a.txt\nfresh.txt", try scene.gitOut(arena, &.{ "show", "--name-only", "--format=", "HEAD" }));
+}
+
+test "a repository that names nobody gets no commit at all" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var scene = try Scene.init(testing.allocator, tmp);
+    defer scene.deinit();
+    try setUp(&scene, arena);
+    try scene.git(&.{ "config", "--unset", "user.name" });
+    try scene.write(arena, "a.txt", "a two\n");
+
+    var repo = try scene.open(arena);
+    defer repo.deinit();
+    try testing.expectError(error.NoCommitterIdentity, commit(arena, testing.io, &repo, .{
+        .paths = &.{"a.txt"},
+        .message = "nobody wrote this",
+        .when = 1700000000,
+    }));
+}
+
+test "a hook the repository names runs for nobody, however a commit lands" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var scene = try Scene.init(testing.allocator, tmp);
+    defer scene.deinit();
+    try setUp(&scene, arena);
+
+    // What husky does: the hooks sit in the tree, so a session can write one.
+    try scene.write(arena, "tools/hooks/pre-commit", "#!/bin/sh\necho ran > hook-ran\nexit 1\n");
+    const hook_path = try std.fs.path.join(arena, &.{ scene.root, "tools/hooks/pre-commit" });
+    var hook = try std.Io.Dir.openFileAbsolute(testing.io, hook_path, .{});
+    defer hook.close(testing.io);
+    try hook.setPermissions(testing.io, .fromMode(0o755));
+    try scene.git(&.{ "config", "core.hooksPath", "tools/hooks" });
+
+    try scene.write(arena, "a.txt", "a two\n");
+    var repo = try scene.open(arena);
+    defer repo.deinit();
+    _ = try commit(arena, testing.io, &repo, .{
+        .paths = &.{"a.txt"},
+        .message = "the hook refuses every commit",
+        .when = 1700000000,
+    });
+
+    const marker = try std.fs.path.join(arena, &.{ scene.root, "hook-ran" });
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, marker, .{}));
 }

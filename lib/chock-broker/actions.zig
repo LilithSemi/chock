@@ -9,6 +9,7 @@ const chock_workspace = @import("chock-workspace");
 const ziggit = @import("ziggit");
 const Broker = @import("Broker.zig");
 const diagnostic = @import("diagnostic.zig");
+const git_write = @import("git_write.zig");
 const integrate = @import("integrate.zig");
 const network = @import("network.zig");
 pub const Diagnostic = diagnostic.Diagnostic;
@@ -159,7 +160,6 @@ pub const WorkspaceApply = struct {
     pub fn describing(
         arena: std.mem.Allocator,
         io: std.Io,
-        ctx: Context,
         params: struct {
             repository: []const u8,
             scratch_object_store: []const u8,
@@ -186,7 +186,7 @@ pub const WorkspaceApply = struct {
         const old_id = try readRef(arena, &repo, params.ref, diag);
 
         // Before the object list: a merge/rebase/squash builds new commits the list must hold.
-        const integration = try integrate.planning(arena, io, ctx.env, .{
+        const integration = try integrate.planning(arena, io, .{
             .repository = params.repository,
             .scratch_object_store = params.scratch_object_store,
             .project_object_store = project_object_store,
@@ -887,33 +887,26 @@ pub fn perform(
         .net_fetch => |a| performNetFetch(gpa, io, ctx, a, diag),
         .nix_build => |a| performNixBuild(gpa, io, ctx, a, diag),
         .file_write => |a| performFileWrite(gpa, io, a, diag),
-        .workspace_apply => |a| performWorkspaceApply(gpa, io, ctx, a, diag),
+        .workspace_apply => |a| performWorkspaceApply(gpa, io, a, diag),
         .model_select => |a| performModelSelect(gpa, ctx, a, diag),
     };
 }
 
-fn runGit(
+/// Says why an act did not happen, where git's stderr used to go, and gives the
+/// one error every caller of `perform` already reads.
+fn refusedAct(
     gpa: std.mem.Allocator,
-    io: std.Io,
-    ctx: Context,
-    cwd: []const u8,
-    argv: []const []const u8,
     diag: ?*?Diagnostic,
-) PerformError![]u8 {
-    var output = try git.run(gpa, io, ctx.env, cwd, argv, null);
-    defer output.deinit(gpa);
-    const exited_zero = switch (output.term) {
-        .exited => |code| code == 0,
-        else => false,
-    };
-    if (!exited_zero) {
-        // `output` is freed on the way out, so the diagnostic keeps a copy.
-        if (diagnostic.wants(diag)) {
-            _ = diagnostic.note(diag, .{ .git_refused_the_act = try gpa.dupe(u8, output.stderr) });
-        }
-        return error.GitFailed;
+    doing: []const u8,
+    err: anyerror,
+) PerformError {
+    if (err == error.OutOfMemory) return error.OutOfMemory;
+    if (diagnostic.wants(diag)) {
+        const text = std.fmt.allocPrint(gpa, "{s} ({s})", .{ doing, @errorName(err) }) catch
+            return error.OutOfMemory;
+        _ = diagnostic.note(diag, .{ .git_refused_the_act = text });
     }
-    return gpa.dupe(u8, std.mem.trimEnd(u8, output.stdout, "\n"));
+    return error.GitFailed;
 }
 
 fn performGitCommit(
@@ -923,33 +916,45 @@ fn performGitCommit(
     a: GitCommit,
     diag: ?*?Diagnostic,
 ) PerformError!Result {
-    // `--` ends the options, so a path that starts with a dash is still a path.
-    // `git add` first: `git commit` cannot name a path git has never tracked.
-    var stage: std.ArrayList([]const u8) = .empty;
-    defer stage.deinit(gpa);
-    try stage.appendSlice(gpa, &.{ "add", "--" });
-    try stage.appendSlice(gpa, a.paths);
-    gpa.free(try runGit(gpa, io, ctx, a.repository, stage.items, diag));
+    _ = ctx;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
 
-    var commit: std.ArrayList([]const u8) = .empty;
-    defer commit.deinit(gpa);
-    try commit.appendSlice(gpa, &.{ "commit", "-m", a.message, "--" });
-    try commit.appendSlice(gpa, a.paths);
-    gpa.free(try runGit(gpa, io, ctx, a.repository, commit.items, diag));
+    var repo = try integrate.openRepository(arena, io, a.repository, .{}, diag);
+    defer repo.deinit();
 
-    const commit_id = try runGit(gpa, io, ctx, a.repository, &.{ "rev-parse", "HEAD" }, diag);
-    return .{ .git_commit = .{ .commit_id = commit_id } };
+    const seconds: i64 = @intCast(@divFloor(std.Io.Timestamp.now(io, .real).nanoseconds, std.time.ns_per_s));
+    const id = git_write.commit(arena, io, &repo, .{
+        .paths = a.paths,
+        .message = a.message,
+        .when = seconds,
+    }) catch |err| return refusedAct(gpa, diag, whyNoCommit(err), err);
+
+    return .{ .git_commit = .{ .commit_id = try std.fmt.allocPrint(gpa, "{f}", .{id}) } };
 }
 
-/// Only a push that asked to force carries a lease, and a lease accepts a non fast forward.
-fn pushArgv(arena: std.mem.Allocator, a: GitPush) std.mem.Allocator.Error![]const []const u8 {
-    const refspec = try std.fmt.allocPrint(arena, "{s}:{s}", .{ a.new_id, a.remote_ref });
-    if (a.force and a.old_id.len > 0) {
-        const lease = try std.fmt.allocPrint(arena, "--force-with-lease={s}:{s}", .{ a.remote_ref, a.old_id });
-        return arena.dupe([]const u8, &.{ "push", lease, a.remote, refspec });
-    }
-    return arena.dupe([]const u8, &.{ "push", a.remote, refspec });
+fn whyNoCommit(err: anyerror) []const u8 {
+    return switch (err) {
+        error.NoCommitterIdentity => "this repository sets no user.name and user.email, so a " ++
+            "commit has nobody to record as its author",
+        error.NothingToCommit => "the paths the approval named hold nothing that is not " ++
+            "committed already",
+        error.IndexNotClean => "this repository holds staged work the approval did not cover, " ++
+            "and a commit of the named paths would carry it",
+        error.CasMismatch => "the branch moved while the commit was being written",
+        else => "the commit could not be written",
+    };
 }
+
+/// A push needs a connection, a host key check and a credential, and chock keeps
+/// none of the three for a git remote. ziggit sends a push over http, ssh and the
+/// git daemon, and over no local path at all, so there is nothing to call here
+/// yet. Starting `git push` instead would run the repository's own pre-push hook,
+/// which is the one thing this must never do.
+const push_has_no_transport = "nothing was pushed: chock sends a push through ziggit, which " ++
+    "has no transport and no credential wired up here yet, and chock starts no git process " ++
+    "for it. Push the branch yourself";
 
 fn performGitPush(
     gpa: std.mem.Allocator,
@@ -958,24 +963,13 @@ fn performGitPush(
     a: GitPush,
     diag: ?*?Diagnostic,
 ) PerformError!Result {
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    if (!a.force) {
-        // A plain push refuses a non fast forward itself, but it takes no expected value.
-        const listed = try runGit(gpa, io, ctx, a.repository, &.{ "ls-remote", a.remote, a.remote_ref }, diag);
-        defer gpa.free(listed);
-        const at = listed[0 .. std.mem.indexOfAny(u8, listed, "\t ") orelse listed.len];
-        if (!std.mem.eql(u8, at, a.old_id)) return error.GitFailed;
+    _ = io;
+    _ = ctx;
+    _ = a;
+    if (diagnostic.wants(diag)) {
+        _ = diagnostic.note(diag, .{ .git_refused_the_act = try gpa.dupe(u8, push_has_no_transport) });
     }
-
-    gpa.free(try runGit(gpa, io, ctx, a.repository, try pushArgv(arena, a), diag));
-
-    return .{ .git_push = .{
-        .remote_ref = try gpa.dupe(u8, a.remote_ref),
-        .new_id = try gpa.dupe(u8, a.new_id),
-    } };
+    return error.Unsupported;
 }
 
 fn performGitBranchDelete(
@@ -985,27 +979,50 @@ fn performGitBranchDelete(
     a: GitBranchDelete,
     diag: ?*?Diagnostic,
 ) PerformError!Result {
-    const branch_ref = try std.fmt.allocPrint(gpa, "refs/heads/{s}", .{a.branch});
-    defer gpa.free(branch_ref);
+    _ = ctx;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
 
-    // git has no compare-and-swap for a branch delete, so this checks it by hand.
-    const at = try runGit(gpa, io, ctx, a.repository, &.{ "rev-parse", "--verify", branch_ref }, diag);
-    defer gpa.free(at);
-    if (!std.mem.eql(u8, at, a.points_at)) {
-        if (diagnostic.wants(diag)) {
-            var owned: Diagnostic = .{ .branch_moved = .{ .branch = "", .at = "", .approved = "" } };
-            errdefer owned.deinit(gpa);
-            const names = &owned.branch_moved;
-            names.branch = try gpa.dupe(u8, a.branch);
-            names.at = try gpa.dupe(u8, at);
-            names.approved = try gpa.dupe(u8, a.points_at);
-            _ = diagnostic.note(diag, owned);
-        }
-        return error.GitFailed;
-    }
+    var repo = try integrate.openRepository(arena, io, a.repository, .{}, diag);
+    defer repo.deinit();
 
-    gpa.free(try runGit(gpa, io, ctx, a.repository, &.{ "branch", "--delete", "--force", a.branch }, diag));
+    const branch_ref = try std.fmt.allocPrint(arena, "refs/heads/{s}", .{a.branch});
+    const approved = ziggit.Oid.parse(repo.format, a.points_at) catch |err|
+        return refusedAct(gpa, diag, "the approved id is not an object id", err);
+
+    // The delete carries the id the approval named, so a branch somebody moved is
+    // refused by the compare and swap itself.
+    repo.refs.delete(branch_ref, approved, null) catch |err| switch (err) {
+        error.CasMismatch => return branchMoved(gpa, &repo, branch_ref, a, diag),
+        error.RefNotFound => return refusedAct(gpa, diag, "there is no such branch", err),
+        else => return refusedAct(gpa, diag, "the branch could not be deleted", err),
+    };
     return .{ .git_branch_delete = .{ .deleted_id = try gpa.dupe(u8, a.points_at) } };
+}
+
+/// Always refuses. It names where the branch stands now against what the approval
+/// said, so the person reads which of the two moved.
+fn branchMoved(
+    gpa: std.mem.Allocator,
+    repo: *ziggit.Repository,
+    branch_ref: []const u8,
+    a: GitBranchDelete,
+    diag: ?*?Diagnostic,
+) PerformError!Result {
+    if (!diagnostic.wants(diag)) return error.GitFailed;
+    var owned: Diagnostic = .{ .branch_moved = .{ .branch = "", .at = "", .approved = "" } };
+    errdefer owned.deinit(gpa);
+    const names = &owned.branch_moved;
+    const oid = repo.refs.resolve(branch_ref, null) catch null;
+    names.at = if (oid) |held|
+        try std.fmt.allocPrint(gpa, "{f}", .{held})
+    else
+        try gpa.dupe(u8, "another commit");
+    names.branch = try gpa.dupe(u8, a.branch);
+    names.approved = try gpa.dupe(u8, a.points_at);
+    _ = diagnostic.note(diag, owned);
+    return error.GitFailed;
 }
 
 fn performNetFetch(
@@ -1264,7 +1281,6 @@ fn performFileWrite(
 fn performWorkspaceApply(
     gpa: std.mem.Allocator,
     io: std.Io,
-    ctx: Context,
     a: WorkspaceApply,
     diag: ?*?Diagnostic,
 ) PerformError!Result {
@@ -1295,13 +1311,12 @@ fn performWorkspaceApply(
         moved += 1;
     }
 
-    // git reads an empty old value as "this ref must not exist".
-    gpa.free(try runGit(gpa, io, ctx, a.repository, &.{ "update-ref", a.ref, a.new_id, a.old_id }, diag));
+    try moveRef(gpa, io, a, diag);
 
     // Ref set first, so a failure below still leaves it reachable by `git merge`.
     const integration = switch (a.integration) {
         .park => |p| integrate.Outcome{ .park = p },
-        .move => |m| try integrate.moving(gpa, io, ctx.env, a.repository, m, diag),
+        .move => |m| try integrate.moving(gpa, io, a.repository, m, diag),
     };
 
     return .{ .workspace_apply = .{
@@ -1310,6 +1325,31 @@ fn performWorkspaceApply(
         .new_id = try gpa.dupe(u8, a.new_id),
         .integration = integration,
     } };
+}
+
+/// Moves the session's own ref onto the commit the approval named. An empty
+/// `old_id` says the ref must not exist yet, which is how `git update-ref` reads
+/// an empty old value, and the compare and swap is what refuses a second apply.
+fn moveRef(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    a: WorkspaceApply,
+    diag: ?*?Diagnostic,
+) PerformError!void {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var repo = try integrate.openRepository(arena, io, a.repository, .{}, diag);
+    defer repo.deinit();
+
+    const new = ziggit.Oid.parse(repo.format, a.new_id) catch |err|
+        return refusedAct(gpa, diag, "the approved commit is not an object id", err);
+    const old: ?ziggit.Oid = if (a.old_id.len == 0) null else ziggit.Oid.parse(repo.format, a.old_id) catch |err|
+        return refusedAct(gpa, diag, "the id the ref was expected to hold is not an object id", err);
+
+    repo.refs.update(a.ref, new, old, null, null) catch |err|
+        return refusedAct(gpa, diag, "the session's own ref could not be moved", err);
 }
 
 fn performModelSelect(
@@ -1667,7 +1707,7 @@ test "an approved workspace.apply moves the objects and updates the ref" {
     const arena = arena_state.allocator();
 
     const ctx = Context{ .env = &project.env };
-    const apply = try WorkspaceApply.describing(arena, io, ctx, .{
+    const apply = try WorkspaceApply.describing(arena, io, .{
         .repository = project.root_path,
         .scratch_object_store = session.worktree.object_store_source,
         .ref = "refs/heads/main",
@@ -1927,7 +1967,7 @@ test "a refused workspace.apply leaves the user's repository byte for byte uncha
     const arena = arena_state.allocator();
 
     const ctx = Context{ .env = &project.env };
-    const apply = try WorkspaceApply.describing(arena, io, ctx, .{
+    const apply = try WorkspaceApply.describing(arena, io, .{
         .repository = project.root_path,
         .scratch_object_store = session.worktree.object_store_source,
         .ref = "refs/heads/main",
@@ -1980,7 +2020,7 @@ test "a workspace.apply nobody can answer expires at once, and the repository is
     const arena = arena_state.allocator();
 
     const ctx = Context{ .env = &project.env };
-    const apply = try WorkspaceApply.describing(arena, io, ctx, .{
+    const apply = try WorkspaceApply.describing(arena, io, .{
         .repository = project.root_path,
         .scratch_object_store = session.worktree.object_store_source,
         .ref = "refs/chock/01SESSION",
@@ -2035,7 +2075,7 @@ test "a workspace.apply the project's own policy allows lands with nobody at the
     const arena = arena_state.allocator();
 
     const ctx = Context{ .env = &project.env };
-    const apply = try WorkspaceApply.describing(arena, io, ctx, .{
+    const apply = try WorkspaceApply.describing(arena, io, .{
         .repository = project.root_path,
         .scratch_object_store = session.worktree.object_store_source,
         .ref = "refs/chock/01SESSION",
@@ -2398,7 +2438,7 @@ test "git.commit stages only the paths the user read, and leaves the rest alone"
     try testing.expectEqualStrings("approved.txt", listed);
 }
 
-test "an approved git.push moves the approved id onto the remote ref" {
+test "an approved git.push sends nothing, says why, and leaves the remote where it was" {
     const gpa = testing.allocator;
     const io = testing.io;
 
@@ -2424,8 +2464,12 @@ test "an approved git.push moves the approved id onto the remote ref" {
     const new_id = try gitOk(gpa, &project.env, project.root_path, &.{ "rev-parse", "HEAD" });
     defer gpa.free(new_id);
 
+    // An approval is not a push: a git process would run this repository's own
+    // pre-push hook, and ziggit reaches no local remote at all.
     const ctx = Context{ .env = &project.env };
-    var attempt = try askAndAnswer(gpa, io, .approved_by_user, ctx, testAsk(.{ .git_push = .{
+    var diag: ?Diagnostic = null;
+    defer if (diag) |*held| held.deinit(gpa);
+    try testing.expectError(error.Unsupported, perform(gpa, io, ctx, .{ .git_push = .{
         .repository = project.root_path,
         .remote = "origin",
         .remote_url = remote_path,
@@ -2433,62 +2477,15 @@ test "an approved git.push moves the approved id onto the remote ref" {
         .old_id = old_id,
         .new_id = new_id,
         .commits = "second commit",
-    } }));
-    try testing.expect(attempt == .done);
-    defer attempt.done.result.deinit(gpa);
-    try testing.expectEqualStrings(new_id, attempt.done.result.git_push.new_id);
+    } }, &diag));
+    try testing.expect(diag.? == .git_refused_the_act);
 
     const remote_head = try gitOk(gpa, &project.env, remote_path, &.{ "rev-parse", "refs/heads/main" });
     defer gpa.free(remote_head);
-    try testing.expectEqualStrings(new_id, remote_head);
+    try testing.expectEqualStrings(old_id, remote_head);
 }
 
-test "git.push refuses when the remote is no longer where the user was told" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try TestProject.init(gpa, tmp);
-    defer project.deinit();
-
-    var remote_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const remote_path = try std.fmt.bufPrintSentinel(&remote_buffer, "{s}/remote.git", .{project.scratch_path}, 0);
-    try std.Io.Dir.createDirAbsolute(io, remote_path, .default_dir);
-    gpa.free(try gitOk(gpa, &project.env, remote_path, &.{ "init", "--bare", "-b", "main" }));
-    gpa.free(try gitOk(gpa, &project.env, project.root_path, &.{ "remote", "add", "origin", remote_path }));
-    gpa.free(try gitOk(gpa, &project.env, project.root_path, &.{ "push", "origin", "refs/heads/main:refs/heads/main" }));
-
-    const changed = try std.fs.path.join(gpa, &.{ project.root_path, "tracked.txt" });
-    defer gpa.free(changed);
-    try writeFileAbsolute(io, changed, "hello again\n");
-    gpa.free(try gitOk(gpa, &project.env, project.root_path, &.{ "commit", "-am", "second commit" }));
-    const new_id = try gitOk(gpa, &project.env, project.root_path, &.{ "rev-parse", "HEAD" });
-    defer gpa.free(new_id);
-
-    const remote_now = try gitOk(gpa, &project.env, remote_path, &.{ "rev-parse", "refs/heads/main" });
-    defer gpa.free(remote_now);
-
-    const ctx = Context{ .env = &project.env };
-    const stale = "0123456789012345678901234567890123456789";
-    try testing.expect(!std.mem.eql(u8, stale, remote_now));
-
-    try testing.expectError(error.GitFailed, askAndAnswer(gpa, io, .approved_by_user, ctx, testAsk(.{ .git_push = .{
-        .repository = project.root_path,
-        .remote = "origin",
-        .remote_url = remote_path,
-        .remote_ref = "refs/heads/main",
-        .old_id = stale,
-        .new_id = new_id,
-        .commits = "second commit",
-    } })));
-
-    const remote_after = try gitOk(gpa, &project.env, remote_path, &.{ "rev-parse", "refs/heads/main" });
-    defer gpa.free(remote_after);
-    try testing.expectEqualStrings(remote_now, remote_after);
-}
-
-test "a push that was not asked to force builds no lease, and a forced one builds exactly one" {
+test "a forced push says so in what the user reads, and a plain one does not" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -2501,16 +2498,8 @@ test "a push that was not asked to force builds no lease, and a forced one build
         .old_id = "1111111111111111111111111111111111111111",
         .new_id = "2222222222222222222222222222222222222222",
         .commits = "2222222 raise the limit",
+        .force = true,
     };
-    const plain = try pushArgv(arena, push);
-    try testing.expectEqual(@as(usize, 3), plain.len);
-    for (plain) |arg| try testing.expect(std.mem.indexOf(u8, arg, "force") == null);
-
-    push.force = true;
-    const forced = try pushArgv(arena, push);
-    try testing.expectEqual(@as(usize, 4), forced.len);
-    try testing.expectEqualStrings("--force-with-lease=refs/heads/main:1111111111111111111111111111111111111111", forced[1]);
-
     const forced_summary = try (Action{ .git_push = push }).summary(arena);
     try testing.expect(std.mem.indexOf(u8, forced_summary, "force") != null);
     push.force = false;
@@ -2518,7 +2507,7 @@ test "a push that was not asked to force builds no lease, and a forced one build
     try testing.expect(std.mem.indexOf(u8, plain_summary, "force") == null);
 }
 
-test "git.push without force refuses a rewrite of the remote, and with force replaces it" {
+test "a forced push is refused for the same reason a plain one is" {
     const gpa = testing.allocator;
     const io = testing.io;
 
@@ -2532,23 +2521,19 @@ test "git.push without force refuses a rewrite of the remote, and with force rep
     try std.Io.Dir.createDirAbsolute(io, remote_path, .default_dir);
     gpa.free(try gitOk(gpa, &project.env, remote_path, &.{ "init", "--bare", "-b", "main" }));
     gpa.free(try gitOk(gpa, &project.env, project.root_path, &.{ "remote", "add", "origin", remote_path }));
-
-    // The remote holds a commit that the new tip, a sibling of it, does not.
-    const changed = try std.fs.path.join(gpa, &.{ project.root_path, "tracked.txt" });
-    defer gpa.free(changed);
-    try writeFileAbsolute(io, changed, "remote side\n");
-    gpa.free(try gitOk(gpa, &project.env, project.root_path, &.{ "commit", "-am", "remote side" }));
     gpa.free(try gitOk(gpa, &project.env, project.root_path, &.{ "push", "origin", "refs/heads/main:refs/heads/main" }));
     const old_id = try gitOk(gpa, &project.env, project.root_path, &.{ "rev-parse", "HEAD" });
     defer gpa.free(old_id);
-    gpa.free(try gitOk(gpa, &project.env, project.root_path, &.{ "reset", "--hard", "HEAD~1" }));
+
+    const changed = try std.fs.path.join(gpa, &.{ project.root_path, "tracked.txt" });
+    defer gpa.free(changed);
     try writeFileAbsolute(io, changed, "local side\n");
     gpa.free(try gitOk(gpa, &project.env, project.root_path, &.{ "commit", "-am", "local side" }));
     const new_id = try gitOk(gpa, &project.env, project.root_path, &.{ "rev-parse", "HEAD" });
     defer gpa.free(new_id);
 
     const ctx = Context{ .env = &project.env };
-    const rewrite: GitPush = .{
+    try testing.expectError(error.Unsupported, perform(gpa, io, ctx, .{ .git_push = .{
         .repository = project.root_path,
         .remote = "origin",
         .remote_url = remote_path,
@@ -2556,20 +2541,12 @@ test "git.push without force refuses a rewrite of the remote, and with force rep
         .old_id = old_id,
         .new_id = new_id,
         .commits = "local side",
-    };
-    try testing.expectError(error.GitFailed, askAndAnswer(gpa, io, .approved_by_user, ctx, testAsk(.{ .git_push = rewrite })));
+        .force = true,
+    } }, null));
+
     const kept = try gitOk(gpa, &project.env, remote_path, &.{ "rev-parse", "refs/heads/main" });
     defer gpa.free(kept);
     try testing.expectEqualStrings(old_id, kept);
-
-    var forced = rewrite;
-    forced.force = true;
-    var attempt = try askAndAnswer(gpa, io, .approved_by_user, ctx, testAsk(.{ .git_push = forced }));
-    try testing.expect(attempt == .done);
-    defer attempt.done.result.deinit(gpa);
-    const replaced = try gitOk(gpa, &project.env, remote_path, &.{ "rev-parse", "refs/heads/main" });
-    defer gpa.free(replaced);
-    try testing.expectEqualStrings(new_id, replaced);
 }
 
 test "an approved git.branch.delete removes the branch, and a moved branch is refused" {

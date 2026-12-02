@@ -1,5 +1,7 @@
 //! Carry the session's work onto the user's checked-out branch. No merge or
-//! rebase runs there: the result is built in the scratch store, and the only write is a fast forward.
+//! rebase runs there: the result is built in the scratch store, and the only
+//! write is a fast forward. Every step goes through ziggit, so no git process
+//! starts and none of the repository's own hooks or filters run.
 
 const std = @import("std");
 const ziggit = @import("ziggit");
@@ -71,7 +73,7 @@ pub const Reason = enum {
             .history_not_linear => "this work holds a commit with more than one parent, which a " ++
                 "replay of one commit at a time cannot carry across",
             .branch_moved => "the branch moved after the question was put",
-            .git_refused => "git refused a step of it",
+            .git_refused => "a step of it could not be carried out",
         };
     }
 };
@@ -153,7 +155,6 @@ pub const Error = git.Error || error{
 pub fn planning(
     arena: std.mem.Allocator,
     io: std.Io,
-    env: *const std.process.Environ.Map,
     params: struct {
         repository: []const u8,
         scratch_object_store: []const u8,
@@ -171,11 +172,6 @@ pub fn planning(
         .none => |why| return .{ .park = .{ .wanted = null, .why = why } },
     };
 
-    var writing = try env.clone(arena);
-    defer writing.deinit();
-    try writing.put("GIT_OBJECT_DIRECTORY", params.scratch_object_store);
-    try writing.put("GIT_ALTERNATE_OBJECT_DIRECTORIES", params.project_object_store);
-
     const standing = try standingOf(arena, io, params.repository, diag);
     const ready = switch (standing) {
         .park => |why| return .{ .park = .{ .wanted = landing, .why = why } },
@@ -186,7 +182,7 @@ pub fn planning(
         return .{ .park = .{ .wanted = landing, .why = .already_there } };
 
     const built = switch (landing) {
-        .merge, .squash => try mergeOrSquash(arena, io, &writing, .{
+        .merge, .squash => try mergeOrSquash(arena, io, .{
             .repository = params.repository,
             .scratch_object_store = params.scratch_object_store,
             .project_object_store = params.project_object_store,
@@ -198,7 +194,7 @@ pub fn planning(
             .claimed_identity_in_message = params.claimed_identity_in_message,
             .identity = params.identity,
         }, diag),
-        .rebase => try replay(arena, io, &writing, .{
+        .rebase => try replay(arena, io, .{
             .repository = params.repository,
             .scratch_object_store = params.scratch_object_store,
             .project_object_store = params.project_object_store,
@@ -224,7 +220,6 @@ pub fn planning(
 pub fn moving(
     gpa: std.mem.Allocator,
     io: std.Io,
-    env: *const std.process.Environ.Map,
     repository: []const u8,
     move: Move,
     diag: ?*?Diagnostic,
@@ -246,16 +241,11 @@ pub fn moving(
         return .{ .park = .{ .wanted = move.landing, .why = .branch_moved } };
     }
 
-    var output = try git.run(gpa, io, env, repository, &.{
-        "merge", "--ff-only", "--quiet", move.to,
-    }, null);
-    defer output.deinit(gpa);
-    if (output.term != .exited or output.term.exited != 0) {
-        if (diagnostic.wants(diag)) {
-            _ = diagnostic.note(diag, .{ .git_refused_the_act = try gpa.dupe(u8, output.stderr) });
-        }
-        return .{ .park = .{ .wanted = move.landing, .why = .git_refused } };
-    }
+    fastForward(arena, io, repository, ready.branch, move, diag) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.BranchMoved => return .{ .park = .{ .wanted = move.landing, .why = .branch_moved } },
+        else => return .{ .park = .{ .wanted = move.landing, .why = .git_refused } },
+    };
 
     return .{ .moved = .{
         .landing = move.landing,
@@ -264,6 +254,56 @@ pub fn moving(
         .to = try gpa.dupe(u8, move.to),
         .claimed = try gpa.dupe(u8, move.claimed),
     } };
+}
+
+/// What `git merge --ff-only` does: check that the branch's own tip is an ancestor
+/// of the landing commit, write that commit's tree into the working tree and the
+/// index, then move the branch. The order is git's own, the tree before the ref.
+/// `BranchMoved` is the compare and swap refusing, which is the race this guards.
+fn fastForward(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    repository: []const u8,
+    branch: []const u8,
+    move: Move,
+    diag: ?*?Diagnostic,
+) (Error || error{BranchMoved})!void {
+    var fault: ?ziggit.Diagnostic = null;
+    defer if (fault) |*it| it.deinit(arena);
+
+    var repo = try openRepository(arena, io, repository, .{}, diag);
+    defer repo.deinit();
+
+    const old = try oidOf(arena, &repo, move.at, diag);
+    const new = try oidOf(arena, &repo, move.to, diag);
+    if (!try revwalk.isAncestor(arena, &repo, old, new, null))
+        return refused(arena, diag, "the landing commit", error.NotAFastForward, &fault);
+
+    const work_tree = repo.layout.work_tree orelse
+        return refused(arena, diag, "the repository", error.NoWorkTree, &fault);
+    const old_tree = ziggit.peel(arena, &repo, old, .tree) catch |err|
+        return refused(arena, diag, move.at, err, &fault);
+    const new_tree = ziggit.peel(arena, &repo, new, .tree) catch |err|
+        return refused(arena, diag, move.to, err, &fault);
+
+    // `sync_from` deletes what the old tree named and the new one does not, and
+    // leaves every untracked file alone. `standingOf` has already found the tree
+    // clean, so `force` overwrites nothing of the person's.
+    ziggit.checkoutTree(arena, io, &repo.odb, work_tree, new_tree, .{
+        .force = true,
+        .sync_from = old_tree,
+        .write_index_to = repo.layout.git_dir,
+    }, &fault) catch |err| return refused(arena, diag, "the files of the landing", err, &fault);
+
+    // The ref move is chock's own act, so the reflog line says chock rather than
+    // whoever the repository names as its user.
+    const who = chock_policy.identity.Identity{};
+    repo.refs.committer = .{ .name = who.name, .email = who.email };
+    repo.refs.update(branch, new, old, "chock: fast forward", &fault) catch |err| switch (err) {
+        error.CasMismatch => return error.BranchMoved,
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return refused(arena, diag, branch, err, &fault),
+    };
 }
 
 const Standing = union(enum) {
@@ -459,7 +499,6 @@ const Made = union(enum) {
 fn mergeOrSquash(
     arena: std.mem.Allocator,
     io: std.Io,
-    writing: *const std.process.Environ.Map,
     params: struct {
         repository: []const u8,
         scratch_object_store: []const u8,
@@ -474,7 +513,10 @@ fn mergeOrSquash(
     },
     diag: ?*?Diagnostic,
 ) Error!Made {
-    const tree = switch (try mergedTree(arena, io, writing, params.repository, .{
+    var repo = try openWriting(arena, io, params.repository, params.scratch_object_store, params.project_object_store, diag);
+    defer repo.deinit();
+
+    const tree = switch (try mergedTree(arena, &repo, .{
         .base = null,
         .ours = params.at,
         .theirs = params.new_id,
@@ -493,16 +535,14 @@ fn mergeOrSquash(
         else => unreachable,
     };
 
-    const authorship = try landingAuthorship(arena, io, writing, params.repository, params.new_id, params.identity, diag);
+    const authorship = try landingAuthorship(arena, io, &repo, params.new_id, params.identity, diag);
     const claimed = switch (params.landing) {
-        .merge => try claimedBy(arena, io, writing, params.repository, &.{params.new_id}, diag),
-        .squash => try claimedBy(arena, io, writing, params.repository, try rangeIds(arena, io, writing, params.repository, params.at, params.new_id, diag), diag),
+        .merge => try claimedBy(arena, &repo, &.{params.new_id}, diag),
+        .squash => try claimedBy(arena, &repo, try rangeIds(arena, &repo, params.at, params.new_id, diag), diag),
         else => unreachable,
     };
     const signed = if (params.claimed_identity_in_message) try withClaims(arena, message, claimed) else message;
 
-    var repo = try openWriting(arena, io, params.repository, params.scratch_object_store, params.project_object_store, diag);
-    defer repo.deinit();
     const at = try oidOf(arena, &repo, params.at, diag);
     const parents: []const ziggit.Oid = switch (params.landing) {
         .merge => &.{ at, try oidOf(arena, &repo, params.new_id, diag) },
@@ -522,21 +562,19 @@ fn mergeOrSquash(
     return .{ .landed = .{ .id = try hexOf(arena, written), .claimed = claimed } };
 }
 
+/// The ids of the commits `new_id` reaches and `at` does not, oldest first, which
+/// is the order `git rev-list --reverse` prints them in.
 fn rangeIds(
     arena: std.mem.Allocator,
-    io: std.Io,
-    reading: *const std.process.Environ.Map,
-    repository: []const u8,
+    repo: *ziggit.Repository,
     at: []const u8,
     new_id: []const u8,
     diag: ?*?Diagnostic,
 ) Error![]const []const u8 {
-    const range = try std.fmt.allocPrint(arena, "{s}..{s}", .{ at, new_id });
-    const printed = try ok(arena, io, reading, repository, &.{ "rev-list", "--reverse", range }, diag);
-    var ids: std.ArrayList([]const u8) = .empty;
-    var lines = std.mem.splitScalar(u8, printed, '\n');
-    while (lines.next()) |line| if (line.len > 0) try ids.append(arena, line);
-    return ids.items;
+    const steps = try commitsAfter(arena, repo, at, new_id, diag);
+    const ids = try arena.alloc([]const u8, steps.len);
+    for (steps, ids) |step, *into| into.* = try hexOf(arena, step.id);
+    return ids;
 }
 
 fn squashMessage(
@@ -656,7 +694,6 @@ pub fn subjectOf(arena: std.mem.Allocator, message: []const u8) std.mem.Allocato
 fn replay(
     arena: std.mem.Allocator,
     io: std.Io,
-    writing: *const std.process.Environ.Map,
     params: struct {
         repository: []const u8,
         scratch_object_store: []const u8,
@@ -682,7 +719,7 @@ fn replay(
         const parent = try arena.dupe(u8, step.parents[0].toHex(&parent_hex));
         const commit = try arena.dupe(u8, step.id.toHex(&commit_hex));
 
-        const tree = switch (try mergedTree(arena, io, writing, params.repository, .{
+        const tree = switch (try mergedTree(arena, &repo, .{
             .base = parent,
             .ours = current,
             .theirs = commit,
@@ -692,8 +729,8 @@ fn replay(
         };
 
         const message = std.mem.trimEnd(u8, step.message, "\n");
-        const authorship = try landingAuthorship(arena, io, writing, params.repository, commit, params.identity, diag);
-        const claimed = try claimedBy(arena, io, writing, params.repository, &.{commit}, diag);
+        const authorship = try landingAuthorship(arena, io, &repo, commit, params.identity, diag);
+        const claimed = try claimedBy(arena, &repo, &.{commit}, diag);
         const body = if (message.len > 0) message else "(no message)";
         const signed = if (params.claimed_identity_in_message) try withClaims(arena, body, claimed) else body;
         try mergeClaims(arena, &all_claims, claimed);
@@ -715,12 +752,13 @@ fn replay(
     return .{ .landed = .{ .id = current, .claimed = all_claims.items } };
 }
 
-/// `--merge-base` names the base explicitly: that's what turns a merge into a cherry pick.
+/// The tree `git merge-tree --write-tree` prints: `ours` and `theirs` merged, with
+/// a conflicted path holding the marked content. Naming `base` is what turns a
+/// merge into a cherry pick. With no base the merge finds its own, which is what
+/// git does for a plain merge.
 fn mergedTree(
     arena: std.mem.Allocator,
-    io: std.Io,
-    writing: *const std.process.Environ.Map,
-    repository: []const u8,
+    repo: *ziggit.Repository,
     params: struct {
         base: ?[]const u8,
         ours: []const u8,
@@ -728,35 +766,35 @@ fn mergedTree(
     },
     diag: ?*?Diagnostic,
 ) Error!Built {
-    var argv: std.ArrayList([]const u8) = .empty;
-    defer argv.deinit(arena);
-    try argv.appendSlice(arena, &.{ "merge-tree", "--write-tree" });
-    if (params.base) |base| {
-        try argv.append(arena, try std.fmt.allocPrint(arena, "--merge-base={s}", .{base}));
-    }
-    try argv.appendSlice(arena, &.{ params.ours, params.theirs });
+    var fault: ?ziggit.Diagnostic = null;
+    defer if (fault) |*it| it.deinit(arena);
 
-    var output = try git.run(arena, io, writing, repository, argv.items, null);
-    defer output.deinit(arena);
-    if (output.term != .exited) return error.GitFailed;
-    switch (output.term.exited) {
-        0 => {},
-        // On exit 1 the tree git printed holds conflict markers.
-        1 => return .{ .refused = .would_conflict },
-        else => {
-            if (diagnostic.wants(diag)) {
-                _ = diagnostic.note(diag, .{
-                    .git_refused_a_description = try arena.dupe(u8, output.stderr),
-                });
-            }
-            return .{ .refused = .git_refused };
-        },
-    }
+    const ours = try oidOf(arena, repo, params.ours, diag);
+    const theirs = try oidOf(arena, repo, params.theirs, diag);
+    const our_tree = ziggit.peel(arena, repo, ours, .tree) catch |err|
+        return refused(arena, diag, params.ours, err, &fault);
+    const their_tree = ziggit.peel(arena, repo, theirs, .tree) catch |err|
+        return refused(arena, diag, params.theirs, err, &fault);
 
-    const printed = std.mem.trimEnd(u8, output.stdout, "\n");
-    const first = printed[0 .. std.mem.indexOfScalar(u8, printed, '\n') orelse printed.len];
-    if (first.len == 0) return .{ .refused = .git_refused };
-    return .{ .commit = try arena.dupe(u8, first) };
+    var result = if (params.base) |named| held: {
+        const base = try oidOf(arena, repo, named, diag);
+        const base_tree = ziggit.peel(arena, repo, base, .tree) catch |err|
+            return refused(arena, diag, named, err, &fault);
+        break :held ziggit.mergeTrees(arena, &repo.odb, base_tree, our_tree, their_tree, .{}, &fault) catch |err|
+            return refused(arena, diag, "the merge", err, &fault);
+    } else ziggit.mergeCommits(arena, repo, ours, theirs, .{}, &fault) catch |err| switch (err) {
+        // Two histories sharing no ancestor merge over an empty base here, which
+        // is what git's own merge-tree does rather than refusing them.
+        error.UnrelatedHistories => ziggit.mergeTrees(arena, &repo.odb, null, our_tree, their_tree, .{}, &fault) catch |inner|
+            return refused(arena, diag, "the merge", inner, &fault),
+        else => return refused(arena, diag, "the merge", err, &fault),
+    };
+    defer result.deinit(arena);
+    if (result.hasConflicts()) return .{ .refused = .would_conflict };
+
+    const tree = ziggit.writeMergeTree(arena, &repo.odb, result, &fault) catch |err|
+        return refused(arena, diag, "the merged tree", err, &fault);
+    return .{ .commit = try hexOf(arena, tree) };
 }
 
 /// Chock makes these commit objects, so chock is both the author and the committer.
@@ -767,27 +805,34 @@ const Authorship = struct {
     committer: ziggit.Identity,
 };
 
+/// One commit object, parsed. `commitsAfter` reads a whole range this way, and
+/// this is the same read for one id a caller already holds in hex.
+fn readCommit(
+    arena: std.mem.Allocator,
+    repo: *ziggit.Repository,
+    hex_id: []const u8,
+    diag: ?*?Diagnostic,
+) Error!ziggit.Commit {
+    var fault: ?ziggit.Diagnostic = null;
+    defer if (fault) |*it| it.deinit(arena);
+    const oid = try oidOf(arena, repo, hex_id, diag);
+    const bytes = repo.odb.readAlloc(arena, oid, max_commit_bytes, &fault) catch |err|
+        return refused(arena, diag, hex_id, err, &fault);
+    return ziggit.Commit.parse(arena, repo.format, bytes) catch |err|
+        return refused(arena, diag, hex_id, err, &fault);
+}
+
 /// The author keeps the date of the commit being carried over, as git does for a
 /// rebase, so a landing does not restamp the work. The committer is now, in UTC.
 fn landingAuthorship(
     arena: std.mem.Allocator,
     io: std.Io,
-    reading: *const std.process.Environ.Map,
-    repository: []const u8,
+    repo: *ziggit.Repository,
     commit: []const u8,
     identity: chock_policy.identity.Identity,
     diag: ?*?Diagnostic,
 ) Error!Authorship {
-    const raw = try ok(arena, io, reading, repository, &.{
-        "show", "-s", "--format=%ad", "--date=raw", commit,
-    }, diag);
-    // `--date=raw` is the authorship line's own time format, so ziggit reads it once a
-    // name and an address stand in front of it. The date is all that is kept.
-    const line = try std.fmt.allocPrint(arena, "x <y> {s}", .{raw});
-    const dated = ziggit.Identity.parse(line) catch {
-        var fault: ?ziggit.Diagnostic = null;
-        return refused(arena, diag, raw, error.MalformedIdentity, &fault);
-    };
+    const dated = (try readCommit(arena, repo, commit, diag)).author;
     const seconds: i64 = @intCast(@divFloor(std.Io.Timestamp.now(io, .real).nanoseconds, std.time.ns_per_s));
     return .{
         .author = .{
@@ -804,19 +849,18 @@ fn landingAuthorship(
 /// Trailer lines naming who the source commits said they were. Empty when there are none.
 fn claimedBy(
     arena: std.mem.Allocator,
-    io: std.Io,
-    reading: *const std.process.Environ.Map,
-    repository: []const u8,
+    repo: *ziggit.Repository,
     commits: []const []const u8,
     diag: ?*?Diagnostic,
 ) Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     for (commits) |commit| {
-        const printed = try ok(arena, io, reading, repository, &.{
-            "show", "-s", "--format=Claimed-Author: %an <%ae>%nClaimed-Committer: %cn <%ce>", commit,
-        }, diag);
-        var lines = std.mem.splitScalar(u8, printed, '\n');
-        while (lines.next()) |line| {
+        const object = try readCommit(arena, repo, commit, diag);
+        const claims = [_][]const u8{
+            try std.fmt.allocPrint(arena, "Claimed-Author: {s} <{s}>", .{ object.author.name, object.author.email }),
+            try std.fmt.allocPrint(arena, "Claimed-Committer: {s} <{s}>", .{ object.committer.name, object.committer.email }),
+        };
+        for (claims) |line| {
             if (std.mem.indexOf(u8, out.items, line) != null) continue;
             if (out.items.len > 0) try out.append(arena, '\n');
             try out.appendSlice(arena, line);
@@ -840,6 +884,10 @@ fn withClaims(arena: std.mem.Allocator, message: []const u8, claims: []const u8)
     return std.fmt.allocPrint(arena, "{s}\n\n{s}\n", .{ std.mem.trimEnd(u8, message, "\n"), claims });
 }
 
+const testing = std.testing;
+
+/// The oracle for the tests below, and the one git process this file still starts.
+/// Every landing step asks ziggit, so nothing outside a test reaches this.
 fn ok(
     arena: std.mem.Allocator,
     io: std.Io,
@@ -860,8 +908,6 @@ fn ok(
     }
     return arena.dupe(u8, std.mem.trimEnd(u8, output.stdout, "\n"));
 }
-
-const testing = std.testing;
 
 test "every reason says something a person can read, and none of them is silence" {
     for (std.enums.values(Reason)) |reason| {
@@ -899,7 +945,7 @@ test "no landing plans no move, and hands back the reason it was given" {
     defer env.deinit();
 
     for ([_]Reason{ .policy_refused, .nobody_answered }) |why| {
-        const plan = try planning(arena_state.allocator(), testing.io, &env, .{
+        const plan = try planning(arena_state.allocator(), testing.io, .{
             .repository = "/nowhere/at/all",
             .scratch_object_store = "/nowhere/at/all",
             .project_object_store = "/nowhere/at/all",
@@ -1262,7 +1308,7 @@ test "a squash message and a replayed rebase land the same commits git lists" {
     const squashed = try squashMessage(arena, testing.io, scene.root, scene.root, "refs/chock/01S", moved, tip, null);
     try testing.expect(std.mem.endsWith(u8, squashed, "* first of the work\n* second of the work\n"));
 
-    const built = try replay(arena, testing.io, &scene.env, .{
+    const built = try replay(arena, testing.io, .{
         .repository = scene.root,
         .scratch_object_store = scene.scratch,
         .project_object_store = scene.objects,
@@ -1290,7 +1336,7 @@ test "a merge landing takes the branch as its first parent and the session as it
     _ = try commitAt(&scene, "other", "moved on", "2020-01-02T00:00:00Z");
     const moved = try scene.git(&.{ "rev-parse", "HEAD" });
 
-    const landed = (try mergeOrSquash(arena, testing.io, &scene.env, .{
+    const landed = (try mergeOrSquash(arena, testing.io, .{
         .repository = scene.root,
         .scratch_object_store = scene.scratch,
         .project_object_store = scene.objects,
@@ -1325,7 +1371,7 @@ test "a range holding a merge is not linear, and one holding nothing is already 
     _ = try scene.git(&.{ "merge", "--no-ff", "--quiet", "-m", "merge side", "side" });
     const tip = try scene.git(&.{ "rev-parse", "HEAD" });
 
-    try testing.expectEqual(Reason.history_not_linear, (try replay(arena, testing.io, &scene.env, .{
+    try testing.expectEqual(Reason.history_not_linear, (try replay(arena, testing.io, .{
         .repository = scene.root,
         .scratch_object_store = scene.scratch,
         .project_object_store = scene.objects,
@@ -1333,7 +1379,7 @@ test "a range holding a merge is not linear, and one holding nothing is already 
         .new_id = tip,
         .claimed_identity_in_message = false,
     }, null)).refused);
-    try testing.expectEqual(Reason.already_there, (try replay(arena, testing.io, &scene.env, .{
+    try testing.expectEqual(Reason.already_there, (try replay(arena, testing.io, .{
         .repository = scene.root,
         .scratch_object_store = scene.scratch,
         .project_object_store = scene.objects,
@@ -1369,7 +1415,7 @@ fn landWrongAuthor(in_message: bool, identity: chock_policy.identity.Identity) !
 
     var made: [3]@FieldType(Made, "landed") = undefined;
     inline for (.{ Landing.merge, Landing.squash }, 0..) |landing, i| {
-        made[i] = (try mergeOrSquash(arena, testing.io, &scene.env, .{
+        made[i] = (try mergeOrSquash(arena, testing.io, .{
             .repository = scene.root,
             .scratch_object_store = scene.scratch,
             .project_object_store = scene.objects,
@@ -1382,7 +1428,7 @@ fn landWrongAuthor(in_message: bool, identity: chock_policy.identity.Identity) !
             .identity = identity,
         }, null)).landed;
     }
-    made[2] = (try replay(arena, testing.io, &scene.env, .{
+    made[2] = (try replay(arena, testing.io, .{
         .repository = scene.root,
         .scratch_object_store = scene.scratch,
         .project_object_store = scene.objects,

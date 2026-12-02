@@ -251,7 +251,7 @@ test "the broker runs the action, and the agent never holds the capability" {
         .env = &project.env,
         .resolver = loopback_on_the_internet.resolver(),
     };
-    const apply = try actions.WorkspaceApply.describing(arena, io, ctx, .{
+    const apply = try actions.WorkspaceApply.describing(arena, io, .{
         .repository = project.root_path,
         .scratch_object_store = wt.object_store_source,
         .ref = "refs/heads/main",
@@ -455,7 +455,7 @@ test "an agent that asks for an apply the table allows carries its commit into t
     const ref = "refs/chock/sess1";
 
     {
-        const apply = try actions.WorkspaceApply.describing(arena, io, ctx, .{
+        const apply = try actions.WorkspaceApply.describing(arena, io, .{
             .repository = project.root_path,
             .scratch_object_store = wt.object_store_source,
             .ref = ref,
@@ -483,7 +483,7 @@ test "an agent that asks for an apply the table allows carries its commit into t
     }
 
     {
-        const apply = try actions.WorkspaceApply.describing(arena, io, ctx, .{
+        const apply = try actions.WorkspaceApply.describing(arena, io, .{
             .repository = project.root_path,
             .scratch_object_store = wt.object_store_source,
             .ref = ref,
@@ -642,7 +642,7 @@ const Carried = struct {
         arena: std.mem.Allocator,
         wanted: chock_broker.integrate.Wanted,
     ) !actions.WorkspaceApply {
-        return actions.WorkspaceApply.describing(arena, testing.io, .{ .env = &self.project.env }, .{
+        return actions.WorkspaceApply.describing(arena, testing.io, .{
             .repository = self.project.root_path,
             .scratch_object_store = self.tree().object_store_source,
             .ref = apply_ref,

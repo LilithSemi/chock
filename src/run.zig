@@ -7342,7 +7342,7 @@ fn carryCommit(
     defer if (describe_diag) |*d| d.deinit(arena);
     const wanted = chosenLanding(gpa, io, started.apply_mode.mode, params.screen);
     const copies = copiesOf(arena, &started.workspace) catch return .failed;
-    const apply = chock_broker.actions.WorkspaceApply.describing(arena, io, ctx, .{
+    const apply = chock_broker.actions.WorkspaceApply.describing(arena, io, .{
         .repository = params.tree.project_root,
         .scratch_object_store = params.tree.object_store_source,
         .ref = params.ref,

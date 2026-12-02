@@ -375,21 +375,9 @@ pub fn pruneWorktrees(
     const is_repository = chock_workspace.git.isRepository(arena, io, env, project_root, null) catch return;
     if (!is_repository) return;
 
-    if (chock_workspace.git.pruneWorktrees(arena, io, env, project_root, null)) |_| {
-        return;
-    } else |err| switch (err) {
-        error.Unsupported => {},
-        else => {
-            tty.print(.err, prune_hint, .{ project_root, @errorName(err), project_root });
-            return;
-        },
-    }
-
-    var output = chock_workspace.git.run(arena, io, env, project_root, &.{ "worktree", "prune" }, null) catch |err| {
+    _ = chock_workspace.git.pruneWorktrees(arena, io, env, project_root, null) catch |err| {
         tty.print(.err, prune_hint, .{ project_root, @errorName(err), project_root });
-        return;
     };
-    defer output.deinit(arena);
 }
 
 const prune_hint = "chock workspace: the worktree records in {s} could not be pruned ({s}). " ++

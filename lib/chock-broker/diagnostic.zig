@@ -222,7 +222,7 @@ pub const Diagnostic = union(enum) {
                 .{ fault.path, @errorName(fault.err) },
             ),
             .git_refused_a_description => |said| try writer.print(
-                "the broker could not read what an act would do, and git said: {s}",
+                "the broker could not read what an act would do: {s}",
                 .{said},
             ),
             .scratch_store_unreadable => |fault| try writer.print(
@@ -238,7 +238,7 @@ pub const Diagnostic = union(enum) {
                 .{name},
             ),
             .git_refused_the_act => |said| try writer.print(
-                "the broker's git call did not do the act, and git said: {s}",
+                "the broker did not do the act: {s}",
                 .{said},
             ),
             .branch_moved => |names| try writer.print(
