@@ -34,6 +34,15 @@ const forced_env = [_]struct { key: []const u8, value: []const u8 }{
     .{ .key = "GIT_TERMINAL_PROMPT", .value = "0" },
 };
 
+/// Given to every call before its subcommand. A repository's own configuration
+/// can name a program, and `core.hooksPath` or `core.fsmonitor` can name one
+/// that a session wrote, because a project may keep its hooks in the tree.
+/// No call of Chock's own is the person's act, so neither one runs.
+const forced_argv = [_][]const u8{
+    "-c", "core.hooksPath=/dev/null",
+    "-c", "core.fsmonitor=false",
+};
+
 /// `argv[0]` resolves against PATH from the parent environment, not `environ_map`.
 pub fn run(
     allocator: std.mem.Allocator,
@@ -46,10 +55,11 @@ pub fn run(
     var child_env = try buildEnviron(allocator, env);
     defer child_env.deinit();
 
-    const full_argv = try allocator.alloc([]const u8, argv.len + 1);
+    const full_argv = try allocator.alloc([]const u8, argv.len + 1 + forced_argv.len);
     defer allocator.free(full_argv);
     full_argv[0] = "git";
-    @memcpy(full_argv[1..], argv);
+    @memcpy(full_argv[1..][0..forced_argv.len], &forced_argv);
+    @memcpy(full_argv[1 + forced_argv.len ..], argv);
 
     var child = std.process.spawn(io, .{
         .argv = full_argv,
@@ -1413,4 +1423,24 @@ test "isRepository stops below a ceiling directory, the way git does" {
     var shell = try run(std.testing.allocator, std.testing.io, &open_env, deeper, &.{ "rev-parse", "--is-inside-work-tree" }, null);
     defer shell.deinit(std.testing.allocator);
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, shell.term);
+}
+
+test "a repository's own hooks do not run, however its configuration names them" {
+    var fixture = try Fixture.init(std.testing.allocator);
+    defer fixture.deinit();
+
+    // What husky does: the hooks are files in the tree, so a session can write one.
+    try fixture.write("tools/hooks/pre-commit", "#!/bin/sh\necho ran > hook-ran\nexit 1\n");
+    var hook = try fixture.tmp.dir.openFile(std.testing.io, "tools/hooks/pre-commit", .{});
+    defer hook.close(std.testing.io);
+    try hook.setPermissions(std.testing.io, .fromMode(0o755));
+    try fixture.git(&.{ "config", "core.hooksPath", "tools/hooks" });
+
+    // The hook refuses every commit, so a commit that lands is a hook that never ran.
+    try fixture.write("a.txt", "a\n");
+    try fixture.commitAll("one");
+    try std.testing.expectError(
+        error.FileNotFound,
+        fixture.tmp.dir.statFile(std.testing.io, "hook-ran", .{}),
+    );
 }
