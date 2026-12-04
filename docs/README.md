@@ -87,6 +87,10 @@ Start with [running.md](running.md) for a session end to end.
 - [operate/credentials.md](operate/credentials.md) - `chock login`, where a
   credential goes, where a lookup goes, and why there is no argument and no
   environment variable for one.
+- [operate/platform.md](operate/platform.md) - `chock login --platform` and
+  `chock logout`, the browser approval, enrolling a machine for CI, the one
+  login a machine keeps for each organization, and why a logout revokes before
+  it deletes.
 
 ## Extending Chock
 

@@ -162,6 +162,65 @@ pub fn enroll(
     return oauth.token.readTokenSet(gpa, response, error_code);
 }
 
+pub const RevokeError = oauth.SendError || error{RevokeRefused};
+
+/// What the platform said about a revoke.
+pub const Revoked = enum {
+    /// The platform revoked the credential.
+    done,
+    /// The platform does not know the credential, so it is already gone.
+    already_gone,
+};
+
+/// Revokes one login on the platform.
+///
+/// Both halves go in one request: the access token as a Bearer, and the
+/// refresh token in the body. The platform takes either, and an access token
+/// lasts about an hour, so a logout after an idle hour would be refused if it
+/// sent the Bearer alone. An ephemeral login has no refresh token and sends
+/// the Bearer by itself, which is all it has.
+///
+/// A credential the platform does not know gives `already_gone`, because the
+/// end state the caller asked for is already true.
+pub fn revoke(
+    gpa: std.mem.Allocator,
+    transport: oauth.Transport,
+    endpoints: Endpoints,
+    access_token: []const u8,
+    refresh_token: []const u8,
+) RevokeError!Revoked {
+    const authorization = try std.fmt.allocPrint(gpa, "Bearer {s}", .{access_token});
+    defer {
+        std.crypto.secureZero(u8, authorization);
+        gpa.free(authorization);
+    }
+
+    var body: []const u8 = "";
+    if (refresh_token.len != 0) {
+        body = try oauth.url.formBody(gpa, &.{&.{.{ .name = "token", .value = refresh_token }}});
+    }
+    defer if (body.len != 0) {
+        std.crypto.secureZero(u8, @constCast(body));
+        gpa.free(body);
+    };
+
+    var response = try transport.send(gpa, .{
+        .method = .POST,
+        .url = endpoints.revoke,
+        .headers = &.{
+            .{ .name = "Accept", .value = "application/json" },
+            .{ .name = "Authorization", .value = authorization },
+        },
+        .content_type = if (body.len != 0) "application/x-www-form-urlencoded" else null,
+        .body = if (body.len != 0) body else null,
+    });
+    defer response.deinit(gpa);
+
+    if (response.isSuccess()) return .done;
+    if (response.status == 401) return .already_gone;
+    return error.RevokeRefused;
+}
+
 /// A bearer token to send, and how long it has left.
 pub const Access = struct {
     gpa: std.mem.Allocator,
@@ -578,5 +637,65 @@ test "an org with no login reports that, and not an empty token" {
         10_000,
         null,
         null,
+    ));
+}
+
+test "revoke sends the bearer and the refresh token in one request" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const endpoints = try endpointsFor(arena.allocator(), "https://platform.example");
+
+    var fake = oauth.testing.FakeTransport.init(testing.allocator, &.{.{ .status = 204 }});
+    defer fake.deinit();
+
+    const answer = try revoke(
+        testing.allocator,
+        fake.transport(),
+        endpoints,
+        "chock_at_one",
+        "chock_rt_one",
+    );
+    try testing.expectEqual(Revoked.done, answer);
+    try testing.expectEqualStrings("https://platform.example/api/v1/revoke", fake.sent.items[0].url);
+    try testing.expectEqualStrings("Bearer chock_at_one", fake.sent.items[0].header("authorization").?);
+    try testing.expectEqualStrings("token=chock_rt_one", fake.sent.items[0].body.?);
+}
+
+test "revoke of an ephemeral login sends the bearer with no body" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const endpoints = try endpointsFor(arena.allocator(), "https://platform.example");
+
+    var fake = oauth.testing.FakeTransport.init(testing.allocator, &.{.{ .status = 204 }});
+    defer fake.deinit();
+
+    const answer = try revoke(testing.allocator, fake.transport(), endpoints, "chock_at_one", "");
+    try testing.expectEqual(Revoked.done, answer);
+    try testing.expectEqual(@as(?[]const u8, null), fake.sent.items[0].body);
+}
+
+test "a token the platform does not know is already gone, and another refusal is a fault" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const endpoints = try endpointsFor(arena.allocator(), "https://platform.example");
+
+    var gone = oauth.testing.FakeTransport.init(testing.allocator, &.{.{
+        .status = 401,
+        .body = "{\"error\":\"invalid_token\"}",
+    }});
+    defer gone.deinit();
+    try testing.expectEqual(
+        Revoked.already_gone,
+        try revoke(testing.allocator, gone.transport(), endpoints, "chock_at_one", "chock_rt_one"),
+    );
+
+    var broken = oauth.testing.FakeTransport.init(testing.allocator, &.{.{ .status = 500 }});
+    defer broken.deinit();
+    try testing.expectError(error.RevokeRefused, revoke(
+        testing.allocator,
+        broken.transport(),
+        endpoints,
+        "chock_at_one",
+        "chock_rt_one",
     ));
 }
