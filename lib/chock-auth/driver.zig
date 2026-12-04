@@ -21,7 +21,7 @@ pub const Driver = struct {
         return .{ .ptr = @constCast(self), .vtable = &vtable };
     }
 
-    const vtable = store.Secrets.VTable{ .get = getFn, .put = putFn };
+    const vtable = store.Secrets.VTable{ .get = getFn, .put = putFn, .remove = removeFn };
 
     fn getFn(
         ptr: *anyopaque,
@@ -85,6 +85,37 @@ pub const Driver = struct {
                 var backing = secretspec.Driver{ .env = self.env };
                 return backing.secrets().put(gpa, io, name, value, diag);
             },
+        }
+    }
+
+    fn removeFn(
+        ptr: *anyopaque,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        name: []const u8,
+        diag: ?*?store.Diagnostic,
+    ) store.RemoveError!void {
+        const self: *Driver = @ptrCast(@alignCast(ptr));
+        switch (self.store) {
+            .file => {
+                var backing = file.Driver{ .data_dir = self.data_dir };
+                return backing.secrets().remove(gpa, io, name, diag);
+            },
+            .secret_service => {
+                if (!config.secret_service_available) return error.StoreUnwritable;
+                const env = self.env orelse return error.StoreUnwritable;
+                var backing = secret_service.Driver{ .env = env };
+                defer self.last_fault = backing.last_fault;
+                return backing.secrets().remove(gpa, io, name, diag);
+            },
+            .keychain => {
+                if (builtin.os.tag != .macos) return error.StoreUnwritable;
+                var backing = keychain.Driver{ .data_dir = self.data_dir };
+                return backing.secrets().remove(gpa, io, name, diag);
+            },
+            // SecretSpec has no delete, so a caller is told to remove the
+            // value where secretspec.toml declares it.
+            .secretspec => return error.StoreCannotRemove,
         }
     }
 };

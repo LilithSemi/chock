@@ -34,6 +34,9 @@ const IndexFile = struct {
     instances: []const IndexEntry = &.{},
 };
 
+/// What `Secrets.remove` can report beyond `Error`.
+pub const RemoveError = Error || error{StoreCannotRemove};
+
 pub const Error = std.mem.Allocator.Error || error{
     StoreUnreadable,
     StoreUnwritable,
@@ -314,6 +317,17 @@ pub const Secrets = struct {
             value: []const u8,
             diag: ?*?Diagnostic,
         ) Error!void,
+        /// Deletes the value stored under `name`, if there is one.
+        ///
+        /// Null where the store cannot delete. An external secret manager owns
+        /// its own values, so `remove` reports that rather than pretending.
+        remove: ?*const fn (
+            ptr: *anyopaque,
+            gpa: std.mem.Allocator,
+            io: std.Io,
+            name: []const u8,
+            diag: ?*?Diagnostic,
+        ) RemoveError!void = null,
     };
 
     pub fn get(
@@ -335,6 +349,19 @@ pub const Secrets = struct {
         diag: ?*?Diagnostic,
     ) Error!void {
         return self.vtable.put(self.ptr, gpa, io, name, value, diag);
+    }
+
+    /// Deletes the value stored under `name`. A name with no value is not a
+    /// fault, so a logout that runs twice ends the same way.
+    pub fn remove(
+        self: Secrets,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        name: []const u8,
+        diag: ?*?Diagnostic,
+    ) RemoveError!void {
+        const one = self.vtable.remove orelse return error.StoreCannotRemove;
+        return one(self.ptr, gpa, io, name, diag);
     }
 };
 

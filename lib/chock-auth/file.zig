@@ -27,7 +27,7 @@ pub const Driver = struct {
         return .{ .ptr = @constCast(self), .vtable = &vtable };
     }
 
-    const vtable = store.Secrets.VTable{ .get = getFn, .put = putFn };
+    const vtable = store.Secrets.VTable{ .get = getFn, .put = putFn, .remove = removeFn };
 
     fn getFn(
         ptr: *anyopaque,
@@ -86,6 +86,40 @@ pub const Driver = struct {
             gpa.free(text);
         }
 
+        try store.writePrivateFile(gpa, io, file_path, text, diag);
+    }
+
+    fn removeFn(
+        ptr: *anyopaque,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        name: []const u8,
+        diag: ?*?store.Diagnostic,
+    ) store.RemoveError!void {
+        const self: *Driver = @ptrCast(@alignCast(ptr));
+        const file_path = try self.filePath(gpa);
+        defer gpa.free(file_path);
+
+        var held = try store.takeStoreLock(gpa, io, self.data_dir, lock_file_name, diag);
+        defer held.release(io);
+
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const parsed = try read(gpa, arena.allocator(), io, file_path, diag) orelse return;
+
+        var list: std.ArrayList(Entry) = .empty;
+        defer list.deinit(gpa);
+        for (parsed.credentials) |entry| {
+            if (std.mem.eql(u8, entry.name, name)) continue;
+            try list.append(gpa, entry);
+        }
+        if (list.items.len == parsed.credentials.len) return;
+
+        const text = try store.serializeZon(gpa, File{ .version = 1, .credentials = list.items });
+        defer {
+            std.crypto.secureZero(u8, text);
+            gpa.free(text);
+        }
         try store.writePrivateFile(gpa, io, file_path, text, diag);
     }
 

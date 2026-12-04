@@ -472,6 +472,33 @@ fn createItem(
     return if (std.mem.eql(u8, prompt_path, "/")) .ok else .locked;
 }
 
+const DeleteResult = enum { ok, locked };
+
+fn deleteItem(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    bus: *Bus,
+    loop: Loop,
+    item_path: []const u8,
+) InternalError!DeleteResult {
+    const msg = dbus.Message{
+        .msg_type = .method_call,
+        .serial = 0,
+        .path = item_path,
+        .interface = item_iface,
+        .member = "Delete",
+        .destination = bus_name,
+        .body_signature = "",
+        .body = "",
+    };
+    var reply = try callAndWait(io, bus, loop, gpa, msg, call_deadline_ms);
+    defer reply.deinit(gpa);
+
+    var r = dbus.Reader.init(reply.body, reply.endian);
+    const prompt_path = r.objectPath() catch |err| return badReplyOr(err);
+    return if (std.mem.eql(u8, prompt_path, "/")) .ok else .locked;
+}
+
 const PromptWaiter = struct {
     done: bool = false,
     dismissed: bool = true,
@@ -631,7 +658,7 @@ pub const Driver = struct {
         return .{ .ptr = @constCast(self), .vtable = &vtable };
     }
 
-    const vtable = store.Secrets.VTable{ .get = getFn, .put = putFn };
+    const vtable = store.Secrets.VTable{ .get = getFn, .put = putFn, .remove = removeFn };
 
     fn getFn(
         ptr: *anyopaque,
@@ -701,6 +728,44 @@ pub const Driver = struct {
                 const again = createItem(gpa, io, opened.bus, opened.loop, opened.session_path, name, value) catch |err|
                     return mapErr(self, gpa, diag, name, err, false);
                 return switch (again) {
+                    .ok => {},
+                    .locked => fault(self, gpa, diag, name, .collection_locked, false),
+                };
+            },
+        }
+    }
+
+    fn removeFn(
+        ptr: *anyopaque,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        name: []const u8,
+        diag: ?*?store.Diagnostic,
+    ) store.RemoveError!void {
+        const self: *Driver = @ptrCast(@alignCast(ptr));
+        self.last_fault = null;
+
+        var opened = open(gpa, io, self.env) catch |err| return mapErr(self, gpa, diag, name, err, false);
+        defer opened.deinit(gpa);
+
+        var found = searchItem(gpa, io, opened.bus, opened.loop, name) catch |err| return mapErr(self, gpa, diag, name, err, false);
+        if (found == .locked) {
+            const opened_now = unlockDefault(gpa, io, opened.bus, opened.loop) catch |err|
+                return mapErr(self, gpa, diag, name, err, false);
+            if (!opened_now) return fault(self, gpa, diag, name, .collection_locked, false);
+            found = searchItem(gpa, io, opened.bus, opened.loop, name) catch |err|
+                return mapErr(self, gpa, diag, name, err, false);
+        }
+        switch (found) {
+            // Nothing stored under that name is the end state a caller asked
+            // for, so it is not a fault.
+            .none => return,
+            .locked => return fault(self, gpa, diag, name, .collection_locked, false),
+            .item => |item_path| {
+                defer gpa.free(item_path);
+                const result = deleteItem(gpa, io, opened.bus, opened.loop, item_path) catch |err|
+                    return mapErr(self, gpa, diag, name, err, false);
+                return switch (result) {
                     .ok => {},
                     .locked => fault(self, gpa, diag, name, .collection_locked, false),
                 };

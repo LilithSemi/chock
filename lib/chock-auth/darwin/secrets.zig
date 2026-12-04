@@ -33,6 +33,7 @@ extern fn SecKeychainAddGenericPassword(
     itemRef: ?*?*anyopaque,
 ) OSStatus;
 extern fn SecKeychainItemFreeContent(attrList: ?*anyopaque, data: ?*anyopaque) OSStatus;
+extern fn SecKeychainItemDelete(itemRef: ?*anyopaque) OSStatus;
 extern fn SecKeychainItemModifyAttributesAndData(
     itemRef: ?*anyopaque,
     attrList: ?*const anyopaque,
@@ -53,7 +54,7 @@ pub const Driver = struct {
         return .{ .ptr = @constCast(self), .vtable = &vtable };
     }
 
-    const vtable = store.Secrets.VTable{ .get = getFn, .put = putFn };
+    const vtable = store.Secrets.VTable{ .get = getFn, .put = putFn, .remove = removeFn };
 
     fn getFn(
         ptr: *anyopaque,
@@ -144,6 +145,41 @@ pub const Driver = struct {
             value.ptr,
         );
         if (changed != status.success) return noteRefusal(gpa, diag, store.storing_verb, name, changed);
+    }
+
+    fn removeFn(
+        ptr: *anyopaque,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        name: []const u8,
+        diag: ?*?store.Diagnostic,
+    ) store.RemoveError!void {
+        _ = io;
+        const self: *Driver = @ptrCast(@alignCast(ptr));
+        if (self.store != .keychain) return error.StoreUnwritable;
+        refuseToAskAnybody();
+
+        var item: ?*anyopaque = null;
+        const found = SecKeychainFindGenericPassword(
+            null,
+            @intCast(service_name.len),
+            service_name.ptr,
+            @intCast(name.len),
+            name.ptr,
+            null,
+            null,
+            &item,
+        );
+        switch (status.meaningOf(found)) {
+            // Nothing under that name is the end state the caller asked for.
+            .absent => return,
+            .ok => {},
+            else => return noteRefusal(gpa, diag, store.storing_verb, name, found),
+        }
+        defer CFRelease(item);
+
+        const deleted = SecKeychainItemDelete(item);
+        if (deleted != status.success) return noteRefusal(gpa, diag, store.storing_verb, name, deleted);
     }
 };
 

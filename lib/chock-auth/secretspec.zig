@@ -51,6 +51,9 @@ pub const Driver = struct {
         return .{ .ptr = @constCast(self), .vtable = &vtable };
     }
 
+    // SecretSpec declares its secrets in secretspec.toml and serves get, set
+    // and release. It has no delete, so `remove` stays null and a caller is
+    // told to remove the value where it is declared.
     const vtable = store.Secrets.VTable{ .get = getFn, .put = putFn };
 
     fn getFn(

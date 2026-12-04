@@ -57,6 +57,9 @@ pub fn keyName(gpa: std.mem.Allocator, org: []const u8) NameError![]u8 {
 
 pub const Error = store.Error || error{ OrgNotAcceptable, CredentialNotValid };
 
+/// What `forget` can report. A store that cannot delete is one of them.
+pub const ForgetError = Error || error{StoreCannotRemove};
+
 pub const Credential = struct {
     kind: []const u8 = kind_value,
     version: u32 = 1,
@@ -195,6 +198,58 @@ pub fn save(
         .subject_kind = credential.subject_kind,
         .stored_ms = std.Io.Timestamp.now(io, .real).toMilliseconds(),
     }, diag);
+}
+
+/// Drops the index entry, then the stored credential. The reverse of `save`,
+/// and in the reverse order: an entry with no value is the corrupt case
+/// `load` reports, so the entry goes first and a stop in between reads back
+/// as nobody being logged in.
+///
+/// A store that cannot delete still loses its entry, and the error says the
+/// value is still there, because the caller has already revoked it.
+pub fn forget(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    secrets: store.Secrets,
+    data_dir: []const u8,
+    org: []const u8,
+    diag: ?*?store.Diagnostic,
+) ForgetError!void {
+    const key = try keyName(gpa, org);
+    defer gpa.free(key);
+
+    try forgetEntry(gpa, io, data_dir, org, diag);
+    try secrets.remove(gpa, io, key, diag);
+}
+
+/// Takes the index entry for this org out of the index, under the index lock.
+fn forgetEntry(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    data_dir: []const u8,
+    org: []const u8,
+    diag: ?*?store.Diagnostic,
+) Error!void {
+    var held = try store.takeStoreLock(gpa, io, data_dir, index_lock_name, diag);
+    defer held.release(io);
+
+    var logins = try read(gpa, io, data_dir, diag);
+    defer logins.deinit();
+
+    var list: std.ArrayList(IndexEntry) = .empty;
+    defer list.deinit(gpa);
+    for (logins.entries()) |existing| {
+        if (std.mem.eql(u8, existing.org, org)) continue;
+        try list.append(gpa, existing);
+    }
+    if (list.items.len == logins.entries().len) return;
+
+    const text = try store.serializeZon(gpa, IndexFile{ .logins = list.items });
+    defer gpa.free(text);
+
+    const path = try std.fs.path.join(gpa, &.{ data_dir, index_file_name });
+    defer gpa.free(path);
+    try store.writePrivateFile(gpa, io, path, text, diag);
 }
 
 pub const IndexEntry = struct {
@@ -565,3 +620,110 @@ test "a second renewal of one login waits, and a renewal of another org does not
 test "name_prefix is reserved, so no provider instance can be stored over it" {
     try testing.expect(store.nameIsReserved(name_prefix));
 }
+
+test "forget drops the entry and the value, and says nothing when there is no login" {
+    var fake = FakeSecrets{};
+    defer fake.deinit(testing.allocator);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const data_dir = try dirOf(&buffer, tmp.dir);
+
+    try save(testing.allocator, testing.io, fake.secrets(), data_dir, aCredential(), null);
+    try forget(testing.allocator, testing.io, fake.secrets(), data_dir, aCredential().org, null);
+
+    try testing.expectEqual(
+        @as(?Loaded, null),
+        try load(testing.allocator, testing.io, fake.secrets(), aCredential().org, null),
+    );
+    var logins = try read(testing.allocator, testing.io, data_dir, null);
+    defer logins.deinit();
+    try testing.expectEqual(@as(usize, 0), logins.entries().len);
+
+    // Twice over is the same end state, so a logout that was interrupted can
+    // be run again.
+    try forget(testing.allocator, testing.io, fake.secrets(), data_dir, aCredential().org, null);
+}
+
+test "forget leaves another org's login alone" {
+    var fake = FakeSecrets{};
+    defer fake.deinit(testing.allocator);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const data_dir = try dirOf(&buffer, tmp.dir);
+
+    const other_org = "11111111-2222-4333-8444-555555555555";
+    var second = aCredential();
+    second.org = other_org;
+    second.subject = "other";
+
+    try save(testing.allocator, testing.io, fake.secrets(), data_dir, aCredential(), null);
+    try save(testing.allocator, testing.io, fake.secrets(), data_dir, second, null);
+    try forget(testing.allocator, testing.io, fake.secrets(), data_dir, aCredential().org, null);
+
+    var kept = (try load(testing.allocator, testing.io, fake.secrets(), other_org, null)).?;
+    defer kept.deinit();
+    try testing.expectEqualStrings("other", kept.value().subject);
+
+    var logins = try read(testing.allocator, testing.io, data_dir, null);
+    defer logins.deinit();
+    try testing.expectEqual(@as(usize, 1), logins.entries().len);
+    try testing.expectEqualStrings(other_org, logins.entries()[0].org);
+}
+
+test "a store that cannot delete still loses the index entry" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const data_dir = try dirOf(&buffer, tmp.dir);
+
+    var fake = FakeSecrets{};
+    defer fake.deinit(testing.allocator);
+    try save(testing.allocator, testing.io, fake.secrets(), data_dir, aCredential(), null);
+
+    // A store with no remove in its vtable, which is what SecretSpec is.
+    var no_delete = NoDeleteSecrets{ .backing = &fake };
+    try testing.expectError(
+        error.StoreCannotRemove,
+        forget(testing.allocator, testing.io, no_delete.secrets(), data_dir, aCredential().org, null),
+    );
+
+    var logins = try read(testing.allocator, testing.io, data_dir, null);
+    defer logins.deinit();
+    try testing.expectEqual(@as(usize, 0), logins.entries().len);
+}
+
+/// A store that reads and writes but cannot delete, the way SecretSpec is.
+const NoDeleteSecrets = struct {
+    backing: *FakeSecrets,
+
+    fn secrets(self: *NoDeleteSecrets) store.Secrets {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    const vtable = store.Secrets.VTable{ .get = getFn, .put = putFn };
+
+    fn getFn(
+        ptr: *anyopaque,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        name: []const u8,
+        diag: ?*?store.Diagnostic,
+    ) store.Error!?[]u8 {
+        const self: *NoDeleteSecrets = @ptrCast(@alignCast(ptr));
+        return self.backing.secrets().get(gpa, io, name, diag);
+    }
+
+    fn putFn(
+        ptr: *anyopaque,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        name: []const u8,
+        value: []const u8,
+        diag: ?*?store.Diagnostic,
+    ) store.Error!void {
+        const self: *NoDeleteSecrets = @ptrCast(@alignCast(ptr));
+        return self.backing.secrets().put(gpa, io, name, value, diag);
+    }
+};

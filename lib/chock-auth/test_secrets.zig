@@ -14,7 +14,7 @@ pub const FakeSecrets = struct {
         return .{ .ptr = self, .vtable = &vtable };
     }
 
-    const vtable = store.Secrets.VTable{ .get = getFn, .put = putFn };
+    const vtable = store.Secrets.VTable{ .get = getFn, .put = putFn, .remove = removeFn };
 
     fn getFn(
         ptr: *anyopaque,
@@ -58,6 +58,27 @@ pub const FakeSecrets = struct {
             .name = try gpa.dupe(u8, name),
             .value = try gpa.dupe(u8, value),
         });
+    }
+
+    fn removeFn(
+        ptr: *anyopaque,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        name: []const u8,
+        diag: ?*?store.Diagnostic,
+    ) store.RemoveError!void {
+        _ = io;
+        _ = diag;
+        const self: *FakeSecrets = @ptrCast(@alignCast(ptr));
+        gpa.free(self.last_name);
+        self.last_name = try gpa.dupe(u8, name);
+        for (self.entries.items, 0..) |entry, index| {
+            if (!std.mem.eql(u8, entry.name, name)) continue;
+            gpa.free(entry.name);
+            gpa.free(entry.value);
+            _ = self.entries.orderedRemove(index);
+            return;
+        }
     }
 
     pub fn deinit(self: *FakeSecrets, gpa: std.mem.Allocator) void {
