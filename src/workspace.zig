@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const chock_core = @import("chock-core");
+const chock_broker = @import("chock-broker");
 const chock_proto = @import("chock-proto");
 const chock_workspace = @import("chock-workspace");
 const ziggit = @import("ziggit");
@@ -14,6 +15,10 @@ const Exit = @import("exit.zig").Exit;
 const tty = @import("tty.zig");
 
 const work_suffix = ".work";
+
+/// The largest edited selection patch Chock reads. A review that needs more
+/// than this is not a review any more.
+const max_patch_bytes = 16 * 1024 * 1024;
 
 const usage_text =
     \\Usage: chock workspace [list|clear|adopt <session>|review <session>|select <session>|undo <session>] [options]
@@ -111,10 +116,10 @@ pub fn main(
         return reviewWorkspace(arena, gpa, io, project_root, dir, options.session, options.paths);
     }
     if (options.action == .select) {
-        return selectWorkspace(arena, gpa, io, &env, project_root, dir, options);
+        return selectWorkspace(arena, gpa, io, project_root, dir, options);
     }
     if (options.action == .undo) {
-        return undoSelection(arena, io, &env, project_root, dir, options.session);
+        return undoSelection(arena, io, project_root, dir, options.session);
     }
 
     const kept = try list(arena, io, dir);
@@ -844,7 +849,6 @@ pub fn selectWorkspace(
     arena: std.mem.Allocator,
     gpa: std.mem.Allocator,
     io: std.Io,
-    env: *const std.process.Environ.Map,
     project_root: []const u8,
     session_dir: []const u8,
     options: Options,
@@ -928,32 +932,34 @@ pub fn selectWorkspace(
         return Exit.usage.code();
     }
 
-    var nonce: [8]u8 = undefined;
-    io.random(&nonce);
-    const hex = std.fmt.bytesToHex(nonce, .lower);
-    const index_path = std.fmt.allocPrint(arena, "{s}/.{s}-{s}.index", .{ session_dir, session_id, &hex }) catch
+    // The selection is built in an index of its own, held in memory. An index
+    // file would need a git process to write it, and that process runs the
+    // filters and the hooks the repository's own configuration names.
+    const base_tree = ziggit.peel(arena, &repo, base, .tree) catch |err| {
+        sayGitReviewFault(gpa, session_id, "the base commit could not be read", err, &diag);
         return Exit.faulted.code();
-    defer std.Io.Dir.deleteFileAbsolute(io, index_path) catch {};
-    var git_env = env.clone(arena) catch return Exit.faulted.code();
-    defer git_env.deinit();
-    git_env.put("GIT_INDEX_FILE", index_path) catch return Exit.faulted.code();
-    git_env.put("GIT_AUTHOR_NAME", "Chock review") catch return Exit.faulted.code();
-    git_env.put("GIT_AUTHOR_EMAIL", "review@chock.invalid") catch return Exit.faulted.code();
-    git_env.put("GIT_COMMITTER_NAME", "Chock review") catch return Exit.faulted.code();
-    git_env.put("GIT_COMMITTER_EMAIL", "review@chock.invalid") catch return Exit.faulted.code();
-
-    _ = selectionGit(arena, io, &git_env, project_root, &.{ "read-tree", opened.base_commit }) catch return Exit.faulted.code();
+    };
+    var index = ziggit.applyToTree(gpa, &repo.odb, base_tree, .{ .patches = &.{} }, .{}, &diag) catch |err| {
+        sayGitReviewFault(gpa, session_id, "the base tree could not be read", err, &diag);
+        return Exit.faulted.code();
+    };
+    defer index.deinit();
 
     var files: usize = 0;
     var hunks: usize = 0;
     var binary_files: usize = 0;
     if (options.patch) |patch_file| {
-        _ = selectionGit(arena, io, &git_env, project_root, &.{ "apply", "--cached", "--check", "--", patch_file }) catch return Exit.usage.code();
-        _ = selectionGit(arena, io, &git_env, project_root, &.{ "apply", "--cached", "--", patch_file }) catch return Exit.faulted.code();
-        const names = selectionGit(arena, io, &git_env, project_root, &.{ "diff", "--cached", "--name-only", opened.base_commit }) catch return Exit.faulted.code();
-        var lines = std.mem.splitScalar(u8, names, '\n');
-        while (lines.next()) |path| {
-            if (path.len == 0) continue;
+        const text = std.Io.Dir.cwd().readFileAlloc(io, patch_file, arena, .limited(max_patch_bytes)) catch |err| {
+            tty.print(.err, "chock workspace select: the patch file could not be read: {s}.\n", .{@errorName(err)});
+            return Exit.usage.code();
+        };
+        var edited = ziggit.parsePatch(gpa, text, repo.format, &diag) catch |err| {
+            sayGitReviewFault(gpa, session_id, "the patch file is not a patch Chock can read", err, &diag);
+            return Exit.usage.code();
+        };
+        defer edited.deinit(gpa);
+        for (edited.patches) |edit| {
+            const path = edit.new_path;
             var proposed = false;
             for (diff.patches) |candidate| if (patchSelected(&.{path}, candidate)) {
                 proposed = true;
@@ -966,14 +972,27 @@ pub fn selectWorkspace(
             }
             files += 1;
         }
+        // Every patch is built in memory before anything is written, so one
+        // call does what `git apply --cached --check` and the apply did.
+        ziggit.applyToIndex(&repo.odb, &index, edited, .{}, &diag) catch |err| {
+            sayGitReviewFault(gpa, session_id, "the edited patch does not apply to the base", err, &diag);
+            return Exit.usage.code();
+        };
     } else {
         var partial_text: std.Io.Writer.Allocating = .init(gpa);
         defer partial_text.deinit();
         for (diff.patches) |patch| {
             if (wholePatchSelected(options, patch)) {
-                applyWholePatch(arena, io, &git_env, project_root, patch) catch return Exit.faulted.code();
+                // A binary patch carries no text to parse, so its blob and its
+                // mode go into the index as they are. Everything else joins the
+                // one patch text below.
+                if (patch.binary) {
+                    applyBinaryPatch(&index, patch) catch return Exit.faulted.code();
+                    binary_files += 1;
+                } else {
+                    patch.writeUnified(&partial_text.writer) catch return Exit.faulted.code();
+                }
                 files += 1;
-                if (patch.binary) binary_files += 1;
                 continue;
             }
             var chosen: std.ArrayList(ziggit.Hunk) = .empty;
@@ -999,16 +1018,15 @@ pub fn selectWorkspace(
             hunks += chosen.items.len;
         }
         if (partial_text.written().len != 0) {
-            const patch_path = std.fmt.allocPrint(arena, "{s}.patch", .{index_path}) catch return Exit.faulted.code();
-            defer std.Io.Dir.deleteFileAbsolute(io, patch_path) catch {};
-            var patch_file = std.Io.Dir.createFileAbsolute(io, patch_path, .{ .exclusive = true }) catch return Exit.faulted.code();
-            patch_file.writeStreamingAll(io, partial_text.written()) catch {
-                patch_file.close(io);
+            var selected = ziggit.parsePatch(gpa, partial_text.written(), repo.format, &diag) catch |err| {
+                sayGitReviewFault(gpa, session_id, "the selected changes could not be read back", err, &diag);
                 return Exit.faulted.code();
             };
-            patch_file.close(io);
-            _ = selectionGit(arena, io, &git_env, project_root, &.{ "apply", "--cached", "--check", "--", patch_path }) catch return Exit.usage.code();
-            _ = selectionGit(arena, io, &git_env, project_root, &.{ "apply", "--cached", "--", patch_path }) catch return Exit.faulted.code();
+            defer selected.deinit(gpa);
+            ziggit.applyToIndex(&repo.odb, &index, selected, .{}, &diag) catch |err| {
+                sayGitReviewFault(gpa, session_id, "the selected changes do not apply to the base", err, &diag);
+                return Exit.usage.code();
+            };
         }
     }
 
@@ -1017,17 +1035,47 @@ pub fn selectWorkspace(
         return Exit.usage.code();
     }
 
-    const tree = selectionGit(arena, io, &git_env, project_root, &.{"write-tree"}) catch return Exit.faulted.code();
+    const tree = ziggit.writeTreeFromIndex(gpa, &repo.odb, index, &diag) catch |err| {
+        sayGitReviewFault(gpa, session_id, "the selected tree could not be written", err, &diag);
+        return Exit.faulted.code();
+    };
     const message = std.fmt.allocPrint(arena, "chock: selected changes from session {s}", .{session_id}) catch return Exit.faulted.code();
-    const commit = selectionGit(arena, io, &git_env, project_root, &.{ "commit-tree", tree, "-p", opened.base_commit, "-m", message }) catch
+    const seconds: i64 = @intCast(@divFloor(std.Io.Timestamp.now(io, .real).nanoseconds, std.time.ns_per_s));
+    const who: ziggit.Identity = .{
+        .name = "Chock review",
+        .email = "review@chock.invalid",
+        .when = seconds,
+        .tz_offset_minutes = 0,
+    };
+    const commit_id = chock_broker.git_write.writeCommit(arena, &repo, .{
+        .tree = tree,
+        .parents = &.{base},
+        .message = message,
+        .author = who,
+        .committer = who,
+    }) catch |err| {
+        sayGitReviewFault(gpa, session_id, "the selection could not be committed", err, &diag);
         return Exit.faulted.code();
+    };
+    const commit = std.fmt.allocPrint(arena, "{f}", .{commit_id}) catch return Exit.faulted.code();
     const result_ref = std.fmt.allocPrint(arena, "refs/chock/selected/{s}", .{session_id}) catch return Exit.faulted.code();
-    var ref_diag: ?chock_workspace.Diagnostic = null;
-    const expected = chock_workspace.git.resolveRef(arena, io, &git_env, project_root, result_ref, &ref_diag) catch |err| {
-        sayRefFault("select", result_ref, err, ref_diag);
-        return Exit.faulted.code();
-    } orelse "";
-    _ = selectionGit(arena, io, &git_env, project_root, &.{ "update-ref", result_ref, commit, expected }) catch return Exit.refused.code();
+    const expected: ?ziggit.Oid = repo.refs.resolve(result_ref, null) catch |err| switch (err) {
+        error.RefNotFound => null,
+        else => {
+            sayRefFault("select", result_ref, err, null);
+            return Exit.faulted.code();
+        },
+    };
+    // The compare and swap is the whole guard: a ref somebody else moved
+    // between the read and the write is refused by the write itself.
+    //
+    // No reflog line, because `core.logAllRefUpdates` covers heads, remotes,
+    // notes and HEAD, so git writes none for a ref under `refs/chock` either.
+    // Asking for one needs an identity this repository may not hold.
+    repo.refs.update(result_ref, commit_id, expected, null, &diag) catch |err| {
+        sayGitReviewFault(gpa, session_id, "the selection's own ref could not be moved", err, &diag);
+        return Exit.refused.code();
+    };
 
     const accepted = selectionNames(arena, options.paths, options.hunks) catch return Exit.faulted.code();
     const rejected = selectionNames(arena, options.rejected_paths, options.rejected_hunks) catch return Exit.faulted.code();
@@ -1043,10 +1091,10 @@ pub fn selectWorkspace(
         .binary_files = binary_files,
         .edited_patch = options.patch != null,
     }) catch {
-        if (expected.len == 0) {
-            _ = selectionGit(arena, io, &git_env, project_root, &.{ "update-ref", "-d", result_ref, commit }) catch {};
+        if (expected) |old| {
+            repo.refs.update(result_ref, old, commit_id, null, null) catch {};
         } else {
-            _ = selectionGit(arena, io, &git_env, project_root, &.{ "update-ref", result_ref, expected, commit }) catch {};
+            repo.refs.delete(result_ref, commit_id, null) catch {};
         }
         tty.print(.err, "chock workspace select: the selection could not be written to the session audit log, so its ref was restored.\n", .{});
         return Exit.faulted.code();
@@ -1156,21 +1204,46 @@ fn hunkExists(diff: ziggit.Diff, selector: HunkSelector) bool {
     return false;
 }
 
-fn applyWholePatch(
-    arena: std.mem.Allocator,
-    io: std.Io,
-    env: *const std.process.Environ.Map,
-    project_root: []const u8,
-    patch: ziggit.Patch,
-) !void {
-    if (patch.status == .deleted or patch.status == .renamed) {
-        _ = try selectionGit(arena, io, env, project_root, &.{ "update-index", "--force-remove", "--", patch.old_path });
+/// Puts a whole binary file into the index as the blob and the mode it already
+/// has, because a binary patch carries no text for `applyToIndex` to read.
+///
+/// The stat block and the size stay zero. Nothing writes this index to disk, so
+/// only the path, the mode and the blob reach the tree.
+fn applyBinaryPatch(index: *ziggit.WorktreeIndex, patch: ziggit.Patch) !void {
+    const gpa = index.gpa;
+    const removed: []const u8 = switch (patch.status) {
+        .deleted, .renamed => patch.old_path,
+        else => patch.new_path,
+    };
+
+    var entries: std.ArrayList(ziggit.IndexEntry) = .empty;
+    errdefer entries.deinit(gpa);
+    try entries.ensureTotalCapacity(gpa, index.entries.len + 1);
+    for (index.entries) |entry| {
+        if (std.mem.eql(u8, entry.path, removed) or std.mem.eql(u8, entry.path, patch.new_path)) {
+            gpa.free(entry.path);
+            continue;
+        }
+        entries.appendAssumeCapacity(entry);
     }
-    if (patch.status == .deleted) return;
-    var oid_buffer: [ziggit.Oid.max_formatted_length]u8 = undefined;
-    const oid = patch.new_oid.?.toHex(&oid_buffer);
-    const mode = try std.fmt.allocPrint(arena, "{o}", .{@backingInt(patch.new_mode.?)});
-    _ = try selectionGit(arena, io, env, project_root, &.{ "update-index", "--add", "--cacheinfo", mode, oid, patch.new_path });
+    if (patch.status != .deleted) {
+        entries.appendAssumeCapacity(.{
+            .path = try gpa.dupe(u8, patch.new_path),
+            .oid = patch.new_oid.?,
+            .mode = patch.new_mode.?,
+            .stage = .merged,
+            .size = 0,
+            .stat = std.mem.zeroes(@FieldType(ziggit.IndexEntry, "stat")),
+        });
+    }
+    const owned = try entries.toOwnedSlice(gpa);
+    std.mem.sort(ziggit.IndexEntry, owned, {}, lessThanIndexEntry);
+    gpa.free(index.entries);
+    index.entries = owned;
+}
+
+fn lessThanIndexEntry(_: void, a: ziggit.IndexEntry, b: ziggit.IndexEntry) bool {
+    return std.mem.order(u8, a.path, b.path) == .lt;
 }
 
 fn sayRefFault(command: []const u8, ref: []const u8, err: anyerror, diag: ?chock_workspace.Diagnostic) void {
@@ -1432,7 +1505,6 @@ test "selected overlay hunks preserve every unselected part of the base" {
 pub fn undoSelection(
     arena: std.mem.Allocator,
     io: std.Io,
-    env: *const std.process.Environ.Map,
     project_root: []const u8,
     session_dir: []const u8,
     wanted: ?[]const u8,
@@ -1471,18 +1543,35 @@ pub fn undoSelection(
         }
     }
     const result_ref = std.fmt.allocPrint(arena, "refs/chock/selected/{s}", .{session_id}) catch return Exit.faulted.code();
-    var ref_diag: ?chock_workspace.Diagnostic = null;
-    const found = chock_workspace.git.resolveRef(arena, io, env, project_root, result_ref, &ref_diag) catch |err| {
-        sayRefFault("undo", result_ref, err, ref_diag);
-        return Exit.faulted.code();
-    };
-    const previous = found orelse {
-        tty.print(.err, "chock workspace undo: there is no result at {s}.\n", .{result_ref});
+    var project = std.Io.Dir.openDirAbsolute(io, project_root, .{ .iterate = true }) catch return Exit.faulted.code();
+    defer project.close(io);
+    var diag: ?ziggit.Diagnostic = null;
+    defer if (diag) |*fault| fault.deinit(arena);
+    var layout = ziggit.discover(arena, io, project, .{}, &diag) catch |err| {
+        sayRefFault("undo", result_ref, err, null);
         return Exit.usage.code();
     };
-    _ = selectionGit(arena, io, env, project_root, &.{ "update-ref", "-d", result_ref, previous }) catch return Exit.refused.code();
+    var repo = ziggit.Repository.open(arena, io, layout, .{}, &diag) catch |err| {
+        layout.deinit(io);
+        sayRefFault("undo", result_ref, err, null);
+        return Exit.usage.code();
+    };
+    defer repo.deinit();
+    const previous = repo.refs.resolve(result_ref, &diag) catch |err| switch (err) {
+        error.RefNotFound => {
+            tty.print(.err, "chock workspace undo: there is no result at {s}.\n", .{result_ref});
+            return Exit.usage.code();
+        },
+        else => {
+            sayRefFault("undo", result_ref, err, null);
+            return Exit.faulted.code();
+        },
+    };
+    repo.refs.delete(result_ref, previous, &diag) catch return Exit.refused.code();
     recordSelection(arena, io, log_path, session_id, .{ .source = result_ref, .result = "", .undone = true }) catch {
-        _ = selectionGit(arena, io, env, project_root, &.{ "update-ref", result_ref, previous, "" }) catch {};
+        // The delete left the ref absent, so a null expected value is what puts
+        // the result back.
+        repo.refs.update(result_ref, previous, null, null, null) catch {};
         tty.print(.err, "chock workspace undo: the removal could not be added to the session audit log.\n", .{});
         return Exit.faulted.code();
     };
@@ -2031,7 +2120,7 @@ test "review shows the recorded Git change and literal path filters select exact
     try testing.expect(std.mem.indexOf(u8, said.out(), "two after") == null);
     try testing.expect(std.mem.indexOf(u8, said.out(), "diff --git a/one.txt b/one.txt") != null);
 
-    const selected_code = selectWorkspace(arena, testing.allocator, io, &env, project, sessions, .{
+    const selected_code = selectWorkspace(arena, testing.allocator, io, project, sessions, .{
         .action = .select,
         .session = id,
         .paths = &.{"one.txt"},
@@ -2045,7 +2134,7 @@ test "review shows the recorded Git change and literal path filters select exact
     try testing.expect(std.mem.indexOf(u8, audit, selected_commit) != null);
     try testing.expectEqualStrings(base, try gitForTest(arena, io, &env, project, &.{ "rev-parse", "HEAD" }));
 
-    try testing.expectEqual(Exit.finished.code(), undoSelection(arena, io, &env, project, sessions, id));
+    try testing.expectEqual(Exit.finished.code(), undoSelection(arena, io, project, sessions, id));
     var missing = try chock_workspace.git.run(arena, io, &env, project, &.{ "show-ref", "--verify", selected_ref }, null);
     defer missing.deinit(arena);
     try testing.expect(switch (missing.term) {
@@ -2053,14 +2142,14 @@ test "review shows the recorded Git change and literal path filters select exact
         else => false,
     });
 
-    try testing.expectEqual(Exit.finished.code(), selectWorkspace(arena, testing.allocator, io, &env, project, sessions, .{
+    try testing.expectEqual(Exit.finished.code(), selectWorkspace(arena, testing.allocator, io, project, sessions, .{
         .session = id,
         .hunks = &.{.{ .path = "one.txt", .number = 1 }},
     }));
     try testing.expectEqualStrings("one.txt", try gitForTest(arena, io, &env, project, &.{ "diff", "--name-only", base, selected_ref }));
-    try testing.expectEqual(Exit.finished.code(), undoSelection(arena, io, &env, project, sessions, id));
+    try testing.expectEqual(Exit.finished.code(), undoSelection(arena, io, project, sessions, id));
 
-    try testing.expectEqual(Exit.finished.code(), selectWorkspace(arena, testing.allocator, io, &env, project, sessions, .{
+    try testing.expectEqual(Exit.finished.code(), selectWorkspace(arena, testing.allocator, io, project, sessions, .{
         .session = id,
         .paths = &.{ "delete.txt", "renamed.txt", "mode.sh", "current-link", "binary.bin" },
     }));
@@ -2070,18 +2159,18 @@ test "review shows the recorded Git change and literal path filters select exact
         "binary.bin",
     });
     try testing.expectEqualStrings("", special_difference);
-    try testing.expectEqual(Exit.finished.code(), undoSelection(arena, io, &env, project, sessions, id));
+    try testing.expectEqual(Exit.finished.code(), undoSelection(arena, io, project, sessions, id));
 
     const edited = try gitForTest(arena, io, &env, project, &.{ "diff", base, result, "--", "one.txt" });
     const edited_path = try std.fs.path.join(arena, &.{ project, "edited.patch" });
     const edited_with_newline = try std.fmt.allocPrint(arena, "{s}\n", .{edited});
     try writeUnder(arena, io, project, "edited.patch", edited_with_newline);
-    try testing.expectEqual(Exit.finished.code(), selectWorkspace(arena, testing.allocator, io, &env, project, sessions, .{
+    try testing.expectEqual(Exit.finished.code(), selectWorkspace(arena, testing.allocator, io, project, sessions, .{
         .session = id,
         .patch = edited_path,
     }));
     try testing.expectEqualStrings("one.txt", try gitForTest(arena, io, &env, project, &.{ "diff", "--name-only", base, selected_ref }));
-    try testing.expectEqual(Exit.finished.code(), undoSelection(arena, io, &env, project, sessions, id));
+    try testing.expectEqual(Exit.finished.code(), undoSelection(arena, io, project, sessions, id));
 }
 
 fn makeSessionDir(arena: std.mem.Allocator, io: std.Io, root: []const u8, ids: []const []const u8) !void {
@@ -2595,12 +2684,10 @@ test "review lists an overlay's changes without adopting or modifying the projec
     const adopted = try std.fmt.allocPrint(arena, "{s}/{s}", .{ project, adopted_dir_name });
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, adopted, .{}));
 
-    var env = std.process.Environ.Map.init(arena);
     try testing.expectEqual(Exit.finished.code(), selectWorkspace(
         arena,
         testing.allocator,
         testing.io,
-        &env,
         project,
         root,
         .{ .session = id, .paths = &.{"notes/new.md"} },
@@ -2610,7 +2697,7 @@ test "review lists an overlay's changes without adopting or modifying the projec
     try testing.expectEqualStrings("new\n", selected_bytes);
     const unselected_file = try std.fs.path.join(arena, &.{ project, selected_dir_name, id, "files", "tracked.txt" });
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, unselected_file, .{}));
-    try testing.expectEqual(Exit.finished.code(), undoSelection(arena, testing.io, &env, project, root, id));
+    try testing.expectEqual(Exit.finished.code(), undoSelection(arena, testing.io, project, root, id));
     const selected_root = try std.fs.path.join(arena, &.{ project, selected_dir_name, id });
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, selected_root, .{}));
 
@@ -2618,7 +2705,6 @@ test "review lists an overlay's changes without adopting or modifying the projec
         arena,
         testing.allocator,
         testing.io,
-        &env,
         project,
         root,
         .{ .session = id, .hunks = &.{.{ .path = "tracked.txt", .number = 1 }} },
@@ -2628,7 +2714,7 @@ test "review lists an overlay's changes without adopting or modifying the projec
     try testing.expect(std.mem.indexOf(u8, partial_bytes, "new-a") != null);
     try testing.expect(std.mem.indexOf(u8, partial_bytes, "old-b") != null);
     try testing.expect(std.mem.indexOf(u8, partial_bytes, "new-b") == null);
-    try testing.expectEqual(Exit.finished.code(), undoSelection(arena, testing.io, &env, project, root, id));
+    try testing.expectEqual(Exit.finished.code(), undoSelection(arena, testing.io, project, root, id));
 }
 
 test "a session that worked in a git worktree is refused, and sent to the ref that already holds its work" {

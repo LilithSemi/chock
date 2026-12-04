@@ -3347,7 +3347,7 @@ fn handleSelect(daemon: *Daemon, arena: std.mem.Allocator, writer: *std.Io.Write
         fail(writer, "the session directory could not be built");
         return;
     };
-    const code = workspace_cmd.selectWorkspace(arena, daemon.gpa, daemon.io, daemon.env, one.project, dir, .{
+    const code = workspace_cmd.selectWorkspace(arena, daemon.gpa, daemon.io, one.project, dir, .{
         .session = one.session,
         .paths = choice.paths,
         .hunks = choice.hunks,
@@ -3367,7 +3367,7 @@ fn handleUndoSelection(daemon: *Daemon, arena: std.mem.Allocator, writer: *std.I
         fail(writer, "the session directory could not be built");
         return;
     };
-    const code = workspace_cmd.undoSelection(arena, daemon.io, daemon.env, one.project, dir, one.session);
+    const code = workspace_cmd.undoSelection(arena, daemon.io, one.project, dir, one.session);
     if (code != Exit.finished.code()) {
         fail(writer, "the selected workspace result could not be removed");
         return;
