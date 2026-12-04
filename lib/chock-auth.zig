@@ -12,6 +12,7 @@ pub const push = @import("chock-auth/push.zig");
 pub const check = @import("chock-auth/check.zig");
 pub const openai_oauth = @import("chock-auth/openai_oauth.zig");
 pub const mcp_oauth = @import("chock-auth/mcp_oauth.zig");
+pub const platform = @import("chock-auth/platform.zig");
 
 pub const darwin_status = @import("chock-auth/darwin/status.zig");
 
