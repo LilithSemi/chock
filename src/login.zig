@@ -10,6 +10,7 @@ const oauth_openai = @import("oauth-openai");
 
 const Exit = @import("exit.zig").Exit;
 const directory_help = @import("directory_help.zig");
+const platform_api = @import("platform.zig");
 const tty = @import("tty.zig");
 
 const usage_text =
@@ -17,6 +18,7 @@ const usage_text =
     \\       chock login --search <name> [options]
     \\       chock login --tool-secret <name> [options]
     \\       chock login --mcp <name>=<https-url> [options]
+    \\       chock login --platform <https-url> [options]
     \\
     \\Kinds: anthropic, aiand, openai, openai-compat=<url>
     \\
@@ -27,6 +29,12 @@ const usage_text =
     \\                             which is the name your chock.zon secrets block gives.
     \\  --mcp <name>=<https-url>   Authorize a remote MCP server with OAuth and store its
     \\                             resource-bound credential under this secret name.
+    \\  --platform <https-url>     Log in to a Chock platform. A person approves the login in a
+    \\                             browser, and the credential covers one organization.
+    \\  --enroll                   Enroll this machine on the platform with an enroll token,
+    \\                             which is read the way a password is read. For CI.
+    \\  --machine-name <name>      Name this machine on the platform. Omitted, the host name is
+    \\                             the name. Letters, digits, dot, underscore and dash.
     \\  --name <name>              Name this instance. Omitted, the kind is the name.
     \\  --replace                  Replace a credential of this name without asking.
     \\                             A second instance of one kind needs a name of its own.
@@ -59,6 +67,9 @@ const Options = struct {
     search: ?[]const u8 = null,
     secret: ?[]const u8 = null,
     mcp: ?[]const u8 = null,
+    platform: ?[]const u8 = null,
+    machine_name: ?[]const u8 = null,
+    enroll: bool = false,
     name: ?[]const u8 = null,
     method: ?Method = null,
     replace: bool = false,
@@ -117,6 +128,10 @@ pub fn main(
 
     if (options.mcp) |mcp| {
         return mcpLogin(arena, gpa, io, &env, store, data_dir, mcp, options);
+    }
+
+    if (options.platform) |platform_url| {
+        return platformLogin(arena, gpa, io, &env, driver.secrets(), data_dir, platform_url, options);
     }
 
     const kind_and_url = splitProvider(options.provider) catch return Exit.usage.code();
@@ -737,6 +752,249 @@ fn mcpLogin(
     return Exit.finished.code();
 }
 
+fn platformLogin(
+    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    secrets: chock_auth.store.Secrets,
+    data_dir: []const u8,
+    platform_url: []const u8,
+    options: Options,
+) !u8 {
+    const endpoints = platform_api.endpointsFor(arena, platform_url) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.UrlNotSafe => {
+            tty.print(
+                .err,
+                "chock login: a platform url must be https, and carry no user name, query or " ++
+                    "fragment. A token must not cross the network in the clear, so http is refused, " ++
+                    "and a platform answers requests, so a file path is not one.\n",
+                .{},
+            );
+            return Exit.usage.code();
+        },
+    };
+
+    var diag: ?chock_auth.store.Diagnostic = null;
+    defer if (diag) |*d| d.deinit(gpa);
+    chock_auth.store.ensureDir(io, data_dir, &diag) catch |err| {
+        reportStoreFault("the credential store could not be made", &diag, err);
+        return Exit.usage.code();
+    };
+
+    var zurl_transport: oauth.ZurlTransport = .init(io);
+    const transport = zurl_transport.transport();
+    var code: oauth.ErrorCode = .other;
+
+    var token_set = (if (options.enroll)
+        enrollMachine(gpa, io, transport, endpoints, options, &code)
+    else
+        approveInBrowser(arena, gpa, io, env, transport, endpoints, &code)) catch |err| switch (err) {
+        error.Refused => return Exit.refused.code(),
+        error.Reported => return Exit.usage.code(),
+        else => |other| return other,
+    };
+    defer token_set.deinit();
+    const fields = token_set.value();
+
+    // The org names the stored secret, so the platform is asked who this
+    // credential speaks for before anything is written.
+    const who = platform_api.fetchSelf(arena, gpa, transport, endpoints, fields.access_token) catch |err| {
+        tty.print(
+            .err,
+            "chock login: the platform would not say who this credential speaks for ({t}), " ++
+                "so nothing was stored.\n",
+            .{err},
+        );
+        return Exit.usage.code();
+    };
+    if (!chock_auth.platform.orgIsAcceptable(who.org)) {
+        tty.print(
+            .err,
+            "chock login: the platform named its organization \"{s}\", which is not a uuid. " ++
+                "Nothing was stored.\n",
+            .{who.org},
+        );
+        return Exit.usage.code();
+    }
+
+    var logins = chock_auth.platform.read(gpa, io, data_dir, &diag) catch |err| {
+        reportStoreFault("the platform logins could not be read", &diag, err);
+        return Exit.usage.code();
+    };
+    defer logins.deinit();
+    if (logins.find(endpoints.base, who.org)) |existing| {
+        const same_subject = std.mem.eql(u8, existing.subject, who.subject) and
+            existing.subject_kind == who.kind;
+        if (!same_subject and !options.replace) {
+            tty.print(
+                .warn,
+                "chock login: this machine already holds a {t} login for that organization, as " ++
+                    "\"{s}\". One login is kept for each organization, so this one would drop it. " ++
+                    "Say it was meant:\n\n  chock login --platform {s}{s} --replace\n",
+                .{
+                    existing.subject_kind,
+                    existing.subject,
+                    endpoints.base,
+                    if (options.enroll) " --enroll" else "",
+                },
+            );
+            return Exit.usage.code();
+        }
+    }
+
+    const now = @divTrunc(std.Io.Timestamp.now(io, .real).toMilliseconds(), 1000);
+    const credential = chock_auth.platform.Credential{
+        .platform_url = endpoints.base,
+        .org = who.org,
+        .subject = who.subject,
+        .subject_kind = who.kind,
+        .access_token = fields.access_token,
+        .refresh_token = fields.refresh_token orelse "",
+        .token_type = fields.token_type,
+        .expires_at = now + (fields.expires_in orelse 3600),
+    };
+    chock_auth.platform.save(gpa, io, secrets, data_dir, credential, &diag) catch |err| {
+        reportStoreFault("the platform login could not be stored", &diag, err);
+        return Exit.usage.code();
+    };
+
+    tty.print(
+        .plain,
+        "chock login: stored a {t} login as \"{s}\", for organization {s} at {s}.\n",
+        .{ who.kind, who.subject, who.org, endpoints.base },
+    );
+    if (credential.refresh_token.len == 0) {
+        tty.print(
+            .plain,
+            "It carries no refresh token, so it ends in {d} minutes and cannot be renewed.\n",
+            .{@divTrunc(credential.expires_at - now, 60)},
+        );
+    }
+    return Exit.finished.code();
+}
+
+const FlowError = error{ Reported, Refused } || std.mem.Allocator.Error;
+
+/// The device flow: the person approves the login on the platform, and this
+/// waits for it. Nothing is typed here, so no password crosses the terminal.
+fn approveInBrowser(
+    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    transport: oauth.Transport,
+    endpoints: platform_api.Endpoints,
+    code: *oauth.ErrorCode,
+) FlowError!oauth.TokenSet {
+    const label = try platform_api.clientLabel(arena);
+    const named = [_]oauth.Param{.{ .name = "client_name", .value = label }};
+    const answer = oauth.device.deviceAuthorize(arena, endpoints.call(transport, &named, code), "") catch |err| {
+        tty.print(.err, "chock login: the platform would not start a device login: {t}\n", .{err});
+        return error.Reported;
+    };
+
+    tty.print(
+        .plain,
+        "chock login: approve this login as \"{s}\", and check the page shows this code.\n\n" ++
+            "  {s}\n  code: {s}\n\n",
+        .{ label, answer.verification_uri, answer.user_code },
+    );
+    const target = answer.verification_uri_complete orelse answer.verification_uri;
+    openBrowser(io, env, target) catch reportBrowserFailure(target);
+
+    const started = @divTrunc(std.Io.Timestamp.now(io, .real).toMilliseconds(), 1000);
+    var interval = answer.interval;
+    while (true) {
+        std.Io.sleep(io, .fromNanoseconds(@intCast(interval * std.time.ns_per_s)), .awake) catch |err| {
+            tty.print(.err, "chock login: the wait for the approval ended early: {t}\n", .{err});
+            return error.Reported;
+        };
+
+        const result = oauth.device.pollDeviceOnce(
+            gpa,
+            endpoints.call(transport, &.{}, code),
+            answer.device_code,
+        ) catch |err| {
+            if (err == error.TokenRefused) switch (code.*) {
+                .access_denied => {
+                    tty.print(.warn, "chock login: the login was refused on the platform.\n", .{});
+                    return error.Refused;
+                },
+                .expired_token => {
+                    tty.print(.warn, "chock login: the code ran out before anybody approved it.\n", .{});
+                    return error.Reported;
+                },
+                else => {},
+            };
+            tty.print(.err, "chock login: waiting for the approval failed: {t}\n", .{err});
+            return error.Reported;
+        };
+        switch (result) {
+            .token => |set| return set,
+            .pending => {},
+            .slow_down => interval = oauth.device.nextInterval(interval, .slow_down),
+        }
+
+        const waited = @divTrunc(std.Io.Timestamp.now(io, .real).toMilliseconds(), 1000) - started;
+        if (waited >= answer.expires_in) {
+            tty.print(.warn, "chock login: nobody approved the login, so it ended.\n", .{});
+            return error.Reported;
+        }
+    }
+}
+
+/// The CI path: an enroll token, used once, buys a credential for this machine.
+fn enrollMachine(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    transport: oauth.Transport,
+    endpoints: platform_api.Endpoints,
+    options: Options,
+    code: *oauth.ErrorCode,
+) FlowError!oauth.TokenSet {
+    var host_buffer: [std.posix.HOST_NAME_MAX]u8 = undefined;
+    const machine = options.machine_name orelse (std.posix.gethostname(&host_buffer) catch "");
+    if (!platform_api.machineNameIsAcceptable(machine)) {
+        tty.print(
+            .err,
+            "chock login: a machine name is 1 to 64 letters, digits, dot, underscore or dash, " ++
+                "and this host is named \"{s}\". Give one with --machine-name.\n",
+            .{machine},
+        );
+        return error.Reported;
+    }
+
+    const method = options.method orelse defaultMethod(io);
+    const enroll_token = readCredential(gpa, io, method, "the platform enroll token") catch |err| switch (err) {
+        error.Reported => return error.Reported,
+        else => |other| return other,
+    };
+    defer {
+        std.crypto.secureZero(u8, enroll_token);
+        gpa.free(enroll_token);
+    }
+    if (enroll_token.len == 0) {
+        tty.print(.warn, "chock login: no enroll token was given, so nothing was stored.\n", .{});
+        return error.Reported;
+    }
+
+    return platform_api.enroll(gpa, transport, endpoints, enroll_token, machine, code) catch |err| {
+        if (err == error.TokenRefused) {
+            tty.print(
+                .warn,
+                "chock login: the platform would not take this enroll token. One is spent by the " ++
+                    "first machine that uses it, and it expires, so this needs a new one.\n",
+                .{},
+            );
+            return error.Reported;
+        }
+        tty.print(.err, "chock login: enrolling this machine failed: {t}\n", .{err});
+        return error.Reported;
+    };
+}
+
 fn reportStoreFault(
     what: []const u8,
     diag: *?chock_auth.store.Diagnostic,
@@ -1101,6 +1359,35 @@ fn parseOptions(args: []const []const u8) ParseError!Options {
             continue;
         }
 
+        if (std.mem.eql(u8, name, "--platform")) {
+            options.platform = inline_value orelse next: {
+                index += 1;
+                if (index >= args.len) {
+                    tty.print(.err, "chock login: --platform needs an https url.\n\n{s}", .{usage_text});
+                    return error.BadArguments;
+                }
+                break :next args[index];
+            };
+            continue;
+        }
+
+        if (std.mem.eql(u8, name, "--machine-name")) {
+            options.machine_name = inline_value orelse next: {
+                index += 1;
+                if (index >= args.len) {
+                    tty.print(.err, "chock login: --machine-name needs a value.\n\n{s}", .{usage_text});
+                    return error.BadArguments;
+                }
+                break :next args[index];
+            };
+            continue;
+        }
+
+        if (std.mem.eql(u8, name, "--enroll")) {
+            options.enroll = true;
+            continue;
+        }
+
         if (std.mem.eql(u8, name, "--replace")) {
             options.replace = true;
             continue;
@@ -1146,15 +1433,55 @@ fn parseOptions(args: []const []const u8) ParseError!Options {
         if (options.search != null) named += 1;
         if (options.secret != null) named += 1;
         if (options.mcp != null) named += 1;
+        if (options.platform != null) named += 1;
         if (named > 1) {
             tty.print(
                 .err,
-                "chock login: --provider, --search, --tool-secret and --mcp store different things, so one " ++
-                    "command does one of them. Run it again for the next.\n",
+                "chock login: --provider, --search, --tool-secret, --mcp and --platform store different " ++
+                    "things, so one command does one of them. Run it again for the next.\n",
                 .{},
             );
             return error.BadArguments;
         }
+    }
+    if (options.platform == null and (options.enroll or options.machine_name != null)) {
+        tty.print(
+            .err,
+            "chock login: --enroll and --machine-name are part of a platform login, so they need " ++
+                "--platform <https-url>.\n",
+            .{},
+        );
+        return error.BadArguments;
+    }
+    if (options.platform) |platform_url| {
+        if (options.name != null) {
+            tty.print(
+                .err,
+                "chock login: a platform login is named by the organization it covers, so --name " ++
+                    "says nothing more. Drop it.\n",
+                .{},
+            );
+            return error.BadArguments;
+        }
+        if (!options.enroll and (options.method != null or options.machine_name != null)) {
+            tty.print(
+                .err,
+                "chock login: a person approves a platform login in a browser and types nothing, so " ++
+                    "--password-method and --machine-name apply to --enroll alone.\n",
+                .{},
+            );
+            return error.BadArguments;
+        }
+        if (!std.mem.startsWith(u8, platform_url, "https://")) {
+            tty.print(
+                .err,
+                "chock login: --platform needs an https url. A token must not cross the network in " ++
+                    "the clear.\n",
+                .{},
+            );
+            return error.BadArguments;
+        }
+        return options;
     }
     if (options.mcp) |target| {
         if (options.name != null or options.method != null) {
@@ -1218,7 +1545,7 @@ fn parseOptions(args: []const []const u8) ParseError!Options {
         return options;
     }
     if (options.provider.len == 0) {
-        tty.print(.err, "chock login: --provider, --search, --tool-secret or --mcp is needed.\n\n", .{});
+        tty.print(.err, "chock login: --provider, --search, --tool-secret, --mcp or --platform is needed.\n\n", .{});
         tty.print(.err, "{s}", .{usage_text});
         return error.BadArguments;
     }
@@ -1422,7 +1749,7 @@ test "an instance with no name takes the kind, and --name names one of its own" 
 
     said.clear();
     try testing.expectError(error.BadArguments, parseOptions(&.{}));
-    try testing.expect(std.mem.indexOf(u8, said.err(), "--provider, --search, --tool-secret or --mcp is needed") != null);
+    try testing.expect(std.mem.indexOf(u8, said.err(), "--provider, --search, --tool-secret, --mcp or --platform is needed") != null);
     try testing.expectEqualStrings("", said.out());
 }
 
@@ -1579,6 +1906,43 @@ test "--mcp names one stored secret and one exact HTTPS resource" {
         defer said.stop(testing.io);
         try testing.expectError(error.BadArguments, parseOptions(bad));
     }
+}
+
+test "--platform takes one https url, in both spellings" {
+    const separated = try parseOptions(&.{ "--platform", "https://platform.example" });
+    try testing.expectEqualStrings("https://platform.example", separated.platform.?);
+    const inline_form = try parseOptions(&.{"--platform=https://platform.example"});
+    try testing.expectEqualStrings(separated.platform.?, inline_form.platform.?);
+    try testing.expect(!separated.enroll);
+
+    for ([_][]const []const u8{
+        &.{ "--platform", "http://platform.example" },
+        &.{ "--platform", "file:///tmp/platform" },
+        &.{ "--platform", "platform.example" },
+        &.{ "--platform", "https://platform.example", "--name", "work" },
+        &.{ "--platform", "https://platform.example", "--password-method", "stdin" },
+        &.{ "--platform", "https://platform.example", "--machine-name", "build-box" },
+        &.{ "--platform", "https://platform.example", "--provider", "aiand" },
+        &.{"--enroll"},
+        &.{ "--machine-name", "build-box" },
+    }) |bad| {
+        var said: tty.Capture = undefined;
+        said.start(testing.io, testing.allocator);
+        defer said.stop(testing.io);
+        try testing.expectError(error.BadArguments, parseOptions(bad));
+    }
+}
+
+test "--enroll takes a machine name and a way to read the token, which a browser login does not" {
+    const options = try parseOptions(&.{
+        "--platform",      "https://platform.example",
+        "--enroll",        "--machine-name",
+        "build-box",       "--password-method",
+        "file=/run/token",
+    });
+    try testing.expect(options.enroll);
+    try testing.expectEqualStrings("build-box", options.machine_name.?);
+    try testing.expectEqualStrings("/run/token", options.method.?.file);
 }
 
 // --secret takes a value on the command line, which ps shows to every other user, so --tool-secret's name must not be reached by it.

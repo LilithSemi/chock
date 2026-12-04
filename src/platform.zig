@@ -1,0 +1,582 @@
+//! The Chock platform's own API: where its endpoints sit, who an access token
+//! speaks for, what an enroll token buys a machine, and how a login renews.
+//!
+//! The flows live here because the binary owns the browser and the terminal.
+//! `chock-auth.platform` owns the credential at rest and the lock a renewal
+//! holds.
+
+const std = @import("std");
+const chock_auth = @import("chock-auth");
+const oauth = @import("oauth-core");
+
+const platform = chock_auth.platform;
+
+pub const UrlError = error{ UrlNotSafe, OutOfMemory };
+
+pub const Endpoints = struct {
+    /// The platform url with no trailing slash.
+    base: []const u8,
+    device: []const u8,
+    token: []const u8,
+    enroll: []const u8,
+    self: []const u8,
+    revoke: []const u8,
+
+    pub fn call(
+        self: Endpoints,
+        transport: oauth.Transport,
+        extra: []const oauth.Param,
+        error_code: ?*oauth.ErrorCode,
+    ) oauth.Call {
+        return .{
+            .transport = transport,
+            .endpoints = .{ .token = self.token, .device_authorization = self.device },
+            .client = .{ .id = platform.client_id },
+            .extra = extra,
+            .error_code = error_code,
+        };
+    }
+};
+
+/// Every endpoint sits at a fixed path under the url the person gave. The
+/// platform publishes no discovery document, and the transport follows no
+/// redirect, so a path that moved is a fault and never a hop.
+pub fn endpointsFor(arena: std.mem.Allocator, platform_url: []const u8) UrlError!Endpoints {
+    const trimmed = std.mem.trimEnd(u8, platform_url, "/");
+    try oauth.checkUrl(trimmed);
+    const uri = std.Uri.parse(trimmed) catch return error.UrlNotSafe;
+    if (uri.query != null) return error.UrlNotSafe;
+
+    const api = try std.mem.concat(arena, u8, &.{ trimmed, platform.api_path });
+    return .{
+        .base = try arena.dupe(u8, trimmed),
+        .device = try std.mem.concat(arena, u8, &.{ api, "/device" }),
+        .token = try std.mem.concat(arena, u8, &.{ api, "/token" }),
+        .enroll = try std.mem.concat(arena, u8, &.{ api, "/enroll" }),
+        .self = try std.mem.concat(arena, u8, &.{ api, "/self" }),
+        .revoke = try std.mem.concat(arena, u8, &.{ api, "/revoke" }),
+    };
+}
+
+/// A machine name goes in the org's machine list and in no path, and this is
+/// the set the platform accepts.
+pub fn machineNameIsAcceptable(name: []const u8) bool {
+    if (name.len == 0 or name.len > 64) return false;
+    for (name) |c| {
+        const ok = switch (c) {
+            'A'...'Z', 'a'...'z', '0'...'9', '.', '_', '-' => true,
+            else => false,
+        };
+        if (!ok) return false;
+    }
+    return true;
+}
+
+/// The label on the approval page. The platform caps it at 64 printable bytes
+/// and falls back to its own default, so a host name it would refuse is left
+/// out rather than cut.
+pub fn clientLabel(arena: std.mem.Allocator) std.mem.Allocator.Error![]const u8 {
+    var buffer: [std.posix.HOST_NAME_MAX]u8 = undefined;
+    const host = std.posix.gethostname(&buffer) catch return "Chock";
+    if (!machineNameIsAcceptable(host)) return "Chock";
+    return std.fmt.allocPrint(arena, "Chock on {s}", .{host});
+}
+
+pub const Self = struct {
+    org: []const u8,
+    subject: []const u8,
+    kind: platform.Subject,
+    credential: []const u8 = "",
+};
+
+pub const SelfError = oauth.SendError || error{ SelfRefused, MalformedResponse };
+
+/// Asks the platform who an access token speaks for. The org names the stored
+/// secret, so nothing is stored before this answers.
+pub fn fetchSelf(
+    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    transport: oauth.Transport,
+    endpoints: Endpoints,
+    access_token: []const u8,
+) SelfError!Self {
+    const authorization = try std.fmt.allocPrint(gpa, "Bearer {s}", .{access_token});
+    defer {
+        std.crypto.secureZero(u8, authorization);
+        gpa.free(authorization);
+    }
+    var response = try transport.send(gpa, .{
+        .method = .GET,
+        .url = endpoints.self,
+        .headers = &.{
+            .{ .name = "Accept", .value = "application/json" },
+            .{ .name = "Authorization", .value = authorization },
+        },
+    });
+    defer response.deinit(gpa);
+    if (!response.isSuccess()) return error.SelfRefused;
+
+    // Every string is copied into the arena, because the body it was read from
+    // is freed on the way out of this function.
+    return std.json.parseFromSliceLeaky(Self, arena, response.body, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.MalformedResponse,
+    };
+}
+
+pub const EnrollError = oauth.TokenError || error{MachineNameNotAcceptable};
+
+/// Spends an enroll token on a credential for this machine. The token is used
+/// up either way, so a failure here needs a new one.
+pub fn enroll(
+    gpa: std.mem.Allocator,
+    transport: oauth.Transport,
+    endpoints: Endpoints,
+    enroll_token: []const u8,
+    machine_name: []const u8,
+    error_code: ?*oauth.ErrorCode,
+) EnrollError!oauth.TokenSet {
+    if (!machineNameIsAcceptable(machine_name)) return error.MachineNameNotAcceptable;
+
+    const authorization = try std.fmt.allocPrint(gpa, "Bearer {s}", .{enroll_token});
+    defer {
+        std.crypto.secureZero(u8, authorization);
+        gpa.free(authorization);
+    }
+    const body = try oauth.url.formBody(gpa, &.{&.{.{ .name = "machine_name", .value = machine_name }}});
+    defer gpa.free(body);
+
+    const response = try transport.send(gpa, .{
+        .method = .POST,
+        .url = endpoints.enroll,
+        .headers = &.{
+            .{ .name = "Accept", .value = "application/json" },
+            .{ .name = "Authorization", .value = authorization },
+        },
+        .content_type = "application/x-www-form-urlencoded",
+        .body = body,
+    });
+    return oauth.token.readTokenSet(gpa, response, error_code);
+}
+
+/// A bearer token to send, and how long it has left.
+pub const Access = struct {
+    gpa: std.mem.Allocator,
+    token: []u8,
+    token_type: []u8,
+    expires_at: i64,
+
+    fn copy(gpa: std.mem.Allocator, credential: platform.Credential) std.mem.Allocator.Error!Access {
+        const token = try gpa.dupe(u8, credential.access_token);
+        errdefer {
+            std.crypto.secureZero(u8, token);
+            gpa.free(token);
+        }
+        return .{
+            .gpa = gpa,
+            .token = token,
+            .token_type = try gpa.dupe(u8, credential.token_type),
+            .expires_at = credential.expires_at,
+        };
+    }
+
+    pub fn deinit(self: *Access) void {
+        std.crypto.secureZero(u8, self.token);
+        self.gpa.free(self.token);
+        self.gpa.free(self.token_type);
+        self.* = undefined;
+    }
+};
+
+pub const AccessError = oauth.TokenError || platform.Error || error{ NoLogin, UrlNotSafe };
+
+/// The access token of one login, renewed first when it is near its end.
+///
+/// The lock is held from the read to the write, because the platform revokes
+/// the login when a refresh token is presented after a newer one was used.
+/// Another process may have renewed while this one waited, so the stored
+/// credential is read inside the lock and nothing is sent when it is fresh
+/// enough. The token this call started with is never presented again.
+pub fn access(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    secrets: chock_auth.store.Secrets,
+    data_dir: []const u8,
+    transport: oauth.Transport,
+    org: []const u8,
+    now_s: i64,
+    error_code: ?*oauth.ErrorCode,
+    diag: ?*?chock_auth.store.Diagnostic,
+) AccessError!Access {
+    var renewal = try platform.lockRenewal(gpa, io, data_dir, org, diag);
+    defer renewal.release(io);
+
+    var loaded = try platform.load(gpa, io, secrets, org, diag) orelse return error.NoLogin;
+    defer loaded.deinit();
+    const held = loaded.value();
+    if (!held.needsRenewal(now_s)) return Access.copy(gpa, held);
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const endpoints = try endpointsFor(arena.allocator(), held.platform_url);
+
+    var token_set = try oauth.refresh(gpa, endpoints.call(transport, &.{}, error_code), held.refresh_token);
+    defer token_set.deinit();
+    const fields = token_set.value();
+    const next = held.renewed(.{
+        .access_token = fields.access_token,
+        .token_type = fields.token_type,
+        .expires_at = now_s + (fields.expires_in orelse 3600),
+        .refresh_token = fields.refresh_token,
+    });
+
+    // The new pair is stored before this call gives the token to anybody, so
+    // the platform never sees the new token used while the store still holds
+    // the old one.
+    try platform.save(gpa, io, secrets, data_dir, next, diag);
+    return Access.copy(gpa, next);
+}
+
+const testing = std.testing;
+
+/// One secret, held in memory, so these tests need no keychain and no file.
+const MemorySecrets = struct {
+    name: []const u8 = "",
+    value: []const u8 = "",
+
+    fn secrets(self: *MemorySecrets) chock_auth.store.Secrets {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    const vtable = chock_auth.store.Secrets.VTable{ .get = getFn, .put = putFn };
+
+    fn deinit(self: *MemorySecrets, gpa: std.mem.Allocator) void {
+        gpa.free(self.name);
+        gpa.free(self.value);
+        self.* = undefined;
+    }
+
+    fn getFn(
+        ptr: *anyopaque,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        name: []const u8,
+        diag: ?*?chock_auth.store.Diagnostic,
+    ) chock_auth.store.Error!?[]u8 {
+        _ = io;
+        _ = diag;
+        const self: *MemorySecrets = @ptrCast(@alignCast(ptr));
+        if (!std.mem.eql(u8, self.name, name)) return null;
+        return try gpa.dupe(u8, self.value);
+    }
+
+    fn putFn(
+        ptr: *anyopaque,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        name: []const u8,
+        value: []const u8,
+        diag: ?*?chock_auth.store.Diagnostic,
+    ) chock_auth.store.Error!void {
+        _ = io;
+        _ = diag;
+        const self: *MemorySecrets = @ptrCast(@alignCast(ptr));
+        gpa.free(self.name);
+        gpa.free(self.value);
+        self.name = try gpa.dupe(u8, name);
+        self.value = try gpa.dupe(u8, value);
+    }
+};
+
+fn dirOf(buffer: []u8, dir: std.Io.Dir) ![]const u8 {
+    const length = try dir.realPath(testing.io, buffer);
+    return buffer[0..length];
+}
+
+fn aCredential() platform.Credential {
+    return .{
+        .platform_url = "https://platform.example",
+        .org = "0b7c1f2e-3a4d-4b5c-8d9e-0f1a2b3c4d5e",
+        .subject = "ross",
+        .subject_kind = .person,
+        .access_token = "chock_at_one",
+        .refresh_token = "chock_rt_one",
+        .token_type = "Bearer",
+        .expires_at = 10_000,
+    };
+}
+
+test "every endpoint sits under the api path of the url that was given" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const endpoints = try endpointsFor(arena.allocator(), "https://platform.example/");
+    try testing.expectEqualStrings("https://platform.example", endpoints.base);
+    try testing.expectEqualStrings("https://platform.example/api/v1/device", endpoints.device);
+    try testing.expectEqualStrings("https://platform.example/api/v1/token", endpoints.token);
+    try testing.expectEqualStrings("https://platform.example/api/v1/enroll", endpoints.enroll);
+    try testing.expectEqualStrings("https://platform.example/api/v1/self", endpoints.self);
+    try testing.expectEqualStrings("https://platform.example/api/v1/revoke", endpoints.revoke);
+}
+
+test "a url that is not plain https is refused" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    try testing.expectError(error.UrlNotSafe, endpointsFor(gpa, "http://platform.example"));
+    try testing.expectError(error.UrlNotSafe, endpointsFor(gpa, "file:///etc/passwd"));
+    try testing.expectError(error.UrlNotSafe, endpointsFor(gpa, "https://ross:pw@platform.example"));
+    try testing.expectError(error.UrlNotSafe, endpointsFor(gpa, "https://platform.example/#there"));
+    try testing.expectError(error.UrlNotSafe, endpointsFor(gpa, "https://platform.example/?org=other"));
+    try testing.expectError(error.UrlNotSafe, endpointsFor(gpa, "platform.example"));
+}
+
+test "the device call names the client the platform wants, and carries the label" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const endpoints = try endpointsFor(arena.allocator(), "https://platform.example");
+
+    var fake = oauth.testing.FakeTransport.init(testing.allocator, &.{.{
+        .body =
+        \\{"device_code":"chock_dc_one","user_code":"ABCD-1234","verification_uri":"https://platform.example/device","expires_in":600,"interval":5}
+        ,
+    }});
+    defer fake.deinit();
+
+    const label = [_]oauth.Param{.{ .name = "client_name", .value = "Chock on test-box" }};
+    const answer = try oauth.device.deviceAuthorize(
+        arena.allocator(),
+        endpoints.call(fake.transport(), &label, null),
+        "",
+    );
+    try testing.expectEqualStrings("ABCD-1234", answer.user_code);
+    try testing.expectEqualStrings("https://platform.example/api/v1/device", fake.sent.items[0].url);
+    try testing.expectEqualStrings(
+        "client_id=chock&client_name=Chock%20on%20test-box",
+        fake.sent.items[0].body.?,
+    );
+}
+
+test "fetchSelf sends the token as a bearer and reads who it speaks for" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const endpoints = try endpointsFor(arena.allocator(), "https://platform.example");
+
+    var fake = oauth.testing.FakeTransport.init(testing.allocator, &.{.{
+        .body =
+        \\{"org":"0b7c1f2e-3a4d-4b5c-8d9e-0f1a2b3c4d5e","subject":"ross","kind":"person","credential":"Chock on test-box"}
+        ,
+    }});
+    defer fake.deinit();
+
+    const who = try fetchSelf(arena.allocator(), testing.allocator, fake.transport(), endpoints, "chock_at_one");
+    try testing.expectEqualStrings("0b7c1f2e-3a4d-4b5c-8d9e-0f1a2b3c4d5e", who.org);
+    try testing.expectEqualStrings("ross", who.subject);
+    try testing.expectEqual(platform.Subject.person, who.kind);
+    try testing.expectEqualStrings("https://platform.example/api/v1/self", fake.sent.items[0].url);
+    try testing.expectEqualStrings("Bearer chock_at_one", fake.sent.items[0].header("authorization").?);
+    try testing.expectEqual(std.http.Method.GET, fake.sent.items[0].method);
+}
+
+test "fetchSelf reports a refusal rather than reading the body" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const endpoints = try endpointsFor(arena.allocator(), "https://platform.example");
+
+    var fake = oauth.testing.FakeTransport.init(testing.allocator, &.{.{
+        .status = 401,
+        .head = "WWW-Authenticate: Bearer\r\n",
+        .body = "{\"error\":\"invalid_token\"}",
+    }});
+    defer fake.deinit();
+    try testing.expectError(error.SelfRefused, fetchSelf(
+        arena.allocator(),
+        testing.allocator,
+        fake.transport(),
+        endpoints,
+        "chock_at_one",
+    ));
+}
+
+test "enroll spends the enroll token as a bearer and names the machine in the form" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const endpoints = try endpointsFor(arena.allocator(), "https://platform.example");
+
+    var fake = oauth.testing.FakeTransport.init(testing.allocator, &.{.{
+        .body = "{\"access_token\":\"chock_at_two\",\"token_type\":\"Bearer\",\"expires_in\":3600}",
+    }});
+    defer fake.deinit();
+
+    var token_set = try enroll(
+        testing.allocator,
+        fake.transport(),
+        endpoints,
+        "chock_et_one",
+        "build-box",
+        null,
+    );
+    defer token_set.deinit();
+    try testing.expectEqualStrings("chock_at_two", token_set.value().access_token);
+    // An ephemeral credential gets no refresh token, so there is nothing to renew.
+    try testing.expectEqual(@as(?[]const u8, null), token_set.value().refresh_token);
+    try testing.expectEqualStrings("https://platform.example/api/v1/enroll", fake.sent.items[0].url);
+    try testing.expectEqualStrings("Bearer chock_et_one", fake.sent.items[0].header("authorization").?);
+    try testing.expectEqualStrings("machine_name=build-box", fake.sent.items[0].body.?);
+}
+
+test "a machine name with a slash or a space is refused before the token is spent" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const endpoints = try endpointsFor(arena.allocator(), "https://platform.example");
+
+    var fake = oauth.testing.FakeTransport.init(testing.allocator, &.{.{}});
+    defer fake.deinit();
+    for ([_][]const u8{ "", "build box", "build/box", "../box" }) |name| {
+        try testing.expectError(error.MachineNameNotAcceptable, enroll(
+            testing.allocator,
+            fake.transport(),
+            endpoints,
+            "chock_et_one",
+            name,
+            null,
+        ));
+    }
+    try testing.expectEqual(@as(usize, 0), fake.sent.items.len);
+}
+
+test "an access token with time left is given back and nothing is sent" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const data_dir = try dirOf(&buffer, tmp.dir);
+
+    var fake_secrets = MemorySecrets{};
+    defer fake_secrets.deinit(testing.allocator);
+    try platform.save(testing.allocator, testing.io, fake_secrets.secrets(), data_dir, aCredential(), null);
+
+    var fake = oauth.testing.FakeTransport.init(testing.allocator, &.{});
+    defer fake.deinit();
+
+    var held = try access(
+        testing.allocator,
+        testing.io,
+        fake_secrets.secrets(),
+        data_dir,
+        fake.transport(),
+        aCredential().org,
+        5_000,
+        null,
+        null,
+    );
+    defer held.deinit();
+    try testing.expectEqualStrings("chock_at_one", held.token);
+    try testing.expectEqual(@as(usize, 0), fake.sent.items.len);
+}
+
+test "a renewal stores the new pair before it gives the token back" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const data_dir = try dirOf(&buffer, tmp.dir);
+
+    var fake_secrets = MemorySecrets{};
+    defer fake_secrets.deinit(testing.allocator);
+    try platform.save(testing.allocator, testing.io, fake_secrets.secrets(), data_dir, aCredential(), null);
+
+    var fake = oauth.testing.FakeTransport.init(testing.allocator, &.{.{
+        .body =
+        \\{"access_token":"chock_at_two","refresh_token":"chock_rt_two","token_type":"Bearer","expires_in":3600}
+        ,
+    }});
+    defer fake.deinit();
+
+    var held = try access(
+        testing.allocator,
+        testing.io,
+        fake_secrets.secrets(),
+        data_dir,
+        fake.transport(),
+        aCredential().org,
+        10_000,
+        null,
+        null,
+    );
+    defer held.deinit();
+    try testing.expectEqualStrings("chock_at_two", held.token);
+    try testing.expectEqual(@as(i64, 13_600), held.expires_at);
+    try testing.expectEqualStrings("https://platform.example/api/v1/token", fake.sent.items[0].url);
+    try testing.expectEqualStrings(
+        "grant_type=refresh_token&refresh_token=chock_rt_one&client_id=chock",
+        fake.sent.items[0].body.?,
+    );
+
+    // The store holds the new pair, so nothing can present the old refresh
+    // token again.
+    var stored = (try platform.load(testing.allocator, testing.io, fake_secrets.secrets(), aCredential().org, null)).?;
+    defer stored.deinit();
+    try testing.expectEqualStrings("chock_at_two", stored.value().access_token);
+    try testing.expectEqualStrings("chock_rt_two", stored.value().refresh_token);
+    try testing.expectEqualStrings("ross", stored.value().subject);
+}
+
+test "a refusal leaves the stored pair as it was" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const data_dir = try dirOf(&buffer, tmp.dir);
+
+    var fake_secrets = MemorySecrets{};
+    defer fake_secrets.deinit(testing.allocator);
+    try platform.save(testing.allocator, testing.io, fake_secrets.secrets(), data_dir, aCredential(), null);
+
+    var fake = oauth.testing.FakeTransport.init(testing.allocator, &.{.{
+        .status = 400,
+        .body = "{\"error\":\"invalid_grant\"}",
+    }});
+    defer fake.deinit();
+
+    var code: oauth.ErrorCode = .other;
+    try testing.expectError(error.TokenRefused, access(
+        testing.allocator,
+        testing.io,
+        fake_secrets.secrets(),
+        data_dir,
+        fake.transport(),
+        aCredential().org,
+        10_000,
+        &code,
+        null,
+    ));
+    try testing.expectEqual(oauth.ErrorCode.invalid_grant, code);
+
+    var stored = (try platform.load(testing.allocator, testing.io, fake_secrets.secrets(), aCredential().org, null)).?;
+    defer stored.deinit();
+    try testing.expectEqualStrings("chock_rt_one", stored.value().refresh_token);
+}
+
+test "an org with no login reports that, and not an empty token" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const data_dir = try dirOf(&buffer, tmp.dir);
+
+    var fake_secrets = MemorySecrets{};
+    defer fake_secrets.deinit(testing.allocator);
+    var fake = oauth.testing.FakeTransport.init(testing.allocator, &.{});
+    defer fake.deinit();
+
+    try testing.expectError(error.NoLogin, access(
+        testing.allocator,
+        testing.io,
+        fake_secrets.secrets(),
+        data_dir,
+        fake.transport(),
+        aCredential().org,
+        10_000,
+        null,
+        null,
+    ));
+}
