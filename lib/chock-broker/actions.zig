@@ -7,6 +7,7 @@ const chock_proto = @import("chock-proto");
 const chock_version = @import("chock-version");
 const chock_workspace = @import("chock-workspace");
 const ziggit = @import("ziggit");
+const ziggit_revwalk = @import("ziggit-revwalk");
 const Broker = @import("Broker.zig");
 const diagnostic = @import("diagnostic.zig");
 const git_write = @import("git_write.zig");
@@ -786,6 +787,12 @@ pub const Context = struct {
     resolver: Resolver = .system,
     /// Only a test sets this, for a loopback server; no project file can name one.
     reachable: *const fn (address: Resolver.Address) bool = network.addressIsReachable,
+    /// How a push over http answers a remote that asks for a credential.
+    /// `askpass.Credentials.answer` is what fills it, with the `Credentials`
+    /// itself as `credentials_ctx`. Null sends the remote nothing, and an
+    /// authenticated push then ends in a refusal that says so.
+    credentials: ?ziggit.CredentialCallback = null,
+    credentials_ctx: ?*anyopaque = null,
 };
 
 pub const Ask = struct {
@@ -947,15 +954,10 @@ fn whyNoCommit(err: anyerror) []const u8 {
     };
 }
 
-/// A push needs a connection, a host key check and a credential, and chock keeps
-/// none of the three for a git remote. ziggit sends a push over http, ssh and the
-/// git daemon, and over no local path at all, so there is nothing to call here
-/// yet. Starting `git push` instead would run the repository's own pre-push hook,
-/// which is the one thing this must never do.
-const push_has_no_transport = "nothing was pushed: chock sends a push through ziggit, which " ++
-    "has no transport and no credential wired up here yet, and chock starts no git process " ++
-    "for it. Push the branch yourself";
-
+/// A push goes through ziggit and starts no git process, because `git push` runs
+/// the repository's own pre-push hook. A local target is opened directly, so its
+/// hooks do not run either. The approval names the url, so its host is the
+/// approved host, and `gateHost` checks where that host resolves.
 fn performGitPush(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -963,13 +965,202 @@ fn performGitPush(
     a: GitPush,
     diag: ?*?Diagnostic,
 ) PerformError!Result {
-    _ = io;
-    _ = ctx;
-    _ = a;
-    if (diagnostic.wants(diag)) {
-        _ = diagnostic.note(diag, .{ .git_refused_the_act = try gpa.dupe(u8, push_has_no_transport) });
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var repo = try integrate.openRepository(arena, io, a.repository, .{}, diag);
+    defer repo.deinit();
+
+    const old = ziggit.Oid.parse(repo.format, a.old_id) catch |err|
+        return refusedAct(gpa, diag, "the approved old id is not an object id", err);
+    const new = ziggit.Oid.parse(repo.format, a.new_id) catch |err|
+        return refusedAct(gpa, diag, "the approved new id is not an object id", err);
+
+    const kind = ziggit.classifyUrl(a.remote_url);
+    if (isFileUrl(a.remote_url)) {
+        return refusedAct(gpa, diag, "chock does not push to a file:// url", error.UrlNotUsable);
     }
-    return error.Unsupported;
+    switch (kind) {
+        .git_daemon => return refusedAct(gpa, diag, "the git daemon has no authentication, so chock does not push to it", error.UrlNotUsable),
+        .unknown => return refusedAct(gpa, diag, "chock pushes over a local path, http, https and ssh, and this url names another scheme", error.UrlNotUsable),
+        .local, .http, .https, .ssh => {},
+    }
+
+    // Without force the remote must be able to fast forward, and nothing is sent
+    // until it can. A new ref has no old commit to be an ancestor.
+    if (!a.force and !old.isZero()) {
+        const descends = ziggit_revwalk.isAncestor(arena, &repo, old, new, null) catch |err|
+            return refusedAct(gpa, diag, "the history could not be read to check for a fast forward", err);
+        if (!descends) {
+            return refusedAct(gpa, diag, "the remote cannot fast forward to the new commit, and the approval is not a forced push", error.NonFastForward);
+        }
+    }
+
+    const updates = [_]ziggit.PushUpdate{.{ .name = a.remote_ref, .new = new, .expected_old = old }};
+    const sent = switch (kind) {
+        .local => |path| pushToPath(gpa, io, &repo, path, &updates, diag),
+        .http, .https, .ssh => pushOverNetwork(gpa, io, ctx, &repo, a.remote_url, kind, &updates, diag),
+        .git_daemon, .unknown => unreachable,
+    };
+    var report = sent catch |err| switch (err) {
+        error.LeaseNotHeld => return remoteMoved(gpa, a, diag),
+        else => |refused| return refused,
+    };
+    defer report.deinit();
+
+    if (!report.ok()) return pushRefused(gpa, report, diag);
+    return .{ .git_push = .{
+        .remote_ref = try gpa.dupe(u8, a.remote_ref),
+        .new_id = try gpa.dupe(u8, a.new_id),
+    } };
+}
+
+fn isFileUrl(url: []const u8) bool {
+    const scheme = "file:";
+    return url.len >= scheme.len and std.ascii.eqlIgnoreCase(url[0..scheme.len], scheme);
+}
+
+const PushSendError = PerformError || error{LeaseNotHeld};
+
+fn pushToPath(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    repo: *ziggit.Repository,
+    path: []const u8,
+    updates: []const ziggit.PushUpdate,
+    diag: ?*?Diagnostic,
+) PushSendError!ziggit.PushReport {
+    var fault: ?ziggit.Diagnostic = null;
+    defer if (fault) |*held| held.deinit(gpa);
+    return ziggit.pushLocal(gpa, io, &repo.odb, repo.format, path, updates, .{}, &fault) catch |err| switch (err) {
+        error.LeaseNotHeld => error.LeaseNotHeld,
+        error.OutOfMemory => error.OutOfMemory,
+        else => refusedAct(gpa, diag, faultText(fault, "the push could not be written to the target"), err),
+    };
+}
+
+fn faultText(fault: ?ziggit.Diagnostic, fallback: []const u8) []const u8 {
+    const held = fault orelse return fallback;
+    return held.detail orelse fallback;
+}
+
+fn pushOverNetwork(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    ctx: Context,
+    repo: *ziggit.Repository,
+    url: []const u8,
+    kind: ziggit.UrlKind,
+    updates: []const ziggit.PushUpdate,
+    diag: ?*?Diagnostic,
+) PushSendError!ziggit.PushReport {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const place = remotePlace(arena, url, kind) orelse return error.UrlNotUsable;
+    var addresses: [Resolver.max_addresses]Resolver.Address = undefined;
+    _ = try gateHost(gpa, io, ctx, place.host, place.port, &addresses, diag);
+
+    var fault: ?ziggit.Diagnostic = null;
+    defer if (fault) |*held| held.deinit(gpa);
+    const sent = switch (kind) {
+        .http, .https => blk: {
+            // No redirect is followed. `gateHost` checked where this host
+            // resolves, and a redirect reaches a host it never saw. Zero refuses
+            // the first one rather than reporting it, which is what a push wants.
+            var http = ziggit.Http.open(gpa, io, url, .{
+                .service = .receive_pack,
+                .credentials = ctx.credentials,
+                .credentials_ctx = ctx.credentials_ctx,
+                .follow_redirects = 0,
+            }) catch |err|
+                return refusedAct(gpa, diag, "the remote could not be reached", err);
+            defer http.deinit();
+            break :blk ziggit.push(gpa, &repo.odb, repo.format, http.transport(), updates, &fault);
+        },
+        .ssh => blk: {
+            var policy = ziggit.SshPolicy.init(gpa, .{
+                .home = ctx.env.get("HOME"),
+                .user = ctx.env.get("USER"),
+                .agent_socket = ctx.env.get("SSH_AUTH_SOCK"),
+            }, &fault) catch |err|
+                return refusedAct(gpa, diag, "the ssh host key policy could not be set up", err);
+            defer policy.deinit(gpa);
+            var ssh = ziggit.Ssh.open(gpa, io, url, .{
+                .service = .receive_pack,
+                .credentials = ziggit.SshPolicy.credentials,
+                .credentials_ctx = &policy,
+            }, policy.options(&fault)) catch |err|
+                return refusedAct(gpa, diag, "the remote could not be reached", err);
+            defer ssh.deinit();
+            break :blk ziggit.push(gpa, &repo.odb, repo.format, ssh.transport(), updates, &fault);
+        },
+        .local, .git_daemon, .unknown => unreachable,
+    };
+    return sent catch |err| switch (err) {
+        error.LeaseNotHeld => error.LeaseNotHeld,
+        error.OutOfMemory => error.OutOfMemory,
+        error.AuthRequired => refusedAct(gpa, diag, why_no_credential, err),
+        else => refusedAct(gpa, diag, faultText(fault, "the push could not be sent"), err),
+    };
+}
+
+/// A push asks the person once, for the host the url names, and keeps nothing.
+/// Both halves of that are a reason the remote gets no credential: nobody typed
+/// one, and a url with no user name leaves nothing to pair a password with.
+const why_no_credential = "the remote asked for a credential and chock had none to give. " ++
+    "A person is asked once, for the host the remote url names, and the user must be in " ++
+    "that url, as in https://you@example.com/project.git";
+
+const RemotePlace = struct { host: []const u8, port: u16 };
+
+/// Null when the url names no host.
+fn remotePlace(arena: std.mem.Allocator, url: []const u8, kind: ziggit.UrlKind) ?RemotePlace {
+    if (std.mem.indexOf(u8, url, "://") == null) {
+        // user@host:path
+        const colon = std.mem.indexOfScalar(u8, url, ':') orelse return null;
+        const at = if (std.mem.lastIndexOfScalar(u8, url[0..colon], '@')) |i| i + 1 else 0;
+        if (colon == at) return null;
+        return .{ .host = url[at..colon], .port = 22 };
+    }
+    const uri = std.Uri.parse(url) catch return null;
+    const component = uri.host orelse return null;
+    const host = component.toRawMaybeAlloc(arena) catch return null;
+    if (host.len == 0) return null;
+    return .{ .host = host, .port = uri.port orelse switch (kind) {
+        .https => 443,
+        .ssh => 22,
+        else => 80,
+    } };
+}
+
+fn remoteMoved(gpa: std.mem.Allocator, a: GitPush, diag: ?*?Diagnostic) PerformError {
+    if (diagnostic.wants(diag)) {
+        const text = std.fmt.allocPrint(
+            gpa,
+            "{s} on {s} is no longer at {s}, which the approval named, so nothing was pushed",
+            .{ a.remote_ref, a.remote, a.old_id },
+        ) catch return error.OutOfMemory;
+        _ = diagnostic.note(diag, .{ .git_refused_the_act = text });
+    }
+    return error.GitFailed;
+}
+
+fn pushRefused(gpa: std.mem.Allocator, report: ziggit.PushReport, diag: ?*?Diagnostic) PerformError {
+    if (!diagnostic.wants(diag)) return error.GitFailed;
+    const text = if (!report.unpacked)
+        std.fmt.allocPrint(gpa, "the remote could not store the pack: {s}", .{report.unpack_detail orelse "no reason given"})
+    else for (report.refs) |ref| {
+        if (!ref.accepted) break std.fmt.allocPrint(
+            gpa,
+            "the remote refused {s}: {s}",
+            .{ ref.name, ref.reason orelse "no reason given" },
+        );
+    } else gpa.dupe(u8, "the remote refused the push");
+    _ = diagnostic.note(diag, .{ .git_refused_the_act = text catch return error.OutOfMemory });
+    return error.GitFailed;
 }
 
 fn performGitBranchDelete(
@@ -1025,6 +1216,42 @@ fn branchMoved(
     return error.GitFailed;
 }
 
+/// A rule about a host must not become a handle on 127.0.0.1 or 169.254.169.254.
+fn gateHost(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    ctx: Context,
+    host: []const u8,
+    port: u16,
+    addresses: *[Resolver.max_addresses]Resolver.Address,
+    diag: ?*?Diagnostic,
+) PerformError!usize {
+    const found = ctx.resolver.lookup(io, host, addresses) catch |err| {
+        if (diagnostic.wants(diag)) {
+            const about = Diagnostic.NetHost{ .host = try gpa.dupe(u8, host), .port = port };
+            _ = diagnostic.note(diag, switch (err) {
+                error.NotResolved => .{ .net_host_not_resolved = about },
+                error.TooManyAddresses => .{ .net_address_not_permitted = about },
+            });
+        }
+        return switch (err) {
+            error.NotResolved => error.FetchFailed,
+            error.TooManyAddresses => error.AddressNotPermitted,
+        };
+    };
+    for (addresses[0..found]) |address| {
+        if (ctx.reachable(address)) continue;
+        if (diagnostic.wants(diag)) {
+            _ = diagnostic.note(diag, .{ .net_address_not_permitted = .{
+                .host = try gpa.dupe(u8, host),
+                .port = port,
+            } });
+        }
+        return error.AddressNotPermitted;
+    }
+    return found;
+}
+
 fn performNetFetch(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -1053,32 +1280,9 @@ fn performNetFetch(
         return error.HostNotApproved;
     }
 
-    // A rule about a host must not become a handle on 127.0.0.1 or 169.254.169.254.
     const port = uriPort(uri);
     var addresses: [Resolver.max_addresses]Resolver.Address = undefined;
-    const found = ctx.resolver.lookup(io, host, &addresses) catch |err| {
-        if (diagnostic.wants(diag)) {
-            const about = Diagnostic.NetHost{ .host = try gpa.dupe(u8, host), .port = port };
-            _ = diagnostic.note(diag, switch (err) {
-                error.NotResolved => .{ .net_host_not_resolved = about },
-                error.TooManyAddresses => .{ .net_address_not_permitted = about },
-            });
-        }
-        return switch (err) {
-            error.NotResolved => error.FetchFailed,
-            error.TooManyAddresses => error.AddressNotPermitted,
-        };
-    };
-    for (addresses[0..found]) |address| {
-        if (ctx.reachable(address)) continue;
-        if (diagnostic.wants(diag)) {
-            _ = diagnostic.note(diag, .{ .net_address_not_permitted = .{
-                .host = try gpa.dupe(u8, host),
-                .port = port,
-            } });
-        }
-        return error.AddressNotPermitted;
-    }
+    const found = try gateHost(gpa, io, ctx, host, port, &addresses, diag);
 
     var client: std.http.Client = .{ .allocator = gpa, .io = io };
     defer client.deinit();
@@ -2438,7 +2642,59 @@ test "git.commit stages only the paths the user read, and leaves the rest alone"
     try testing.expectEqualStrings("approved.txt", listed);
 }
 
-test "an approved git.push sends nothing, says why, and leaves the remote where it was" {
+/// A bare remote that already holds the project's first commit on main.
+fn makeRemote(
+    gpa: std.mem.Allocator,
+    project: *const TestProject,
+    buffer: *[std.fs.max_path_bytes]u8,
+) ![:0]const u8 {
+    const remote_path = try std.fmt.bufPrintSentinel(buffer, "{s}/remote.git", .{project.scratch_path}, 0);
+    try std.Io.Dir.createDirAbsolute(testing.io, remote_path, .default_dir);
+    gpa.free(try gitOk(gpa, &project.env, remote_path, &.{ "init", "--bare", "-b", "main" }));
+    gpa.free(try gitOk(gpa, &project.env, project.root_path, &.{ "remote", "add", "origin", remote_path }));
+    gpa.free(try gitOk(gpa, &project.env, project.root_path, &.{ "push", "origin", "refs/heads/main:refs/heads/main" }));
+    return remote_path;
+}
+
+fn commitTracked(gpa: std.mem.Allocator, project: *const TestProject, contents: []const u8) ![]u8 {
+    const changed = try std.fs.path.join(gpa, &.{ project.root_path, "tracked.txt" });
+    defer gpa.free(changed);
+    try writeFileAbsolute(testing.io, changed, contents);
+    gpa.free(try gitOk(gpa, &project.env, project.root_path, &.{ "commit", "-am", contents }));
+    return gitOk(gpa, &project.env, project.root_path, &.{ "rev-parse", "HEAD" });
+}
+
+fn expectRemoteAt(
+    gpa: std.mem.Allocator,
+    project: *const TestProject,
+    remote_path: []const u8,
+    id: []const u8,
+) !void {
+    const held = try gitOk(gpa, &project.env, remote_path, &.{ "rev-parse", "refs/heads/main" });
+    defer gpa.free(held);
+    try testing.expectEqualStrings(id, held);
+}
+
+fn pushOf(
+    project: *const TestProject,
+    url: []const u8,
+    old_id: []const u8,
+    new_id: []const u8,
+    force: bool,
+) Action {
+    return .{ .git_push = .{
+        .repository = project.root_path,
+        .remote = "origin",
+        .remote_url = url,
+        .remote_ref = "refs/heads/main",
+        .old_id = old_id,
+        .new_id = new_id,
+        .commits = "a commit",
+        .force = force,
+    } };
+}
+
+test "a local git.push moves the remote ref and runs no hook of the target" {
     const gpa = testing.allocator;
     const io = testing.io;
 
@@ -2448,41 +2704,149 @@ test "an approved git.push sends nothing, says why, and leaves the remote where 
     defer project.deinit();
 
     var remote_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const remote_path = try std.fmt.bufPrintSentinel(&remote_buffer, "{s}/remote.git", .{project.scratch_path}, 0);
-    try std.Io.Dir.createDirAbsolute(io, remote_path, .default_dir);
-    gpa.free(try gitOk(gpa, &project.env, remote_path, &.{ "init", "--bare", "-b", "main" }));
-    gpa.free(try gitOk(gpa, &project.env, project.root_path, &.{ "remote", "add", "origin", remote_path }));
-    gpa.free(try gitOk(gpa, &project.env, project.root_path, &.{ "push", "origin", "refs/heads/main:refs/heads/main" }));
-
+    const remote_path = try makeRemote(gpa, &project, &remote_buffer);
     const old_id = try gitOk(gpa, &project.env, project.root_path, &.{ "rev-parse", "HEAD" });
     defer gpa.free(old_id);
-
-    const changed = try std.fs.path.join(gpa, &.{ project.root_path, "tracked.txt" });
-    defer gpa.free(changed);
-    try writeFileAbsolute(io, changed, "hello again\n");
-    gpa.free(try gitOk(gpa, &project.env, project.root_path, &.{ "commit", "-am", "second commit" }));
-    const new_id = try gitOk(gpa, &project.env, project.root_path, &.{ "rev-parse", "HEAD" });
+    const new_id = try commitTracked(gpa, &project, "second commit\n");
     defer gpa.free(new_id);
 
-    // An approval is not a push: a git process would run this repository's own
-    // pre-push hook, and ziggit reaches no local remote at all.
+    // Each of these would refuse the push if git ran it.
+    for ([_][]const u8{ "pre-receive", "update", "post-receive" }) |name| {
+        const hook_path = try std.fmt.allocPrint(gpa, "{s}/hooks/{s}", .{ remote_path, name });
+        defer gpa.free(hook_path);
+        var hook = try std.Io.Dir.createFileAbsolute(io, hook_path, .{ .permissions = .executable_file });
+        defer hook.close(io);
+        try hook.writeStreamingAll(io, "#!/bin/sh\nexit 1\n");
+    }
+
+    const ctx = Context{ .env = &project.env };
+    var result = try perform(gpa, io, ctx, pushOf(&project, remote_path, old_id, new_id, false), null);
+    defer result.deinit(gpa);
+    try testing.expectEqualStrings("refs/heads/main", result.git_push.remote_ref);
+    try testing.expectEqualStrings(new_id, result.git_push.new_id);
+    try expectRemoteAt(gpa, &project, remote_path, new_id);
+}
+
+test "a push the remote cannot fast forward is refused, and a forced one is sent" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var project = try TestProject.init(gpa, tmp);
+    defer project.deinit();
+
+    var remote_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const remote_path = try makeRemote(gpa, &project, &remote_buffer);
+    const first = try gitOk(gpa, &project.env, project.root_path, &.{ "rev-parse", "HEAD" });
+    defer gpa.free(first);
+    const remote_side = try commitTracked(gpa, &project, "remote side\n");
+    defer gpa.free(remote_side);
+    gpa.free(try gitOk(gpa, &project.env, project.root_path, &.{ "push", "origin", "refs/heads/main:refs/heads/main" }));
+    gpa.free(try gitOk(gpa, &project.env, project.root_path, &.{ "reset", "--hard", first }));
+    const local_side = try commitTracked(gpa, &project, "local side\n");
+    defer gpa.free(local_side);
+
     const ctx = Context{ .env = &project.env };
     var diag: ?Diagnostic = null;
     defer if (diag) |*held| held.deinit(gpa);
-    try testing.expectError(error.Unsupported, perform(gpa, io, ctx, .{ .git_push = .{
-        .repository = project.root_path,
-        .remote = "origin",
-        .remote_url = remote_path,
-        .remote_ref = "refs/heads/main",
-        .old_id = old_id,
-        .new_id = new_id,
-        .commits = "second commit",
-    } }, &diag));
+    try testing.expectError(error.GitFailed, perform(gpa, io, ctx, pushOf(&project, remote_path, remote_side, local_side, false), &diag));
     try testing.expect(diag.? == .git_refused_the_act);
+    try testing.expect(std.mem.indexOf(u8, diag.?.git_refused_the_act, "fast forward") != null);
+    try expectRemoteAt(gpa, &project, remote_path, remote_side);
 
-    const remote_head = try gitOk(gpa, &project.env, remote_path, &.{ "rev-parse", "refs/heads/main" });
-    defer gpa.free(remote_head);
-    try testing.expectEqualStrings(old_id, remote_head);
+    var result = try perform(gpa, io, ctx, pushOf(&project, remote_path, remote_side, local_side, true), null);
+    defer result.deinit(gpa);
+    try expectRemoteAt(gpa, &project, remote_path, local_side);
+}
+
+test "a push whose lease does not hold is refused and the remote ref stays where it was" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var project = try TestProject.init(gpa, tmp);
+    defer project.deinit();
+
+    var remote_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const remote_path = try makeRemote(gpa, &project, &remote_buffer);
+    const first = try gitOk(gpa, &project.env, project.root_path, &.{ "rev-parse", "HEAD" });
+    defer gpa.free(first);
+    const moved = try commitTracked(gpa, &project, "somebody else moved it\n");
+    defer gpa.free(moved);
+    gpa.free(try gitOk(gpa, &project.env, project.root_path, &.{ "push", "origin", "refs/heads/main:refs/heads/main" }));
+    const newer = try commitTracked(gpa, &project, "newer\n");
+    defer gpa.free(newer);
+
+    const ctx = Context{ .env = &project.env };
+    var diag: ?Diagnostic = null;
+    defer if (diag) |*held| held.deinit(gpa);
+    // The approval saw the remote at `first`, and it is at `moved` now.
+    try testing.expectError(error.GitFailed, perform(gpa, io, ctx, pushOf(&project, remote_path, first, newer, false), &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.?.git_refused_the_act, "no longer at") != null);
+    try testing.expect(std.mem.indexOf(u8, diag.?.git_refused_the_act, first) != null);
+    try expectRemoteAt(gpa, &project, remote_path, moved);
+}
+
+test "a git.push to a file url is refused" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var project = try TestProject.init(gpa, tmp);
+    defer project.deinit();
+
+    var remote_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const remote_path = try makeRemote(gpa, &project, &remote_buffer);
+    const old_id = try gitOk(gpa, &project.env, project.root_path, &.{ "rev-parse", "HEAD" });
+    defer gpa.free(old_id);
+    const new_id = try commitTracked(gpa, &project, "second commit\n");
+    defer gpa.free(new_id);
+
+    const url = try std.fmt.allocPrint(gpa, "file://{s}", .{remote_path});
+    defer gpa.free(url);
+    const ctx = Context{ .env = &project.env };
+    var diag: ?Diagnostic = null;
+    defer if (diag) |*held| held.deinit(gpa);
+    try testing.expectError(error.GitFailed, perform(gpa, io, ctx, pushOf(&project, url, old_id, new_id, false), &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.?.git_refused_the_act, "file://") != null);
+    try expectRemoteAt(gpa, &project, remote_path, old_id);
+}
+
+test "a git.push to the git daemon is refused" {
+    const gpa = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var project = try TestProject.init(gpa, tmp);
+    defer project.deinit();
+
+    const head = try gitOk(gpa, &project.env, project.root_path, &.{ "rev-parse", "HEAD" });
+    defer gpa.free(head);
+    const ctx = Context{ .env = &project.env };
+    var diag: ?Diagnostic = null;
+    defer if (diag) |*held| held.deinit(gpa);
+    try testing.expectError(error.GitFailed, perform(gpa, testing.io, ctx, pushOf(&project, "git://example.invalid/r.git", head, head, false), &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.?.git_refused_the_act, "git daemon") != null);
+}
+
+test "a git.push to a loopback host is refused before anything connects" {
+    const gpa = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var project = try TestProject.init(gpa, tmp);
+    defer project.deinit();
+
+    const head = try gitOk(gpa, &project.env, project.root_path, &.{ "rev-parse", "HEAD" });
+    defer gpa.free(head);
+    const ctx = Context{ .env = &project.env };
+    var diag: ?Diagnostic = null;
+    defer if (diag) |*held| held.deinit(gpa);
+    try testing.expectError(error.AddressNotPermitted, perform(gpa, testing.io, ctx, pushOf(&project, "https://127.0.0.1/r.git", head, head, false), &diag));
+    try testing.expect(diag.? == .net_address_not_permitted);
 }
 
 test "a forced push says so in what the user reads, and a plain one does not" {
@@ -2505,48 +2869,6 @@ test "a forced push says so in what the user reads, and a plain one does not" {
     push.force = false;
     const plain_summary = try (Action{ .git_push = push }).summary(arena);
     try testing.expect(std.mem.indexOf(u8, plain_summary, "force") == null);
-}
-
-test "a forced push is refused for the same reason a plain one is" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try TestProject.init(gpa, tmp);
-    defer project.deinit();
-
-    var remote_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const remote_path = try std.fmt.bufPrintSentinel(&remote_buffer, "{s}/remote.git", .{project.scratch_path}, 0);
-    try std.Io.Dir.createDirAbsolute(io, remote_path, .default_dir);
-    gpa.free(try gitOk(gpa, &project.env, remote_path, &.{ "init", "--bare", "-b", "main" }));
-    gpa.free(try gitOk(gpa, &project.env, project.root_path, &.{ "remote", "add", "origin", remote_path }));
-    gpa.free(try gitOk(gpa, &project.env, project.root_path, &.{ "push", "origin", "refs/heads/main:refs/heads/main" }));
-    const old_id = try gitOk(gpa, &project.env, project.root_path, &.{ "rev-parse", "HEAD" });
-    defer gpa.free(old_id);
-
-    const changed = try std.fs.path.join(gpa, &.{ project.root_path, "tracked.txt" });
-    defer gpa.free(changed);
-    try writeFileAbsolute(io, changed, "local side\n");
-    gpa.free(try gitOk(gpa, &project.env, project.root_path, &.{ "commit", "-am", "local side" }));
-    const new_id = try gitOk(gpa, &project.env, project.root_path, &.{ "rev-parse", "HEAD" });
-    defer gpa.free(new_id);
-
-    const ctx = Context{ .env = &project.env };
-    try testing.expectError(error.Unsupported, perform(gpa, io, ctx, .{ .git_push = .{
-        .repository = project.root_path,
-        .remote = "origin",
-        .remote_url = remote_path,
-        .remote_ref = "refs/heads/main",
-        .old_id = old_id,
-        .new_id = new_id,
-        .commits = "local side",
-        .force = true,
-    } }, null));
-
-    const kept = try gitOk(gpa, &project.env, remote_path, &.{ "rev-parse", "refs/heads/main" });
-    defer gpa.free(kept);
-    try testing.expectEqualStrings(old_id, kept);
 }
 
 test "an approved git.branch.delete removes the branch, and a moved branch is refused" {

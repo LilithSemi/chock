@@ -5,8 +5,10 @@ const std = @import("std");
 const chock_policy = @import("chock-policy");
 const chock_proto = @import("chock-proto");
 const chock_net = @import("chock-net");
+const ziggit = @import("ziggit");
 
 const diagnostic = @import("diagnostic.zig");
+const git_remote = @import("git_remote.zig");
 const secrets = @import("secrets.zig");
 const socket = @import("socket.zig");
 
@@ -232,6 +234,37 @@ pub const Asker = struct {
             .agent_review, .agent_then_human => .reviewer_cannot_answer,
             .ask, .allow => null,
         };
+    }
+};
+
+/// Answers a remote's credential challenge from what a person already typed for
+/// that host, so a push over http asks once and keeps nothing.
+///
+/// `git` reaches this file by running the helper. A push through ziggit calls
+/// into the library instead, so the same grants and the same policy answer both.
+pub const Credentials = struct {
+    asker: Asker,
+
+    /// `ctx` is the `*const Credentials`, which must outlive the push.
+    pub fn answer(
+        ctx: ?*anyopaque,
+        url: []const u8,
+        host: []const u8,
+        allowed: ziggit.AllowedTypes,
+    ) ?ziggit.Credential {
+        if (!allowed.basic) return null;
+        const self: *const Credentials = @ptrCast(@alignCast(ctx.?));
+
+        // A person answers a password and never a user name, so the name comes
+        // from the url. `userIn` answers null for a url that carries its own
+        // password, which needs nothing from here.
+        const carried = git_remote.userIn(url) orelse return null;
+
+        // Policy first, credential second, or a refusal could reveal which
+        // credentials are held. `Asker.answer` keeps the same order.
+        if (self.asker.mayPrompt(host) != null) return null;
+        const secret = self.asker.grants.find(host) orelse return null;
+        return .{ .basic = .{ .username = carried.name, .password = secret } };
     }
 };
 
@@ -697,6 +730,58 @@ test "a host the policy permits gets the credential, and every other answer is a
         Answer{ .refused = .reviewer_cannot_answer },
         askerOver(reviewed).answer("Password for 'https://ross@git.example.com': "),
     );
+}
+
+test "a push through the library gets what the helper would give, and a denied host gets nothing" {
+    const gpa = testing.allocator;
+    const basic_only = ziggit.AllowedTypes{ .bearer = false, .basic = true, .ssh_key = false };
+    const url = "https://ross@git.example.com/p.git";
+
+    const permitting = try table.Table.parse(gpa, one_host, null);
+    defer table.Table.destroy(gpa, permitting);
+    var permitted = Credentials{ .asker = askerOver(permitting) };
+
+    const answered = Credentials.answer(&permitted, url, "git.example.com", basic_only).?;
+    try testing.expectEqualStrings("ross", answered.basic.username);
+    try testing.expectEqualStrings(the_password, answered.basic.password);
+
+    // A url with no user leaves nothing to pair the password with, and one that
+    // carries its own password asks for nothing.
+    try testing.expect(Credentials.answer(
+        &permitted,
+        "https://git.example.com/p.git",
+        "git.example.com",
+        basic_only,
+    ) == null);
+    try testing.expect(Credentials.answer(
+        &permitted,
+        "https://ross:held@git.example.com/p.git",
+        "git.example.com",
+        basic_only,
+    ) == null);
+    try testing.expect(Credentials.answer(
+        &permitted,
+        "https://ross@evil.test/p.git",
+        "evil.test",
+        basic_only,
+    ) == null);
+    try testing.expect(Credentials.answer(&permitted, url, "git.example.com", .{
+        .bearer = true,
+        .basic = false,
+        .ssh_key = true,
+    }) == null);
+
+    // A denied host answers the same null a host nobody typed for answers, so
+    // what comes back cannot say which credentials are held.
+    const denying = try table.Table.parse(gpa, deny_every_host, null);
+    defer table.Table.destroy(gpa, denying);
+    var denied = Credentials{ .asker = askerOver(denying) };
+    try testing.expect(Credentials.answer(&denied, url, "git.example.com", basic_only) == null);
+
+    const reviewed = try table.Table.parse(gpa, review_every_host, null);
+    defer table.Table.destroy(gpa, reviewed);
+    var reviewer = Credentials{ .asker = askerOver(reviewed) };
+    try testing.expect(Credentials.answer(&reviewer, url, "git.example.com", basic_only) == null);
 }
 
 test "mayPrompt is the one decider, and answer reaches the same verdict" {
