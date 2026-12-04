@@ -17,8 +17,8 @@
             .hash = "udev-0.1.0-ZWb7H_NaBwBz8odIGbKN2hpRa-3HdrIsuNaml7VzsRTs",
         },
         .fix = .{
-            .url = "git+https://git.lilithsemi.com/LilithSemi/fix?ref=integration#2689cadf32d10699ba93b22f2fdb0d2098447b84",
-            .hash = "fix-0.3.0-2pqVLBb6VwAhdqOLW-5k2ikVrtYAW0Z-yl8HnsNwZOg0",
+            .url = "git+https://git.lilithsemi.com/LilithSemi/fix?ref=integration#96c0b32375def47fb17f6e7b1da673cb3fa0ebf2",
+            .hash = "fix-0.3.0-2pqVLJ7lbwDqY4G8MIN1mKWynx2xrG0tcYgjSbUlrqLx",
         },
         .dbus = .{
             .url = "git+https://git.lilithsemi.com/LilithSemi/dbus.zig#93d41bf8ff07dc8895a85f7a0ddec31996092fce",
@@ -33,8 +33,8 @@
             .hash = "palisade-0.1.0-kI7k7ySLCACOOsalLPoyXGBLq8Jd0K_Hh6S_v8SyaY3Y",
         },
         .ziggit = .{
-            .url = "git+https://git.lilithsemi.com/LilithSemi/ziggit#fbc8ea381229552193de7b2ba56f0040b39e0606",
-            .hash = "ziggit-0.1.0-KYLpgd76GQAopCC5YurCK2vTJ3C8g3E32vxsjnrQw8Wb",
+            .url = "git+https://git.lilithsemi.com/LilithSemi/ziggit#c46e1d68cbb6dfddb859d77b7e44245b9034e7c3",
+            .hash = "ziggit-0.1.0-KYLpgXeDHQD8jhXFI_8qBa7EzRj6CmwZ-w2nBF6UcFGT",
         },
         .pcsc = .{
             .url = "git+https://git.lilithsemi.com/LilithSemi/pcsc.zig#9fa2f723e7747db81b4b238da23d85be37bcb88b",
@@ -57,8 +57,8 @@
             .hash = "oauth-0.1.0-jO2OUY0mAgD8uEh3gLNRjyAVMNQd-noWY-jwfl4ef6Yx",
         },
         .zurl = .{
-            .url = "git+https://git.lilithsemi.com/LilithSemi/zurl#05e334d0dce80cd3e7ce0ca0a8392b79f746da93",
-            .hash = "zurl-0.1.0-eM4POcUhkABuSEp7bfsJFXS8zV4W1I0BLXT7V9Ke5tmu",
+            .url = "git+https://git.lilithsemi.com/LilithSemi/zurl#0a1d74b1ff465568f23a1b97f5d9a578401efd53",
+            .hash = "zurl-0.1.0-eM4POUcJlACauEoHPISYdF6ks3GoX2YGJhQXN69COEgm",
         },
         .quarry = .{
             .url = "git+https://git.lilithsemi.com/QuarryDB/quarry#759aad8a4254fb74e8c8a4f5ddf1d2fe94db5f7a",
