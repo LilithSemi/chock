@@ -248,9 +248,25 @@ fn matchPattern(rest: []const u8) ?usize {
     if (matchPrefixRun(rest, "AKIA", 16, isUpperAlnum)) |len| return len;
     if (matchPrefixRun(rest, "ghp_", 36, isAlnum)) |len| return len;
     if (matchPrefixRun(rest, "github_pat_", 22, isTokenByte)) |len| return len;
+    for (platform_token_prefixes) |prefix| {
+        if (matchPrefixRun(rest, prefix, platform_token_body, isBase64UrlByte)) |len| return len;
+    }
     if (matchJwt(rest)) |len| return len;
     return null;
 }
+
+/// What a Chock platform gives out: an access token, a refresh token, an
+/// enroll token and a device code. The platform says before it adds a fifth.
+const platform_token_prefixes = [_][]const u8{
+    "chock_at_",
+    "chock_rt_",
+    "chock_et_",
+    "chock_dc_",
+};
+
+/// The body is 32 random bytes in base64url with no padding, and the platform
+/// refuses anything of another length before it looks the token up.
+const platform_token_body: usize = 43;
 
 fn matchPem(rest: []const u8) ?usize {
     const begin = "-----BEGIN ";
@@ -324,6 +340,14 @@ const shapes = struct {
     const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0." ++
         "dBjftJeZ4CVPmB92K27uhbUJU1p1r_wW1gFWFOEjXk";
     const jwt_too_short = "eyJhbGci.a.b";
+    // A body carries the dash and the underscore of base64url, so a rule that
+    // stopped at either would leave the tail of a token in place.
+    const platform_body = "a-b_" ++ @as([39]u8, @splat('c'));
+    const platform_access = "chock_at_" ++ platform_body;
+    const platform_refresh = "chock_rt_" ++ platform_body;
+    const platform_enroll = "chock_et_" ++ platform_body;
+    const platform_device = "chock_dc_" ++ platform_body;
+    const platform_too_short = "chock_at_" ++ @as([42]u8, @splat('c'));
     const key_body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQ";
     const key_body_unfinished = "b3BlbnNzaC1rZXktdjEAAAAA";
 };
@@ -424,11 +448,20 @@ test "the longer of two overlapping secrets wins" {
     }
 }
 
-test "the heuristics catch the five shapes they name" {
+test "the heuristics catch every shape they name" {
     const gpa = testing.allocator;
     const policy = Policy{ .heuristics = true };
 
-    const cases = [_][]const u8{ shapes.aws, shapes.github, shapes.github_pat, shapes.jwt };
+    const cases = [_][]const u8{
+        shapes.aws,
+        shapes.github,
+        shapes.github_pat,
+        shapes.jwt,
+        shapes.platform_access,
+        shapes.platform_refresh,
+        shapes.platform_enroll,
+        shapes.platform_device,
+    };
     for (cases) |one| {
         const source = try std.fmt.allocPrint(gpa, "before {s} after", .{one});
         defer gpa.free(source);
@@ -484,6 +517,7 @@ test "a shape that is too short for its pattern is left alone" {
     try testing.expectEqual(@as(?[]u8, null), try find(gpa, policy, shapes.aws_too_short));
     try testing.expectEqual(@as(?[]u8, null), try find(gpa, policy, shapes.github_too_short));
     try testing.expectEqual(@as(?[]u8, null), try find(gpa, policy, shapes.jwt_too_short));
+    try testing.expectEqual(@as(?[]u8, null), try find(gpa, policy, shapes.platform_too_short));
 }
 
 test "a request has every part a workspace could have filled redacted" {
