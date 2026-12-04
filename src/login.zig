@@ -10,6 +10,7 @@ const oauth_openai = @import("oauth-openai");
 
 const Exit = @import("exit.zig").Exit;
 const directory_help = @import("directory_help.zig");
+const trust = @import("trust.zig");
 const platform_api = @import("platform.zig");
 const tty = @import("tty.zig");
 
@@ -342,6 +343,7 @@ fn openAiCredential(
 
     const client_id = try oauth_openai.issuedClientId(registration, callback);
     var zurl_transport: oauth.ZurlTransport = .init(io);
+    zurl_transport.ca = trust.fromEnv(env);
     const call: oauth.Call = .{
         .transport = zurl_transport.transport(),
         .endpoints = oauth_openai.endpoints,
@@ -644,6 +646,7 @@ fn mcpLogin(
 
     tty.print(.plain, "chock login: discovering OAuth for {s}...\n", .{resource});
     var zurl_transport: oauth.ZurlTransport = .init(io);
+    zurl_transport.ca = trust.fromEnv(env);
     const transport = zurl_transport.transport();
     const discovery = oauth_mcp.discover(arena, transport, resource, .{ .client_name = "Chock" }) catch |err| {
         tty.print(.err, "chock login: the MCP server's OAuth metadata was not accepted: {t}\n", .{err});
@@ -784,6 +787,7 @@ fn platformLogin(
     };
 
     var zurl_transport: oauth.ZurlTransport = .init(io);
+    zurl_transport.ca = trust.fromEnv(env);
     const transport = zurl_transport.transport();
     var code: oauth.ErrorCode = .other;
 

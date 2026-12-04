@@ -16,6 +16,21 @@ If `config.zon` already declares the instance name, Chock checks its provider
 kind before it asks for a credential or opens a browser. A conflicting login
 therefore stores nothing and does not ask you to enter a secret it cannot use.
 
+## Private certificate authorities
+
+A login verifies the server's certificate against the public root certificates
+in the Chock binary. To use different roots, for a platform or an identity
+provider behind a private authority, set `SSL_CERT_FILE` to the path of a PEM
+file:
+
+```
+SSL_CERT_FILE=/etc/ssl/private-ca.pem chock login --platform https://chock.example.com
+```
+
+The file replaces the public roots and does not add to them, the same as in
+curl, so it must hold every authority the login needs. A login with no
+`SSL_CERT_FILE` uses the public roots and reads no file.
+
 ## OpenAI web login
 
 `chock login --provider openai` opens the system browser and starts an OAuth

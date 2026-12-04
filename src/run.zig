@@ -27,6 +27,7 @@ const ast_engine = @import("ast_engine.zig");
 const clock = @import("clock.zig");
 const directory_help = @import("directory_help.zig");
 const sessions_cmd = @import("sessions.zig");
+const trust = @import("trust.zig");
 const tty = @import("tty.zig");
 const interrupt = @import("interrupt.zig");
 const handover = @import("handover.zig");
@@ -1586,6 +1587,7 @@ fn start(
                 return error.Reported;
             }
             var zurl_transport: oauth.ZurlTransport = .init(io);
+            zurl_transport.ca = trust.fromEnv(env);
             renewed_set = oauth.refresh(arena, .{
                 .transport = zurl_transport.transport(),
                 .endpoints = oauth_openai.endpoints,
@@ -8559,6 +8561,9 @@ const ServerSecrets = struct {
     io: std.Io,
     store: chock_auth.store.Store,
     block: chock_policy.secrets.Block,
+    /// Trust for an MCP token renewal. A private authority is named by the
+    /// environment, which this struct cannot read, so the caller resolves it.
+    ca: trust.Sources = .{},
     slots: []chock_core.redact.Secret = &.{},
 
     filled: usize = 0,
@@ -8785,6 +8790,7 @@ const ServerSecrets = struct {
             return null;
         }
         var zurl_transport: oauth.ZurlTransport = .init(self.io);
+        zurl_transport.ca = self.ca;
         var refreshed = oauth.refresh(self.gpa, .{
             .transport = zurl_transport.transport(),
             .endpoints = .{ .token = credential.token_endpoint },
@@ -12225,6 +12231,7 @@ fn runSession(
         .io = io,
         .store = started.store,
         .block = started.secrets,
+        .ca = trust.fromEnv(env),
         .slots = sessionSecretSlots(started.redact, started.secrets.entries.len),
     };
 

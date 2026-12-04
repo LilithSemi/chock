@@ -10,6 +10,7 @@ const chock_provider = @import("chock-provider");
 
 const Exit = @import("exit.zig").Exit;
 const directory_help = @import("directory_help.zig");
+const trust = @import("trust.zig");
 const tty = @import("tty.zig");
 
 const usage_text =
@@ -128,11 +129,11 @@ pub fn main(
             tty.print(.err, "chock models: config.zon names no provider instance to probe\n", .{});
         }
         if (selected) |instance| {
-            catalogues[0] = try probe(arena, gpa, io, config_dir, store, instance, .json);
+            catalogues[0] = try probe(arena, gpa, io, &env, config_dir, store, instance, .json);
             probe_failed = !catalogues[0].available();
         } else {
             for (config.instances, catalogues) |instance, *catalogue| {
-                catalogue.* = try probe(arena, gpa, io, config_dir, store, instance, .json);
+                catalogue.* = try probe(arena, gpa, io, &env, config_dir, store, instance, .json);
                 if (!catalogue.available()) probe_failed = true;
             }
         }
@@ -143,7 +144,7 @@ pub fn main(
     if (selected) |instance| {
         describe(instance, &config);
         if (!options.probe) return Exit.finished.code();
-        return if ((try probe(arena, gpa, io, config_dir, store, instance, .human)).available())
+        return if ((try probe(arena, gpa, io, &env, config_dir, store, instance, .human)).available())
             Exit.finished.code()
         else
             Exit.faulted.code();
@@ -162,7 +163,7 @@ pub fn main(
     for (config.instances, 0..) |instance, index| {
         if (index != 0) tty.out(.plain, "\n", .{});
         describe(instance, &config);
-        if (options.probe and !(try probe(arena, gpa, io, config_dir, store, instance, .human)).available()) {
+        if (options.probe and !(try probe(arena, gpa, io, &env, config_dir, store, instance, .human)).available()) {
             probe_failed = true;
         }
     }
@@ -279,6 +280,7 @@ fn probe(
     arena: std.mem.Allocator,
     gpa: std.mem.Allocator,
     io: std.Io,
+    env: *const std.process.Environ.Map,
     config_dir: []const u8,
     store: chock_auth.store.Store,
     instance: chock_auth.config.Instance,
@@ -360,6 +362,7 @@ fn probe(
                 return .{ .status = .renewal_unavailable };
             }
             var zurl_transport: oauth.ZurlTransport = .init(io);
+            zurl_transport.ca = trust.fromEnv(env);
             renewed_set = oauth.refresh(gpa, .{
                 .transport = zurl_transport.transport(),
                 .endpoints = oauth_openai.endpoints,
