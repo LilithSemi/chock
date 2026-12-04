@@ -53,8 +53,8 @@
             .hash = "llm_provider-0.1.0-P6m-95CdBgDvDArAXHpkn-JNNj4QDY5mzU3i1fEtrfFq",
         },
         .oauth = .{
-            .url = "git+https://git.lilithsemi.com/LilithSemi/oauth.zig#2169d3227c85bfab6369f9c90a05cc1c21a828d7",
-            .hash = "oauth-0.1.0-jO2OUY0mAgD8uEh3gLNRjyAVMNQd-noWY-jwfl4ef6Yx",
+            .url = "git+https://git.lilithsemi.com/LilithSemi/oauth.zig#16665503084de37d53357b204b297ff16a97e666",
+            .hash = "oauth-0.1.0-jO2OUa5oAgAKphR7em42G79ifFfPa_JBklnuqwZt9J6_",
         },
         .zurl = .{
             .url = "git+https://git.lilithsemi.com/LilithSemi/zurl#0a1d74b1ff465568f23a1b97f5d9a578401efd53",
