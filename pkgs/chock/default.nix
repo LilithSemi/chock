@@ -5,6 +5,7 @@
   zig,
   zls,
   git,
+  openssh,
   typescript,
   tree-sitter,
   mcp-server-time,
@@ -127,6 +128,9 @@ stdenv.mkDerivation (finalAttrs: {
   nativeBuildInputs = [
     zig
     git
+    # git hands an ssh signature to ssh-keygen to make and to check, so the
+    # commit signing tests need it the way they need git itself.
+    openssh
     typescript
   ];
 
@@ -156,6 +160,7 @@ stdenv.mkDerivation (finalAttrs: {
       packages = [
         zig
         git
+        openssh
         zls
         typescript
         mcp-server-time
