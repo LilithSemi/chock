@@ -428,6 +428,153 @@ pub fn lockRenewal(
     }
 }
 
+pub const keys_file_name = "platform-keys.zon";
+
+pub const keys_lock_name = "platform-keys.lock";
+
+pub const max_keys_bytes: usize = 64 * 1024;
+
+/// A key the platform publishes for the bundles it signs. It is public, so it
+/// sits in a file beside the index and never in the secret store.
+pub const SigningKey = struct {
+    id: []const u8,
+    /// Standard base64 of the 32 Ed25519 bytes, the way the platform serves
+    /// it and the way a signature check reads it.
+    public_key: []const u8,
+};
+
+const KeysEntry = struct {
+    platform_url: []const u8,
+    keys: []const SigningKey = &.{},
+};
+
+const KeysFile = struct {
+    version: u32 = 1,
+    platforms: []const KeysEntry = &.{},
+};
+
+/// The signing keys this machine knows, for every platform it logged in to.
+pub const Keys = struct {
+    file: KeysFile,
+    /// Set only when `file` was parsed rather than defaulted; backs its slices.
+    arena: ?std.heap.ArenaAllocator = null,
+
+    pub fn deinit(self: *Keys) void {
+        if (self.arena) |*a| a.deinit();
+        self.* = undefined;
+    }
+
+    pub fn forPlatform(self: *const Keys, platform_url: []const u8) []const SigningKey {
+        for (self.file.platforms) |entry| {
+            if (std.mem.eql(u8, entry.platform_url, platform_url)) return entry.keys;
+        }
+        return &.{};
+    }
+
+    pub fn find(self: *const Keys, platform_url: []const u8, id: []const u8) ?SigningKey {
+        for (self.forPlatform(platform_url)) |key| {
+            if (std.mem.eql(u8, key.id, id)) return key;
+        }
+        return null;
+    }
+};
+
+pub fn readKeys(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    data_dir: []const u8,
+    diag: ?*?store.Diagnostic,
+) Error!Keys {
+    const path = try std.fs.path.join(gpa, &.{ data_dir, keys_file_name });
+    defer gpa.free(path);
+
+    const source = std.Io.Dir.cwd().readFileAllocOptions(
+        io,
+        path,
+        gpa,
+        .limited(max_keys_bytes),
+        .of(u8),
+        0,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.FileNotFound, error.NotDir => return .{ .file = .{} },
+        else => {
+            if (store.wantsDiagnostic(diag)) {
+                _ = store.note(diag, .{ .index_unreadable = .{
+                    .path = try gpa.dupe(u8, path),
+                    .err = err,
+                } });
+            }
+            return error.StoreUnreadable;
+        },
+    };
+    defer gpa.free(source);
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    var arena_owned = true;
+    errdefer if (arena_owned) arena.deinit();
+
+    var diagnostics: std.zon.parse.Diagnostics = undefined;
+    const file = std.zon.parse.fromSlice(KeysFile, .{
+        .gpa = gpa,
+        .arena = arena.allocator(),
+        .source = source,
+        .diagnostics = &diagnostics,
+        .ignore_unknown_fields = true,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ParseZon => {
+            if (store.wantsDiagnostic(diag)) {
+                const path_copy = try gpa.dupe(u8, path);
+                if (store.note(diag, .{ .index_not_valid = .{
+                    .path = path_copy,
+                    .zon = .{ .arena = arena, .diag = diagnostics },
+                } })) {
+                    arena_owned = false;
+                } else {
+                    gpa.free(path_copy);
+                }
+            }
+            return error.StoreCorrupt;
+        },
+    };
+    return .{ .file = file, .arena = arena };
+}
+
+/// Puts the key list for one platform in the file, in place of the list that
+/// was there. The platform owns the list, so a key it no longer publishes is
+/// dropped here too.
+pub fn recordKeys(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    data_dir: []const u8,
+    platform_url: []const u8,
+    keys: []const SigningKey,
+    diag: ?*?store.Diagnostic,
+) Error!void {
+    var held = try store.takeStoreLock(gpa, io, data_dir, keys_lock_name, diag);
+    defer held.release(io);
+
+    var known = try readKeys(gpa, io, data_dir, diag);
+    defer known.deinit();
+
+    var list: std.ArrayList(KeysEntry) = .empty;
+    defer list.deinit(gpa);
+    for (known.file.platforms) |existing| {
+        if (std.mem.eql(u8, existing.platform_url, platform_url)) continue;
+        try list.append(gpa, existing);
+    }
+    if (keys.len != 0) try list.append(gpa, .{ .platform_url = platform_url, .keys = keys });
+
+    const text = try store.serializeZon(gpa, KeysFile{ .platforms = list.items });
+    defer gpa.free(text);
+
+    const path = try std.fs.path.join(gpa, &.{ data_dir, keys_file_name });
+    defer gpa.free(path);
+    try store.ensureDir(io, data_dir, diag);
+    try store.writePrivateFile(gpa, io, path, text, diag);
+}
+
 const testing = std.testing;
 
 const FakeSecrets = @import("test_secrets.zig").FakeSecrets;
@@ -727,3 +874,60 @@ const NoDeleteSecrets = struct {
         return self.backing.secrets().put(gpa, io, name, value, diag);
     }
 };
+
+test "the signing keys of two platforms are kept apart, and a key is found by its id" {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const data_dir = try dirOf(&buffer, tmp.dir);
+
+    try recordKeys(gpa, testing.io, data_dir, "https://platform.example", &.{
+        .{ .id = "org-2026-01", .public_key = "AAAA" },
+        .{ .id = "org-2026-02", .public_key = "BBBB" },
+    }, null);
+    try recordKeys(gpa, testing.io, data_dir, "https://other.example", &.{
+        .{ .id = "org-2026-01", .public_key = "CCCC" },
+    }, null);
+
+    var keys = try readKeys(gpa, testing.io, data_dir, null);
+    defer keys.deinit();
+    try testing.expectEqual(@as(usize, 2), keys.forPlatform("https://platform.example").len);
+    try testing.expectEqualStrings("BBBB", keys.find("https://platform.example", "org-2026-02").?.public_key);
+    try testing.expectEqualStrings("CCCC", keys.find("https://other.example", "org-2026-01").?.public_key);
+    try testing.expectEqual(@as(?SigningKey, null), keys.find("https://platform.example", "org-2026-03"));
+    try testing.expectEqual(@as(usize, 0), keys.forPlatform("https://nobody.example").len);
+}
+
+test "a fresh list replaces the one before it, so a key the platform dropped is dropped here" {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const data_dir = try dirOf(&buffer, tmp.dir);
+
+    try recordKeys(gpa, testing.io, data_dir, "https://platform.example", &.{
+        .{ .id = "old", .public_key = "AAAA" },
+    }, null);
+    try recordKeys(gpa, testing.io, data_dir, "https://platform.example", &.{
+        .{ .id = "new", .public_key = "BBBB" },
+    }, null);
+
+    var keys = try readKeys(gpa, testing.io, data_dir, null);
+    defer keys.deinit();
+    try testing.expectEqual(@as(usize, 1), keys.forPlatform("https://platform.example").len);
+    try testing.expectEqual(@as(?SigningKey, null), keys.find("https://platform.example", "old"));
+}
+
+test "nothing recorded reads back as no keys at all" {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const data_dir = try dirOf(&buffer, tmp.dir);
+
+    var keys = try readKeys(gpa, testing.io, data_dir, null);
+    defer keys.deinit();
+    try testing.expectEqual(@as(usize, 0), keys.file.platforms.len);
+    try testing.expectEqual(@as(usize, 0), keys.forPlatform("https://platform.example").len);
+}
