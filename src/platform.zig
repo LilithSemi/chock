@@ -21,6 +21,8 @@ pub const Endpoints = struct {
     enroll: []const u8,
     self: []const u8,
     revoke: []const u8,
+    bundle: []const u8,
+    bundle_keys: []const u8,
 
     pub fn call(
         self: Endpoints,
@@ -41,20 +43,37 @@ pub const Endpoints = struct {
 /// Every endpoint sits at a fixed path under the url the person gave. The
 /// platform publishes no discovery document, and the transport follows no
 /// redirect, so a path that moved is a fault and never a hop.
+///
+/// The url is folded to the one form the platform names itself by, because the
+/// platform puts that text inside the org policy it signs and the two are
+/// compared byte for byte. A host name is case insensitive, and 443 is the
+/// port https means, so both of those fold. A path is not the same place, so a
+/// url carrying one is refused rather than rewritten.
 pub fn endpointsFor(arena: std.mem.Allocator, platform_url: []const u8) UrlError!Endpoints {
     const trimmed = std.mem.trimEnd(u8, platform_url, "/");
     try oauth.checkUrl(trimmed);
     const uri = std.Uri.parse(trimmed) catch return error.UrlNotSafe;
     if (uri.query != null) return error.UrlNotSafe;
 
-    const api = try std.mem.concat(arena, u8, &.{ trimmed, platform.api_path });
+    if ((try uri.path.toRawMaybeAlloc(arena)).len != 0) return error.UrlNotSafe;
+
+    const host = uri.host orelse return error.UrlNotSafe;
+    const lowered = try std.ascii.allocLowerString(arena, try host.toRawMaybeAlloc(arena));
+    const base = if (uri.port) |port| switch (port) {
+        443 => try std.fmt.allocPrint(arena, "https://{s}", .{lowered}),
+        else => try std.fmt.allocPrint(arena, "https://{s}:{d}", .{ lowered, port }),
+    } else try std.fmt.allocPrint(arena, "https://{s}", .{lowered});
+
+    const api = try std.mem.concat(arena, u8, &.{ base, platform.api_path });
     return .{
-        .base = try arena.dupe(u8, trimmed),
+        .base = base,
         .device = try std.mem.concat(arena, u8, &.{ api, "/device" }),
         .token = try std.mem.concat(arena, u8, &.{ api, "/token" }),
         .enroll = try std.mem.concat(arena, u8, &.{ api, "/enroll" }),
         .self = try std.mem.concat(arena, u8, &.{ api, "/self" }),
         .revoke = try std.mem.concat(arena, u8, &.{ api, "/revoke" }),
+        .bundle = try std.mem.concat(arena, u8, &.{ api, "/bundle" }),
+        .bundle_keys = try std.mem.concat(arena, u8, &.{ api, "/bundle-keys" }),
     };
 }
 
@@ -221,6 +240,101 @@ pub fn revoke(
     return error.RevokeRefused;
 }
 
+/// A platform publishes a short list, and a longer one is a fault rather than
+/// a list to search.
+pub const max_keys: usize = 16;
+
+pub const KeysError = oauth.SendError || error{ KeysRefused, MalformedResponse, TooManyKeys };
+
+/// The keys the platform signs its org bundles with.
+///
+/// No token is sent, because the list is public and a signature is what makes
+/// a bundle worth reading. A key id this machine has never seen is the reason
+/// to ask again.
+pub fn fetchKeys(
+    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    transport: oauth.Transport,
+    endpoints: Endpoints,
+) KeysError![]const platform.SigningKey {
+    var response = try transport.send(gpa, .{
+        .method = .GET,
+        .url = endpoints.bundle_keys,
+        .headers = &.{.{ .name = "Accept", .value = "application/json" }},
+    });
+    defer response.deinit(gpa);
+    if (!response.isSuccess()) return error.KeysRefused;
+
+    const KeyList = struct { keys: []const platform.SigningKey = &.{} };
+    // Every string is copied into the arena, because the body it was read
+    // from is freed on the way out of this function.
+    const list = std.json.parseFromSliceLeaky(KeyList, arena, response.body, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.MalformedResponse,
+    };
+    if (list.keys.len > max_keys) return error.TooManyKeys;
+    return list.keys;
+}
+
+pub const BundleError = oauth.SendError || error{ BundleRefused, LoginIsDead, NoSignature };
+
+/// What the platform holds for an org.
+pub const Fetched = union(enum) {
+    /// The org has no policy, so nothing on this machine changes.
+    none,
+    signed: Signed,
+
+    pub const Signed = struct {
+        /// The bundle text, as the signature covers it.
+        body: [:0]const u8,
+        /// The `chock-signature` header, which names the key and carries the
+        /// signature.
+        signature: []const u8,
+    };
+};
+
+/// Asks the platform for the org policy bundle of the login this token holds.
+///
+/// Nothing here reads the body. The caller checks the signature, the issuer
+/// and the date first, because a body that arrived over https is still only
+/// what some server said.
+pub fn fetchBundle(
+    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    transport: oauth.Transport,
+    endpoints: Endpoints,
+    access_token: []const u8,
+) BundleError!Fetched {
+    const authorization = try std.fmt.allocPrint(gpa, "Bearer {s}", .{access_token});
+    defer {
+        std.crypto.secureZero(u8, authorization);
+        gpa.free(authorization);
+    }
+
+    var response = try transport.send(gpa, .{
+        .method = .GET,
+        .url = endpoints.bundle,
+        .headers = &.{
+            .{ .name = "Accept", .value = "text/plain" },
+            .{ .name = "Authorization", .value = authorization },
+        },
+    });
+    defer response.deinit(gpa);
+
+    if (response.status == 204) return .none;
+    if (response.status == 401) return error.LoginIsDead;
+    if (!response.isSuccess()) return error.BundleRefused;
+
+    const signature = response.header("chock-signature") orelse return error.NoSignature;
+    return .{ .signed = .{
+        .body = try arena.dupeSentinel(u8, response.body, 0),
+        .signature = try arena.dupe(u8, signature),
+    } };
+}
+
 /// A bearer token to send, and how long it has left.
 pub const Access = struct {
     gpa: std.mem.Allocator,
@@ -378,6 +492,8 @@ test "every endpoint sits under the api path of the url that was given" {
     try testing.expectEqualStrings("https://platform.example/api/v1/enroll", endpoints.enroll);
     try testing.expectEqualStrings("https://platform.example/api/v1/self", endpoints.self);
     try testing.expectEqualStrings("https://platform.example/api/v1/revoke", endpoints.revoke);
+    try testing.expectEqualStrings("https://platform.example/api/v1/bundle", endpoints.bundle);
+    try testing.expectEqualStrings("https://platform.example/api/v1/bundle-keys", endpoints.bundle_keys);
 }
 
 test "a url that is not plain https is refused" {
@@ -698,4 +814,175 @@ test "a token the platform does not know is already gone, and another refusal is
         "chock_at_one",
         "chock_rt_one",
     ));
+}
+
+test "the key list is fetched with no token, and a long list is refused" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const endpoints = try endpointsFor(arena.allocator(), "https://platform.example");
+
+    var fake = oauth.testing.FakeTransport.init(testing.allocator, &.{.{
+        .body =
+        \\{"keys":[{"id":"org-2026-01","public_key":"AAAA"},{"id":"org-2026-02","public_key":"BBBB"}]}
+        ,
+    }});
+    defer fake.deinit();
+
+    const keys = try fetchKeys(arena.allocator(), testing.allocator, fake.transport(), endpoints);
+    try testing.expectEqual(@as(usize, 2), keys.len);
+    try testing.expectEqualStrings("org-2026-01", keys[0].id);
+    try testing.expectEqualStrings("BBBB", keys[1].public_key);
+    try testing.expectEqualStrings("https://platform.example/api/v1/bundle-keys", fake.sent.items[0].url);
+    try testing.expectEqual(@as(?[]const u8, null), fake.sent.items[0].header("authorization"));
+
+    var many: std.ArrayList(u8) = .empty;
+    defer many.deinit(testing.allocator);
+    try many.appendSlice(testing.allocator, "{\"keys\":[");
+    for (0..max_keys + 1) |index| {
+        if (index != 0) try many.append(testing.allocator, ',');
+        try many.print(testing.allocator, "{{\"id\":\"k{d}\",\"public_key\":\"AAAA\"}}", .{index});
+    }
+    try many.appendSlice(testing.allocator, "]}");
+
+    var long = oauth.testing.FakeTransport.init(testing.allocator, &.{.{ .body = many.items }});
+    defer long.deinit();
+    try testing.expectError(error.TooManyKeys, fetchKeys(
+        arena.allocator(),
+        testing.allocator,
+        long.transport(),
+        endpoints,
+    ));
+}
+
+test "a key list the platform will not serve is a refusal, not an empty list" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const endpoints = try endpointsFor(arena.allocator(), "https://platform.example");
+
+    var fake = oauth.testing.FakeTransport.init(testing.allocator, &.{.{ .status = 500, .body = "no" }});
+    defer fake.deinit();
+    try testing.expectError(error.KeysRefused, fetchKeys(
+        arena.allocator(),
+        testing.allocator,
+        fake.transport(),
+        endpoints,
+    ));
+
+    var junk = oauth.testing.FakeTransport.init(testing.allocator, &.{.{ .body = "not json" }});
+    defer junk.deinit();
+    try testing.expectError(error.MalformedResponse, fetchKeys(
+        arena.allocator(),
+        testing.allocator,
+        junk.transport(),
+        endpoints,
+    ));
+}
+
+test "a bundle comes back with the signature header, and 204 means the org has no policy" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const endpoints = try endpointsFor(arena.allocator(), "https://platform.example");
+
+    var fake = oauth.testing.FakeTransport.init(testing.allocator, &.{.{
+        .head = "chock-signature: org-2026-01:AAAA\r\nContent-Type: text/plain\r\n",
+        .body = ".{ .subject = \"ross\" }",
+    }});
+    defer fake.deinit();
+
+    const answer = try fetchBundle(
+        arena.allocator(),
+        testing.allocator,
+        fake.transport(),
+        endpoints,
+        "chock_at_one",
+    );
+    try testing.expectEqualStrings(".{ .subject = \"ross\" }", answer.signed.body);
+    try testing.expectEqualStrings("org-2026-01:AAAA", answer.signed.signature);
+    try testing.expectEqualStrings("https://platform.example/api/v1/bundle", fake.sent.items[0].url);
+    try testing.expectEqualStrings("Bearer chock_at_one", fake.sent.items[0].header("authorization").?);
+
+    var empty = oauth.testing.FakeTransport.init(testing.allocator, &.{.{ .status = 204, .body = "" }});
+    defer empty.deinit();
+    const nothing = try fetchBundle(
+        arena.allocator(),
+        testing.allocator,
+        empty.transport(),
+        endpoints,
+        "chock_at_one",
+    );
+    try testing.expectEqual(Fetched.none, nothing);
+}
+
+test "a bundle with no signature is refused, and a dead login says so" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const endpoints = try endpointsFor(arena.allocator(), "https://platform.example");
+
+    var bare = oauth.testing.FakeTransport.init(testing.allocator, &.{.{ .body = ".{}" }});
+    defer bare.deinit();
+    try testing.expectError(error.NoSignature, fetchBundle(
+        arena.allocator(),
+        testing.allocator,
+        bare.transport(),
+        endpoints,
+        "chock_at_one",
+    ));
+
+    var dead = oauth.testing.FakeTransport.init(testing.allocator, &.{.{
+        .status = 401,
+        .body = "{\"error\":\"invalid_token\"}",
+    }});
+    defer dead.deinit();
+    try testing.expectError(error.LoginIsDead, fetchBundle(
+        arena.allocator(),
+        testing.allocator,
+        dead.transport(),
+        endpoints,
+        "chock_at_one",
+    ));
+
+    var broken = oauth.testing.FakeTransport.init(testing.allocator, &.{.{ .status = 503, .body = "" }});
+    defer broken.deinit();
+    try testing.expectError(error.BundleRefused, fetchBundle(
+        arena.allocator(),
+        testing.allocator,
+        broken.transport(),
+        endpoints,
+        "chock_at_one",
+    ));
+}
+
+test "the url folds to the form the platform names itself by" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+
+    // A host name is case insensitive, and 443 is what https means, so every
+    // one of these is the same platform and must sign the same issuer.
+    for ([_][]const u8{
+        "https://platform.example",
+        "https://platform.example/",
+        "https://platform.example//",
+        "https://PLATFORM.Example",
+        "https://platform.example:443",
+        "https://PLATFORM.example:443/",
+    }) |typed| {
+        const endpoints = try endpointsFor(gpa, typed);
+        try testing.expectEqualStrings("https://platform.example", endpoints.base);
+        try testing.expectEqualStrings("https://platform.example/api/v1/bundle", endpoints.bundle);
+    }
+
+    // A port that is not the https default is part of the platform's own name.
+    const other = try endpointsFor(gpa, "https://platform.example:8443");
+    try testing.expectEqualStrings("https://platform.example:8443", other.base);
+    try testing.expectEqualStrings("https://platform.example:8443/api/v1/self", other.self);
+}
+
+test "a url with a path is refused, because it is not the platform's own name" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    try testing.expectError(error.UrlNotSafe, endpointsFor(gpa, "https://platform.example/chock"));
+    try testing.expectError(error.UrlNotSafe, endpointsFor(gpa, "https://platform.example/chock/"));
+    try testing.expectError(error.UrlNotSafe, endpointsFor(gpa, "https://platform.example/api/v1"));
 }

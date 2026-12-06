@@ -10,11 +10,17 @@ A Chock platform holds the configuration and the policy of an organization.
 A login on this machine gets a credential that covers one organization, and
 nothing else on the platform.
 
-The url must be `https`, and it must carry no user name, no query and no
-fragment. A `file://` path is refused, because a platform answers requests and
-a file does not. Chock follows no redirect to any of the platform's endpoints,
-so the api must answer on the url you give. Every endpoint sits at a fixed path
-under `/api/v1`, and Chock reads no discovery document.
+The url must be `https`, and it must carry no path, no user name, no query and
+no fragment. A `file://` path is refused, because a platform answers requests
+and a file does not. Chock follows no redirect to any of the platform's
+endpoints, so the api must answer on the url you give. Every endpoint sits at a
+fixed path under `/api/v1`, and Chock reads no discovery document.
+
+Give the platform its own name, the one it publishes. Chock lower cases the
+host and drops a `:443`, because those name the same place, and it keeps any
+other port. A path is refused rather than rewritten. The reason is the org
+policy: the platform puts its own name inside what it signs, and Chock compares
+the two byte for byte.
 
 ## A person approves the login
 
@@ -105,6 +111,45 @@ first use that the platform refuses is what drops it.
 
 A credentials store that cannot delete, such as SecretSpec, keeps the revoked
 value. Chock names it and says to remove it where the store declares it.
+
+## The organization's policy
+
+An organization can give its machines a policy bundle, which is a ceiling: a
+project's own `chock.zon` may narrow it and may not widen it. The platform
+signs the bundle, and Chock installs it only when the signature holds.
+
+`chock login --platform` reads the keys the platform signs with and keeps them
+beside the login. The list is public and carries no token.
+
+Each `chock run` with a platform login asks the platform for the bundle of that
+organization, and then checks four things before it writes anything:
+
+- the signature, against a key the platform published
+- the issuer, which must be the organization this machine logged in to
+- the date, which must not be older than the installed copy's
+- the text, which must parse as a bundle this build reads
+
+A bundle that passes is written to `org-policy.zon` in the Chock data
+directory, with the signature beside it in `org-policy.zon.sig`. An
+organization with no policy yet answers that it has none, and nothing on the
+machine changes.
+
+A bundle names the key that signed it. When that key is one this machine has
+never seen, Chock reads the published list again, once, and stores it. A key
+nobody publishes is refused.
+
+When any check fails, or the platform cannot be reached, Chock says so and the
+copy already installed keeps binding the session, whatever its date says.
+Dropping a bundle is the one change that could only widen what a session may
+do. With nothing installed, the session says so and runs under no org policy.
+
+A subagent reads the installed copy, the same file its parent read, and fetches
+nothing of its own. `--org-bundle <path>` names a file for one session and
+fetches nothing either.
+
+A machine logged in to two organizations fetches no bundle at all, because one
+installation holds one policy. Log out of the organizations the machine does
+not take its policy from.
 
 ## A private certificate authority
 

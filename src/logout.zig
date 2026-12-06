@@ -94,8 +94,8 @@ fn platformLogout(
         error.UrlNotSafe => {
             tty.print(
                 .err,
-                "chock logout: a platform url must be https, and carry no user name, query or " ++
-                    "fragment.\n",
+                "chock logout: a platform url must be https, and carry no path, user name, query " ++
+                    "or fragment.\n",
                 .{},
             );
             return Exit.usage.code();

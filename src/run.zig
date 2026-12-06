@@ -26,6 +26,7 @@ const approval = @import("approval.zig");
 const ast_engine = @import("ast_engine.zig");
 const clock = @import("clock.zig");
 const directory_help = @import("directory_help.zig");
+const org_bundle_fetch = @import("org_bundle.zig");
 const sessions_cmd = @import("sessions.zig");
 const trust = @import("trust.zig");
 const tty = @import("tty.zig");
@@ -1361,8 +1362,6 @@ fn start(
         error.OutOfMemory => return error.OutOfMemory,
     };
 
-    const org_bundle = try loadOrgBundle(arena, io, data_dir, options);
-
     const stack_id = try chooseSessionId(arena, io, env, project_root, options);
     const id = try arena.dupe(u8, &stack_id);
 
@@ -1474,6 +1473,15 @@ fn start(
         .env = env,
     };
     const store = chock_auth.store.Store{ .data_dir = data_dir, .secrets = driver.secrets() };
+
+    // The org's own policy is read after it is fetched, so a ceiling the
+    // organization moved binds this session rather than the next one. A
+    // subagent reads the installed copy, the same file its parent read, and a
+    // named file is the one the person asked for.
+    if (options.parent_chain.len == 0 and options.org_bundle == null) {
+        org_bundle_fetch.refresh(arena, gpa, io, env, driver.secrets(), data_dir);
+    }
+    const org_bundle = try loadOrgBundle(arena, io, data_dir, options);
 
     // OpenAI rotates the refresh token. Serialize the read, optional refresh,
     // and replacement so two sessions cannot both spend the same token.

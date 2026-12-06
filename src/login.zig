@@ -770,9 +770,11 @@ fn platformLogin(
         error.UrlNotSafe => {
             tty.print(
                 .err,
-                "chock login: a platform url must be https, and carry no user name, query or " ++
-                    "fragment. A token must not cross the network in the clear, so http is refused, " ++
-                    "and a platform answers requests, so a file path is not one.\n",
+                "chock login: a platform url must be https, and carry no path, user name, query " ++
+                    "or fragment. A token must not cross the network in the clear, so http is " ++
+                    "refused, and a platform answers requests, so a file path is not one. Give " ++
+                    "the platform its own name, as in https://chock.example.com, because that " ++
+                    "is the name it signs an org policy with.\n",
                 .{},
             );
             return Exit.usage.code();
@@ -863,6 +865,28 @@ fn platformLogin(
         reportStoreFault("the platform login could not be stored", &diag, err);
         return Exit.usage.code();
     };
+
+    // The keys the platform signs its org policy with are public, and they
+    // are read now so the first session asks for the policy alone. A platform
+    // that will not serve the list has not failed the login: the list is read
+    // again when a policy names a key this machine does not hold.
+    if (platform_api.fetchKeys(arena, gpa, transport, endpoints)) |keys| {
+        chock_auth.platform.recordKeys(gpa, io, data_dir, endpoints.base, keys, &diag) catch |err| {
+            tty.print(
+                .warn,
+                "chock login: the signing keys of {s} could not be stored ({t}). They are read " ++
+                    "again when an org policy names one.\n",
+                .{ endpoints.base, err },
+            );
+        };
+    } else |err| {
+        tty.print(
+            .warn,
+            "chock login: {s} would not serve the keys it signs an org policy with ({t}). They " ++
+                "are read again when an org policy names one.\n",
+            .{ endpoints.base, err },
+        );
+    }
 
     tty.print(
         .plain,
