@@ -876,6 +876,9 @@ const Started = struct {
     subagents: chock_policy.subagents.Limits,
     apply_mode: ApplyMode,
     identity: chock_policy.identity.Identity,
+    /// What this session signs its commits with, when the org policy is bound
+    /// and the platform issued this login a key.
+    signing: ?chock_broker.git_write.Signing,
     language_server: ?chock_core.lsp_driver.Settings,
     device_source: ?*chock_core.devices.HostSource,
     device_tree: ?chock_net.DeviceTree,
@@ -1483,6 +1486,14 @@ fn start(
     }
     const org_bundle = try loadOrgBundle(arena, io, data_dir, options);
 
+    // A commit of this session is signed only when the organization's policy
+    // is bound, which is what makes the signature mean anything: the key, the
+    // name and the address all come from the platform that issued that policy.
+    const signing = if (options.parent_chain.len == 0)
+        org_bundle_fetch.signing(arena, gpa, io, env, driver.secrets(), data_dir, org_bundle != null)
+    else
+        null;
+
     // OpenAI rotates the refresh token. Serialize the read, optional refresh,
     // and replacement so two sessions cannot both spend the same token.
     var openai_lock: ?chock_auth.lock.Held = null;
@@ -1808,7 +1819,10 @@ fn start(
         error.OutOfMemory => return error.OutOfMemory,
         error.Reported => return error.Reported,
     };
-    try workspace.useIdentity(arena, identity);
+    // A signed commit carries the name and address the platform issued, which
+    // is the only identity its signature verifies against.
+    const commit_identity = if (signing) |one| one.identity else identity;
+    try workspace.useIdentity(arena, commit_identity);
 
     var sandbox_config = workspace.sandboxConfig(arena, paths.root) catch |err| {
         tty.print(.err, "chock run: the sandbox could not be described: {s}\n", .{@errorName(err)});
@@ -2269,7 +2283,8 @@ fn start(
         .billing = billing,
         .subagents = subagent_limits,
         .apply_mode = apply_mode,
-        .identity = identity,
+        .identity = commit_identity,
+        .signing = if (signing) |one| one.material else null,
         .language_server = language_server,
         .device_source = device_source,
         .device_tree = if (device_source == null) null else device_wiring.device_tree,
@@ -7347,7 +7362,7 @@ fn carryCommit(
     },
 ) CarryOut {
     const started = params.started;
-    const ctx = chock_broker.actions.Context{ .env = params.env };
+    const ctx = chock_broker.actions.Context{ .env = params.env, .signing = started.signing };
     var describe_diag: ?chock_broker.Diagnostic = null;
     defer if (describe_diag) |*d| d.deinit(arena);
     const wanted = chosenLanding(gpa, io, started.apply_mode.mode, params.screen);
@@ -7361,6 +7376,7 @@ fn carryCommit(
         .copies = copies,
         .claimed_identity_in_message = started.apply_mode.claimed_identity_in_message,
         .identity = started.identity,
+        .signing = started.signing,
     }, &describe_diag) catch |err| {
         if (describe_diag) |*fault| {
             tty.print(

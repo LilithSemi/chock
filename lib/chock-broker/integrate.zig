@@ -164,6 +164,10 @@ pub fn planning(
         new_id: []const u8,
         claimed_identity_in_message: bool = false,
         identity: chock_policy.identity.Identity = .{},
+        /// Set when the session signs its commits. A landing commit is then
+        /// signed, and `identity` is the one the platform issued, which is the
+        /// only identity the signature verifies against.
+        signing: ?git_write.Signing = null,
     },
     diag: ?*?Diagnostic,
 ) Error!Plan {
@@ -192,6 +196,7 @@ pub fn planning(
             .ref = params.ref,
             .new_id = params.new_id,
             .claimed_identity_in_message = params.claimed_identity_in_message,
+            .signing = params.signing,
             .identity = params.identity,
         }, diag),
         .rebase => try replay(arena, io, .{
@@ -202,6 +207,7 @@ pub fn planning(
             .new_id = params.new_id,
             .claimed_identity_in_message = params.claimed_identity_in_message,
             .identity = params.identity,
+            .signing = params.signing,
         }, diag),
     };
 
@@ -509,6 +515,7 @@ fn mergeOrSquash(
         ref: []const u8,
         new_id: []const u8,
         claimed_identity_in_message: bool,
+        signing: ?git_write.Signing = null,
         identity: chock_policy.identity.Identity = .{},
     },
     diag: ?*?Diagnostic,
@@ -555,6 +562,7 @@ fn mergeOrSquash(
         .message = signed,
         .author = authorship.author,
         .committer = authorship.committer,
+        .signing = params.signing,
     }) catch |err| {
         var fault: ?ziggit.Diagnostic = null;
         return refused(arena, diag, "writing the landing commit", err, &fault);
@@ -702,6 +710,7 @@ fn replay(
         new_id: []const u8,
         claimed_identity_in_message: bool,
         identity: chock_policy.identity.Identity = .{},
+        signing: ?git_write.Signing = null,
     },
     diag: ?*?Diagnostic,
 ) Error!Made {
@@ -740,6 +749,7 @@ fn replay(
             .message = signed,
             .author = authorship.author,
             .committer = authorship.committer,
+            .signing = params.signing,
         }) catch |err| {
             var fault: ?ziggit.Diagnostic = null;
             return refused(arena, diag, "writing a replayed commit", err, &fault);

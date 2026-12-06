@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const chock_auth = @import("chock-auth");
+const chock_broker = @import("chock-broker");
 const chock_policy = @import("chock-policy");
 const oauth = @import("oauth-core");
 
@@ -42,7 +43,8 @@ const Error = platform_api.AccessError ||
     platform_api.KeysError ||
     org.LoadError ||
     org.SignatureError ||
-    error{ UnknownKeyId, WrongIssuer, BundleIsOlder, BundleNotInstallable };
+    platform_api.SignerError ||
+    error{ UnknownKeyId, WrongIssuer, BundleIsOlder, BundleNotInstallable, CommitKeyNotValid };
 
 /// Fetches the org policy bundle of the platform login this machine holds,
 /// checks it, and installs it.
@@ -258,6 +260,125 @@ fn warnAbout(err: Error, installed: bool) void {
     }
 }
 
+/// What a session signs its commits with, and who it signs as.
+pub const Signing = struct {
+    material: chock_broker.git_write.Signing,
+    /// The name and address every commit of this session carries, which is
+    /// the identity the signature verifies against.
+    identity: chock_policy.identity.Identity,
+};
+
+/// Resolves what this session signs its commits with.
+///
+/// Null is the ordinary answer, and never a failure: no platform login, no org
+/// policy bound, or no key registered all mean a session that commits
+/// unsigned. Every one of those says so once and lets the session run, because
+/// a signature is something a commit gains and nothing a session needs.
+pub fn signing(
+    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    secrets: chock_auth.store.Secrets,
+    data_dir: []const u8,
+    bound: bool,
+) ?Signing {
+    if (!bound) return null;
+
+    var zurl_transport: oauth.ZurlTransport = .init(io);
+    zurl_transport.ca = trust.fromEnv(env);
+    return signingWith(arena, gpa, io, zurl_transport.transport(), secrets, data_dir);
+}
+
+/// `signing` against a transport the caller owns.
+pub fn signingWith(
+    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    transport: oauth.Transport,
+    secrets: chock_auth.store.Secrets,
+    data_dir: []const u8,
+) ?Signing {
+    return resolveSigning(arena, gpa, io, transport, secrets, data_dir) catch |err| {
+        tty.print(
+            .warn,
+            "chock: this session's commits are not signed, because the platform would not say " ++
+                "who to sign as ({t}).\n",
+            .{err},
+        );
+        return null;
+    };
+}
+
+fn resolveSigning(
+    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    transport: oauth.Transport,
+    secrets: chock_auth.store.Secrets,
+    data_dir: []const u8,
+) Error!?Signing {
+    var logins = try platform.read(gpa, io, data_dir, null);
+    defer logins.deinit();
+    if (logins.entries().len != 1) return null;
+    const login = logins.entries()[0];
+
+    var held = try platform.loadCommitKey(gpa, io, secrets, login.org, null) orelse {
+        tty.print(
+            .warn,
+            "chock: this session's commits are not signed, because this machine holds no commit " ++
+                "signing key for {s}. Log in again there to make one.\n",
+            .{login.platform_url},
+        );
+        return null;
+    };
+    defer held.deinit();
+
+    const pair = try keyPairOf(held.value().secret_key);
+
+    const endpoints = try platform_api.endpointsFor(arena, login.platform_url);
+    var token = try platform_api.access(gpa, io, secrets, data_dir, transport, login.org, nowS(io), null, null);
+    defer token.deinit();
+
+    // The platform owns the name and the address, and they change when a
+    // person connects GitHub, so they are read every session and never built
+    // here.
+    const who = try platform_api.fetchSigner(arena, gpa, transport, endpoints, token.token) orelse {
+        tty.print(
+            .warn,
+            "chock: this session's commits are not signed, because {s} holds no signing key for " ++
+                "this login. Log in again there to register one.\n",
+            .{login.platform_url},
+        );
+        return null;
+    };
+
+    const name = try arena.dupe(u8, who.name);
+    const email = try arena.dupe(u8, who.email);
+    return .{
+        .material = .{ .pair = pair, .name = name, .email = email },
+        .identity = .{ .name = name, .email = email },
+    };
+}
+
+/// Rebuilds the key pair from the stored secret bytes.
+fn keyPairOf(secret_base64: []const u8) Error!std.crypto.sign.Ed25519.KeyPair {
+    const Ed = std.crypto.sign.Ed25519;
+    var bytes: [Ed.SecretKey.encoded_length]u8 = undefined;
+    defer std.crypto.secureZero(u8, &bytes);
+
+    const decoder = std.base64.standard.Decoder;
+    const size = decoder.calcSizeForSlice(secret_base64) catch return error.CommitKeyNotValid;
+    if (size != bytes.len) return error.CommitKeyNotValid;
+    decoder.decode(&bytes, secret_base64) catch return error.CommitKeyNotValid;
+
+    const secret = Ed.SecretKey.fromBytes(bytes) catch return error.CommitKeyNotValid;
+    return Ed.KeyPair.fromSecretKey(secret) catch return error.CommitKeyNotValid;
+}
+
+fn nowS(io: std.Io) i64 {
+    return @divTrunc(std.Io.Timestamp.now(io, .real).toMilliseconds(), 1000);
+}
 const testing = std.testing;
 
 const Ed25519 = std.crypto.sign.Ed25519;
@@ -265,10 +386,13 @@ const Ed25519 = std.crypto.sign.Ed25519;
 const an_org = "0b7c1f2e-3a4d-4b5c-8d9e-0f1a2b3c4d5e";
 const a_platform = "https://platform.example";
 
-/// One secret, held in memory, so these tests need no keychain and no file.
+/// A few secrets held in memory, so these tests need no keychain and no file.
+/// A login and its commit key are two names, so one slot would have the second
+/// write erase the first.
 const MemorySecrets = struct {
-    name: []const u8 = "",
-    value: []const u8 = "",
+    entries: std.ArrayList(Entry) = .empty,
+
+    const Entry = struct { name: []const u8, value: []const u8 };
 
     fn getFn(
         ptr: *anyopaque,
@@ -280,8 +404,10 @@ const MemorySecrets = struct {
         _ = io;
         _ = diag;
         const self: *MemorySecrets = @ptrCast(@alignCast(ptr));
-        if (!std.mem.eql(u8, self.name, name)) return null;
-        return try gpa.dupe(u8, self.value);
+        for (self.entries.items) |entry| {
+            if (std.mem.eql(u8, entry.name, name)) return try gpa.dupe(u8, entry.value);
+        }
+        return null;
     }
 
     fn putFn(
@@ -295,9 +421,16 @@ const MemorySecrets = struct {
         _ = io;
         _ = diag;
         const self: *MemorySecrets = @ptrCast(@alignCast(ptr));
-        self.deinit(gpa);
-        self.name = try gpa.dupe(u8, name);
-        self.value = try gpa.dupe(u8, value);
+        for (self.entries.items) |*entry| {
+            if (!std.mem.eql(u8, entry.name, name)) continue;
+            gpa.free(entry.value);
+            entry.value = try gpa.dupe(u8, value);
+            return;
+        }
+        try self.entries.append(gpa, .{
+            .name = try gpa.dupe(u8, name),
+            .value = try gpa.dupe(u8, value),
+        });
     }
 
     const vtable = chock_auth.store.Secrets.VTable{ .get = getFn, .put = putFn };
@@ -307,10 +440,12 @@ const MemorySecrets = struct {
     }
 
     fn deinit(self: *MemorySecrets, gpa: std.mem.Allocator) void {
-        gpa.free(self.name);
-        gpa.free(self.value);
-        self.name = "";
-        self.value = "";
+        for (self.entries.items) |entry| {
+            gpa.free(entry.name);
+            gpa.free(entry.value);
+        }
+        self.entries.deinit(gpa);
+        self.* = .{};
     }
 };
 
@@ -881,4 +1016,231 @@ test "an empty published key list refuses a bundle rather than trusting it" {
     try testing.expectEqual(Outcome.failed, refreshWith(arena, gpa, io, fake.transport(), secrets, data_dir));
     try testing.expect(std.mem.indexOf(u8, said.err(), "does not publish") != null);
     try testing.expectError(error.FileNotFound, installedText(gpa, io, data_dir, org.file_name));
+}
+
+/// A login, an org policy bound, and a key, which is the one state that signs.
+fn aSigningSetUp(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    secrets: chock_auth.store.Secrets,
+    data_dir: []const u8,
+    arena: std.mem.Allocator,
+) !std.crypto.sign.Ed25519.KeyPair {
+    try aLogin(gpa, io, secrets, data_dir);
+    const pair = try Ed25519.KeyPair.generateDeterministic(@splat(21));
+
+    const line = try chock_broker.sshsig.publicKeyLine(gpa, pair.public_key);
+    defer gpa.free(line);
+    var secret: [Ed25519.SecretKey.encoded_length]u8 = pair.secret_key.toBytes();
+    const encoder = std.base64.standard.Encoder;
+    const encoded = try arena.alloc(u8, encoder.calcSize(secret.len));
+    _ = encoder.encode(encoded, &secret);
+
+    try platform.saveCommitKey(gpa, io, secrets, an_org, .{
+        .secret_key = encoded,
+        .public_key = line,
+    }, null);
+    return pair;
+}
+
+const a_signer = "{\"name\":\"Ross\",\"email\":\"0b7c1f2e-3a4d-4b5c-8d9e-0f1a2b3c4d5e@platform.example\"}";
+
+test "a bound policy, a key and a signer give the material a commit is signed with" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var said: tty.Capture = undefined;
+    said.start(io, gpa);
+    defer said.stop(io);
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const data_dir = try dirOf(&buffer, tmp.dir);
+
+    var memory: MemorySecrets = .{};
+    defer memory.deinit(gpa);
+    const secrets = memory.secrets();
+    const pair = try aSigningSetUp(gpa, io, secrets, data_dir, arena);
+
+    var fake = oauth.testing.FakeTransport.init(gpa, &.{.{ .body = a_signer }});
+    defer fake.deinit();
+
+    const resolved = signingWith(arena, gpa, io, fake.transport(), secrets, data_dir).?;
+    try testing.expectEqualStrings("Ross", resolved.material.name);
+    try testing.expectEqualStrings(
+        "0b7c1f2e-3a4d-4b5c-8d9e-0f1a2b3c4d5e@platform.example",
+        resolved.material.email,
+    );
+    // The identity a commit carries is the same pair, so the signer and the
+    // committer cannot drift apart.
+    try testing.expectEqualStrings(resolved.material.name, resolved.identity.name);
+    try testing.expectEqualStrings(resolved.material.email, resolved.identity.email);
+
+    // The key that came back is the stored one, which is what the platform
+    // registered.
+    try testing.expectEqualSlices(
+        u8,
+        &pair.public_key.toBytes(),
+        &resolved.material.pair.public_key.toBytes(),
+    );
+    try testing.expectEqualStrings("", said.err());
+}
+
+test "an unbound policy signs nothing and asks the platform nothing" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var said: tty.Capture = undefined;
+    said.start(io, gpa);
+    defer said.stop(io);
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const data_dir = try dirOf(&buffer, tmp.dir);
+
+    var memory: MemorySecrets = .{};
+    defer memory.deinit(gpa);
+    const secrets = memory.secrets();
+    _ = try aSigningSetUp(gpa, io, secrets, data_dir, arena);
+
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try testing.expectEqual(
+        @as(?Signing, null),
+        signing(arena, gpa, io, &env, secrets, data_dir, false),
+    );
+    try testing.expectEqualStrings("", said.err());
+}
+
+test "no key on this machine says so once and lets the session run" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var said: tty.Capture = undefined;
+    said.start(io, gpa);
+    defer said.stop(io);
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const data_dir = try dirOf(&buffer, tmp.dir);
+
+    var memory: MemorySecrets = .{};
+    defer memory.deinit(gpa);
+    const secrets = memory.secrets();
+    try aLogin(gpa, io, secrets, data_dir);
+
+    var quiet = oauth.testing.FakeTransport.init(gpa, &.{});
+    defer quiet.deinit();
+    try testing.expectEqual(
+        @as(?Signing, null),
+        signingWith(arena, gpa, io, quiet.transport(), secrets, data_dir),
+    );
+    try testing.expectEqual(@as(usize, 0), quiet.sent.items.len);
+    try testing.expect(std.mem.indexOf(u8, said.err(), "holds no commit signing key") != null);
+}
+
+test "a platform with no key registered for this login says so once" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var said: tty.Capture = undefined;
+    said.start(io, gpa);
+    defer said.stop(io);
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const data_dir = try dirOf(&buffer, tmp.dir);
+
+    var memory: MemorySecrets = .{};
+    defer memory.deinit(gpa);
+    const secrets = memory.secrets();
+    _ = try aSigningSetUp(gpa, io, secrets, data_dir, arena);
+
+    var none = oauth.testing.FakeTransport.init(gpa, &.{.{ .status = 404, .body = "{}" }});
+    defer none.deinit();
+    try testing.expectEqual(
+        @as(?Signing, null),
+        signingWith(arena, gpa, io, none.transport(), secrets, data_dir),
+    );
+    try testing.expect(std.mem.indexOf(u8, said.err(), "holds no signing key for this login") != null);
+}
+
+test "a platform that will not answer says so once and signs nothing" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var said: tty.Capture = undefined;
+    said.start(io, gpa);
+    defer said.stop(io);
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const data_dir = try dirOf(&buffer, tmp.dir);
+
+    var memory: MemorySecrets = .{};
+    defer memory.deinit(gpa);
+    const secrets = memory.secrets();
+    _ = try aSigningSetUp(gpa, io, secrets, data_dir, arena);
+
+    var broken = oauth.testing.FakeTransport.init(gpa, &.{.{ .status = 503, .body = "" }});
+    defer broken.deinit();
+    try testing.expectEqual(
+        @as(?Signing, null),
+        signingWith(arena, gpa, io, broken.transport(), secrets, data_dir),
+    );
+    try testing.expect(std.mem.indexOf(u8, said.err(), "would not say who to sign as") != null);
+}
+
+test "a stored key that is not a key is reported and signs nothing" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var said: tty.Capture = undefined;
+    said.start(io, gpa);
+    defer said.stop(io);
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const data_dir = try dirOf(&buffer, tmp.dir);
+
+    var memory: MemorySecrets = .{};
+    defer memory.deinit(gpa);
+    const secrets = memory.secrets();
+    try aLogin(gpa, io, secrets, data_dir);
+    try platform.saveCommitKey(gpa, io, secrets, an_org, .{
+        .secret_key = "AAAA",
+        .public_key = "ssh-ed25519 AAAA",
+    }, null);
+
+    var quiet = oauth.testing.FakeTransport.init(gpa, &.{});
+    defer quiet.deinit();
+    try testing.expectEqual(
+        @as(?Signing, null),
+        signingWith(arena, gpa, io, quiet.transport(), secrets, data_dir),
+    );
+    try testing.expect(std.mem.indexOf(u8, said.err(), "CommitKeyNotValid") != null);
 }

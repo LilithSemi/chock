@@ -151,6 +151,59 @@ A machine logged in to two organizations fetches no bundle at all, because one
 installation holds one policy. Log out of the organizations the machine does
 not take its policy from.
 
+## Signed commits
+
+A session whose organization's policy is bound signs every commit it makes.
+Chock writes the commit object itself, so it signs the bytes where it builds
+them: no `ssh-keygen` runs, no agent socket exists, and the private key is
+never written anywhere.
+
+`chock login --platform` makes an Ed25519 key, keeps it with the login in the
+credentials store, and registers the public half with the platform. The
+platform answers with the name and address this login signs as. A platform that
+will not take the key does not fail the login: everything else works and
+commits are left unsigned.
+
+Each `chock run` asks the platform who this login signs as, because the address
+changes once a person connects GitHub on the dashboard. Chock never builds that
+name or address itself. A signed commit carries them as its author and its
+committer, which is the only identity its signature verifies against.
+
+Chock leaves commits unsigned, says so once and runs on, when any of these is
+true:
+
+- the organization gave no policy, or the installed policy is not bound
+- this machine holds no key for the login
+- the platform has no key registered for the login
+- the platform cannot be reached or will not answer
+
+A login that already registered a different key is refused with a 409, and
+chock stores nothing. The private half of that other key is on another machine,
+so a key stored here would sign commits nobody could verify. Log in again on
+this machine to get a key it can use.
+
+### Verifying a signature
+
+Signatures use the `git` namespace, so `git verify-commit` reads them with an
+`allowed_signers` file:
+
+```
+git config gpg.format ssh
+git config gpg.ssh.allowedSignersFile /path/to/allowed_signers
+git verify-commit HEAD
+```
+
+`GET <platform>/api/v1/allowed-signers` with a login's token serves that file,
+with each key's current commit address first.
+
+A good signature from git is not the whole check. `git verify-commit` accepts
+any key in the file, and never compares the signer with the committer, so one
+member of an organization can sign a commit that names another as its
+committer. A verifier must also check that the signer, which
+`git log --format=%GS` prints, is the commit's committer address.
+
+A subagent signs nothing of its own. It commits through its parent's session.
+
 ## A private certificate authority
 
 Set `SSL_CERT_FILE` to a PEM file to verify the platform against your own

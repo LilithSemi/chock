@@ -170,6 +170,7 @@ pub const WorkspaceApply = struct {
             copies: []const []const u8 = &.{},
             claimed_identity_in_message: bool = false,
             identity: chock_policy.identity.Identity = .{},
+            signing: ?git_write.Signing = null,
         },
         diag: ?*?Diagnostic,
     ) DescribeError!WorkspaceApply {
@@ -196,6 +197,7 @@ pub const WorkspaceApply = struct {
             .new_id = params.new_id,
             .claimed_identity_in_message = params.claimed_identity_in_message,
             .identity = params.identity,
+            .signing = params.signing,
         }, diag);
 
         const objects = try looseObjects(arena, io, params.scratch_object_store, diag);
@@ -793,6 +795,10 @@ pub const Context = struct {
     /// authenticated push then ends in a refusal that says so.
     credentials: ?ziggit.CredentialCallback = null,
     credentials_ctx: ?*anyopaque = null,
+    /// What a commit is signed with, when the organization's policy is bound
+    /// and the platform issued this login a key. Null leaves a commit
+    /// unsigned, which is what every session without a platform login does.
+    signing: ?git_write.Signing = null,
 };
 
 pub const Ask = struct {
@@ -923,7 +929,6 @@ fn performGitCommit(
     a: GitCommit,
     diag: ?*?Diagnostic,
 ) PerformError!Result {
-    _ = ctx;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -936,6 +941,7 @@ fn performGitCommit(
         .paths = a.paths,
         .message = a.message,
         .when = seconds,
+        .signing = ctx.signing,
     }) catch |err| return refusedAct(gpa, diag, whyNoCommit(err), err);
 
     return .{ .git_commit = .{ .commit_id = try std.fmt.allocPrint(gpa, "{f}", .{id}) } };
