@@ -23,6 +23,7 @@ pub const Endpoints = struct {
     revoke: []const u8,
     bundle: []const u8,
     bundle_keys: []const u8,
+    signing_key: []const u8,
 
     pub fn call(
         self: Endpoints,
@@ -74,6 +75,7 @@ pub fn endpointsFor(arena: std.mem.Allocator, platform_url: []const u8) UrlError
         .revoke = try std.mem.concat(arena, u8, &.{ api, "/revoke" }),
         .bundle = try std.mem.concat(arena, u8, &.{ api, "/bundle" }),
         .bundle_keys = try std.mem.concat(arena, u8, &.{ api, "/bundle-keys" }),
+        .signing_key = try std.mem.concat(arena, u8, &.{ api, "/signing-key" }),
     };
 }
 
@@ -335,6 +337,134 @@ pub fn fetchBundle(
     } };
 }
 
+/// Who a login signs commits as. The platform owns both fields, so chock sends
+/// them to git as given and builds neither.
+pub const Signer = struct {
+    name: []const u8,
+    email: []const u8,
+};
+
+pub const RegisterError = oauth.SendError || error{
+    /// This login already registered a different key, so a new key needs a
+    /// new login. The platform's own words come back with it.
+    KeyAlreadyRegistered,
+    /// The credential died between the request and the insert.
+    LoginIsDead,
+    KeyRefused,
+    MalformedResponse,
+};
+
+/// What a register answered, and the words to show for a refusal.
+pub const Registered = struct {
+    signer: ?Signer = null,
+    /// The platform's `message` field, when it sent one. It names what a
+    /// person has to do, which chock cannot work out on its own.
+    message: []const u8 = "",
+};
+
+/// Registers the public half of a login's commit key.
+///
+/// The same key twice is not a fault: the platform answers 200 and the same
+/// signer, so a login that runs again is quiet. A different key for the same
+/// login is refused, and the key already stored stays the one to use.
+pub fn registerCommitKey(
+    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    transport: oauth.Transport,
+    endpoints: Endpoints,
+    access_token: []const u8,
+    public_key: []const u8,
+) RegisterError!Registered {
+    const authorization = try std.fmt.allocPrint(gpa, "Bearer {s}", .{access_token});
+    defer {
+        std.crypto.secureZero(u8, authorization);
+        gpa.free(authorization);
+    }
+
+    const body = try oauth.url.formBody(gpa, &.{&.{.{ .name = "public_key", .value = public_key }}});
+    defer gpa.free(body);
+
+    var response = try transport.send(gpa, .{
+        .method = .POST,
+        .url = endpoints.signing_key,
+        .headers = &.{
+            .{ .name = "Accept", .value = "application/json" },
+            .{ .name = "Authorization", .value = authorization },
+        },
+        .content_type = "application/x-www-form-urlencoded",
+        .body = body,
+    });
+    defer response.deinit(gpa);
+
+    if (response.status == 401) return error.LoginIsDead;
+    if (response.status == 409) {
+        return .{ .message = messageIn(arena, response.body) };
+    }
+    if (!response.isSuccess()) return error.KeyRefused;
+
+    return .{ .signer = try signerIn(arena, response.body) };
+}
+
+pub const SignerError = oauth.SendError || error{ LoginIsDead, SignerRefused, MalformedResponse };
+
+/// Who the platform says this login signs as, or null when it registered no
+/// key.
+///
+/// Asked at every session start, because a person's address changes once they
+/// connect GitHub on the dashboard, and the platform is the only place that
+/// knows which address a commit must carry.
+pub fn fetchSigner(
+    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    transport: oauth.Transport,
+    endpoints: Endpoints,
+    access_token: []const u8,
+) SignerError!?Signer {
+    const authorization = try std.fmt.allocPrint(gpa, "Bearer {s}", .{access_token});
+    defer {
+        std.crypto.secureZero(u8, authorization);
+        gpa.free(authorization);
+    }
+
+    var response = try transport.send(gpa, .{
+        .method = .GET,
+        .url = endpoints.signing_key,
+        .headers = &.{
+            .{ .name = "Accept", .value = "application/json" },
+            .{ .name = "Authorization", .value = authorization },
+        },
+    });
+    defer response.deinit(gpa);
+
+    if (response.status == 404) return null;
+    if (response.status == 401) return error.LoginIsDead;
+    if (!response.isSuccess()) return error.SignerRefused;
+    return try signerIn(arena, response.body);
+}
+
+fn signerIn(arena: std.mem.Allocator, body: []const u8) error{ OutOfMemory, MalformedResponse }!Signer {
+    const read = std.json.parseFromSliceLeaky(Signer, arena, body, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.MalformedResponse,
+    };
+    if (read.name.len == 0 or read.email.len == 0) return error.MalformedResponse;
+    return read;
+}
+
+/// The `message` field of a refusal, or nothing when the body has none. A
+/// refusal is still a refusal without it, so a missing field is not a fault.
+fn messageIn(arena: std.mem.Allocator, body: []const u8) []const u8 {
+    const Refusal = struct { message: []const u8 = "" };
+    const read = std.json.parseFromSliceLeaky(Refusal, arena, body, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    }) catch return "";
+    return read.message;
+}
+
 /// A bearer token to send, and how long it has left.
 pub const Access = struct {
     gpa: std.mem.Allocator,
@@ -494,6 +624,7 @@ test "every endpoint sits under the api path of the url that was given" {
     try testing.expectEqualStrings("https://platform.example/api/v1/revoke", endpoints.revoke);
     try testing.expectEqualStrings("https://platform.example/api/v1/bundle", endpoints.bundle);
     try testing.expectEqualStrings("https://platform.example/api/v1/bundle-keys", endpoints.bundle_keys);
+    try testing.expectEqualStrings("https://platform.example/api/v1/signing-key", endpoints.signing_key);
 }
 
 test "a url that is not plain https is refused" {
@@ -985,4 +1116,184 @@ test "a url with a path is refused, because it is not the platform's own name" {
     try testing.expectError(error.UrlNotSafe, endpointsFor(gpa, "https://platform.example/chock"));
     try testing.expectError(error.UrlNotSafe, endpointsFor(gpa, "https://platform.example/chock/"));
     try testing.expectError(error.UrlNotSafe, endpointsFor(gpa, "https://platform.example/api/v1"));
+}
+
+test "a register sends the public key as a form and reads back who signs" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const endpoints = try endpointsFor(arena.allocator(), "https://platform.example");
+
+    var fake = oauth.testing.FakeTransport.init(testing.allocator, &.{.{
+        .status = 201,
+        .body =
+        \\{"name":"Ross","email":"0b7c1f2e-3a4d-4b5c-8d9e-0f1a2b3c4d5e@platform.example"}
+        ,
+    }});
+    defer fake.deinit();
+
+    const answer = try registerCommitKey(
+        arena.allocator(),
+        testing.allocator,
+        fake.transport(),
+        endpoints,
+        "chock_at_one",
+        "ssh-ed25519 AAAA+BBB/CCC=",
+    );
+    try testing.expectEqualStrings("Ross", answer.signer.?.name);
+    try testing.expectEqualStrings(
+        "0b7c1f2e-3a4d-4b5c-8d9e-0f1a2b3c4d5e@platform.example",
+        answer.signer.?.email,
+    );
+    try testing.expectEqualStrings("https://platform.example/api/v1/signing-key", fake.sent.items[0].url);
+    try testing.expectEqual(std.http.Method.POST, fake.sent.items[0].method);
+    try testing.expectEqualStrings("Bearer chock_at_one", fake.sent.items[0].header("authorization").?);
+
+    // The key is form encoded, so the base64 padding and slashes survive.
+    try testing.expectEqualStrings(
+        "public_key=ssh-ed25519%20AAAA%2BBBB%2FCCC%3D",
+        fake.sent.items[0].body.?,
+    );
+}
+
+test "the same key again is not a fault, and a different key is refused with the platform's words" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const endpoints = try endpointsFor(arena.allocator(), "https://platform.example");
+
+    var again = oauth.testing.FakeTransport.init(testing.allocator, &.{.{
+        .status = 200,
+        .body = "{\"name\":\"Ross\",\"email\":\"ross@users.noreply.github.com\"}",
+    }});
+    defer again.deinit();
+    const same = try registerCommitKey(
+        arena.allocator(),
+        testing.allocator,
+        again.transport(),
+        endpoints,
+        "chock_at_one",
+        "ssh-ed25519 AAAA",
+    );
+    try testing.expectEqualStrings("ross@users.noreply.github.com", same.signer.?.email);
+
+    var conflict = oauth.testing.FakeTransport.init(testing.allocator, &.{.{
+        .status = 409,
+        .body =
+        \\{"error":"conflict","message":"This login already has a different signing key. Log in again on this machine to sign commits."}
+        ,
+    }});
+    defer conflict.deinit();
+    const refused = try registerCommitKey(
+        arena.allocator(),
+        testing.allocator,
+        conflict.transport(),
+        endpoints,
+        "chock_at_one",
+        "ssh-ed25519 BBBB",
+    );
+    try testing.expectEqual(@as(?Signer, null), refused.signer);
+    try testing.expectEqualStrings(
+        "This login already has a different signing key. Log in again on this machine to sign commits.",
+        refused.message,
+    );
+
+    // A refusal with no message of its own is still a refusal.
+    var bare = oauth.testing.FakeTransport.init(testing.allocator, &.{.{ .status = 409, .body = "{}" }});
+    defer bare.deinit();
+    const quiet = try registerCommitKey(
+        arena.allocator(),
+        testing.allocator,
+        bare.transport(),
+        endpoints,
+        "chock_at_one",
+        "ssh-ed25519 BBBB",
+    );
+    try testing.expectEqualStrings("", quiet.message);
+}
+
+test "a dead login and a refused register are told apart" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const endpoints = try endpointsFor(arena.allocator(), "https://platform.example");
+
+    var dead = oauth.testing.FakeTransport.init(testing.allocator, &.{.{
+        .status = 401,
+        .body = "{\"error\":\"invalid_token\"}",
+    }});
+    defer dead.deinit();
+    try testing.expectError(error.LoginIsDead, registerCommitKey(
+        arena.allocator(),
+        testing.allocator,
+        dead.transport(),
+        endpoints,
+        "chock_at_one",
+        "ssh-ed25519 AAAA",
+    ));
+
+    var bad = oauth.testing.FakeTransport.init(testing.allocator, &.{.{
+        .status = 400,
+        .body = "{\"error\":\"invalid_request\"}",
+    }});
+    defer bad.deinit();
+    try testing.expectError(error.KeyRefused, registerCommitKey(
+        arena.allocator(),
+        testing.allocator,
+        bad.transport(),
+        endpoints,
+        "chock_at_one",
+        "not a key",
+    ));
+}
+
+test "the signer is read at session start, and no key registered reads as null" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const endpoints = try endpointsFor(arena.allocator(), "https://platform.example");
+
+    var fake = oauth.testing.FakeTransport.init(testing.allocator, &.{.{
+        .body = "{\"name\":\"Ross\",\"email\":\"ross@users.noreply.github.com\"}",
+    }});
+    defer fake.deinit();
+    const who = (try fetchSigner(
+        arena.allocator(),
+        testing.allocator,
+        fake.transport(),
+        endpoints,
+        "chock_at_one",
+    )).?;
+    try testing.expectEqualStrings("Ross", who.name);
+    try testing.expectEqualStrings("ross@users.noreply.github.com", who.email);
+    try testing.expectEqual(std.http.Method.GET, fake.sent.items[0].method);
+
+    var none = oauth.testing.FakeTransport.init(testing.allocator, &.{.{ .status = 404, .body = "{}" }});
+    defer none.deinit();
+    try testing.expectEqual(@as(?Signer, null), try fetchSigner(
+        arena.allocator(),
+        testing.allocator,
+        none.transport(),
+        endpoints,
+        "chock_at_one",
+    ));
+}
+
+test "a signer with an empty name or address is malformed, not a signer" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const endpoints = try endpointsFor(arena.allocator(), "https://platform.example");
+
+    for ([_][]const u8{
+        "{\"name\":\"\",\"email\":\"ross@example.org\"}",
+        "{\"name\":\"Ross\",\"email\":\"\"}",
+        "{\"name\":\"Ross\"}",
+        "not json",
+    }) |body| {
+        var fake = oauth.testing.FakeTransport.init(testing.allocator, &.{.{ .body = body }});
+        defer fake.deinit();
+        try testing.expectError(error.MalformedResponse, fetchSigner(
+            arena.allocator(),
+            testing.allocator,
+            fake.transport(),
+            endpoints,
+            "chock_at_one",
+        ));
+    }
 }

@@ -3,6 +3,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const chock_auth = @import("chock-auth");
+const chock_broker = @import("chock-broker");
 const chock_policy = @import("chock-policy");
 const oauth = @import("oauth-core");
 const oauth_mcp = @import("oauth-mcp");
@@ -865,6 +866,11 @@ fn platformLogin(
         reportStoreFault("the platform login could not be stored", &diag, err);
         return Exit.usage.code();
     };
+
+    // The key this login signs its commits with. It is made here and
+    // registered now, because a session reads it and never makes one: a key
+    // the platform has not seen signs nothing anybody can verify.
+    registerCommitKey(arena, gpa, io, secrets, transport, endpoints, who.org, fields.access_token, &diag);
 
     // The keys the platform signs its org policy with are public, and they
     // are read now so the first session asks for the policy alone. A platform
@@ -1982,4 +1988,81 @@ test "--secret still refuses, and now says which option takes a name" {
     try testing.expectError(error.BadArguments, parseOptions(&.{ "--secret", "a-real-value" }));
     try testing.expect(std.mem.indexOf(u8, said.err(), "there is no --secret option") != null);
     try testing.expect(std.mem.indexOf(u8, said.err(), "--tool-secret takes its name") != null);
+}
+
+/// Makes the key this login signs its commits with, registers the public half
+/// with the platform, and stores the pair.
+///
+/// Nothing here fails a login. A platform that will not take the key leaves
+/// the login usable for everything else, and a session with no key simply
+/// commits unsigned and says so once.
+fn registerCommitKey(
+    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    secrets: chock_auth.store.Secrets,
+    transport: oauth.Transport,
+    endpoints: platform_api.Endpoints,
+    org: []const u8,
+    access_token: []const u8,
+    diag: *?chock_auth.store.Diagnostic,
+) void {
+    const pair = std.crypto.sign.Ed25519.KeyPair.generate(io);
+    const line = chock_broker.sshsig.publicKeyLine(gpa, pair.public_key) catch return;
+    defer gpa.free(line);
+
+    const answer = platform_api.registerCommitKey(
+        arena,
+        gpa,
+        transport,
+        endpoints,
+        access_token,
+        line,
+    ) catch |err| {
+        tty.print(
+            .warn,
+            "chock login: {s} would not take a commit signing key ({t}), so this machine's " ++
+                "commits are not signed. Everything else about the login works.\n",
+            .{ endpoints.base, err },
+        );
+        return;
+    };
+
+    if (answer.signer == null) {
+        // The platform holds a different key for this login, and the private
+        // half of that one is not here. Storing this key would sign commits
+        // nobody can verify, so nothing is stored.
+        tty.print(.warn, "chock login: this login already has a different commit signing key.\n", .{});
+        if (answer.message.len != 0) tty.print(.warn, "  {s}\n", .{answer.message});
+        return;
+    }
+
+    var secret: [std.crypto.sign.Ed25519.SecretKey.encoded_length]u8 = pair.secret_key.toBytes();
+    defer std.crypto.secureZero(u8, &secret);
+    const encoded = encodeBase64(gpa, &secret) catch return;
+    defer {
+        std.crypto.secureZero(u8, encoded);
+        gpa.free(encoded);
+    }
+
+    chock_auth.platform.saveCommitKey(gpa, io, secrets, org, .{
+        .secret_key = encoded,
+        .public_key = line,
+    }, diag) catch |err| {
+        reportStoreFault("the commit signing key could not be stored", diag, err);
+        return;
+    };
+
+    tty.print(
+        .plain,
+        "chock login: commits from this machine are signed as {s} <{s}>.\n",
+        .{ answer.signer.?.name, answer.signer.?.email },
+    );
+}
+
+fn encodeBase64(gpa: std.mem.Allocator, bytes: []const u8) std.mem.Allocator.Error![]u8 {
+    const encoder = std.base64.standard.Encoder;
+    const out = try gpa.alloc(u8, encoder.calcSize(bytes.len));
+    _ = encoder.encode(out, bytes);
+    return out;
 }
