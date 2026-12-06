@@ -1060,21 +1060,25 @@ fn pushOverNetwork(
     const arena = arena_state.allocator();
 
     const place = remotePlace(arena, url, kind) orelse return error.UrlNotUsable;
+    // The socket goes only where `gateHost` checked, so nothing resolves the
+    // name a second time between the check and the dial. `addresses` lives on
+    // this frame, which outlives every transport opened below.
     var addresses: [Resolver.max_addresses]Resolver.Address = undefined;
-    _ = try gateHost(gpa, io, ctx, place.host, place.port, &addresses, diag);
+    const found = try gateHost(gpa, io, ctx, place.host, place.port, &addresses, diag);
 
     var fault: ?ziggit.Diagnostic = null;
     defer if (fault) |*held| held.deinit(gpa);
     const sent = switch (kind) {
         .http, .https => blk: {
-            // No redirect is followed. `gateHost` checked where this host
-            // resolves, and a redirect reaches a host it never saw. Zero refuses
-            // the first one rather than reporting it, which is what a push wants.
+            // No redirect is followed. A redirect reaches a host nothing
+            // checked, and zero refuses the first one rather than reporting it,
+            // which is what a push wants.
             var http = ziggit.Http.open(gpa, io, url, .{
                 .service = .receive_pack,
                 .credentials = ctx.credentials,
                 .credentials_ctx = ctx.credentials_ctx,
                 .follow_redirects = 0,
+                .addresses = addresses[0..found],
             }) catch |err|
                 return refusedAct(gpa, diag, "the remote could not be reached", err);
             defer http.deinit();
@@ -1092,6 +1096,7 @@ fn pushOverNetwork(
                 .service = .receive_pack,
                 .credentials = ziggit.SshPolicy.credentials,
                 .credentials_ctx = &policy,
+                .addresses = addresses[0..found],
             }, policy.options(&fault)) catch |err|
                 return refusedAct(gpa, diag, "the remote could not be reached", err);
             defer ssh.deinit();
