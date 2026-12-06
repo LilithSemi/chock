@@ -9,6 +9,8 @@ const nix_mod = @import("nix.zig");
 const search_mod = @import("search.zig");
 const sandbox_mod = @import("sandbox.zig");
 
+const Ed25519 = std.crypto.sign.Ed25519;
+
 pub const file_name = "org-policy.zon";
 
 pub const max_file_bytes = 1 << 20;
@@ -445,6 +447,90 @@ pub fn refusalForInstall(bundle: *const Bundle, now_ms: i64) ?[]const u8 {
             "whatever its date says, so nothing is lost by refusing this file.";
     }
     return null;
+}
+
+/// What a signature covers, in front of the bundle body. The version is in
+/// the signed bytes, so a signature made for one format cannot be read as
+/// another.
+pub const signature_preamble = "chock-org-policy-v1\n";
+
+/// Where the header value is kept, beside the bundle it signs.
+pub const signature_file_name = file_name ++ ".sig";
+
+pub const max_signature_header_bytes = 256;
+
+pub const max_key_id_bytes = 32;
+
+pub const SignatureError = error{
+    MalformedSignature,
+    MalformedKey,
+    SignatureNotValid,
+};
+
+/// The two halves of a `chock-signature` header: which key signed, and what
+/// it signed with.
+pub const Signature = struct {
+    key_id: []const u8,
+    bytes: [Ed25519.Signature.encoded_length]u8,
+};
+
+/// A key id names one key in the list a platform publishes, and this is the
+/// set that is read.
+pub fn keyIdIsAcceptable(id: []const u8) bool {
+    if (id.len == 0 or id.len > max_key_id_bytes) return false;
+    for (id) |c| {
+        const ok = switch (c) {
+            'a'...'z', '0'...'9', '-' => true,
+            else => false,
+        };
+        if (!ok) return false;
+    }
+    return true;
+}
+
+/// Reads a `<key id>:<base64 signature>` header value.
+pub fn parseSignature(header: []const u8) error{MalformedSignature}!Signature {
+    if (header.len > max_signature_header_bytes) return error.MalformedSignature;
+    const colon = std.mem.indexOfScalar(u8, header, ':') orelse return error.MalformedSignature;
+
+    const id = header[0..colon];
+    if (!keyIdIsAcceptable(id)) return error.MalformedSignature;
+
+    var bytes: [Ed25519.Signature.encoded_length]u8 = undefined;
+    if (!decodedExactly(&bytes, header[colon + 1 ..])) return error.MalformedSignature;
+    return .{ .key_id = id, .bytes = bytes };
+}
+
+/// Verifies `signature` over `signature_preamble` and then `body`, with the
+/// key the platform published under `signature.key_id`.
+///
+/// The key stays base64 encoded from the moment it is served to the moment it
+/// is read here, so a stored key of the wrong length is reported here.
+pub fn verifySignature(
+    signature: Signature,
+    public_key_base64: []const u8,
+    body: []const u8,
+) SignatureError!void {
+    var key_bytes: [Ed25519.PublicKey.encoded_length]u8 = undefined;
+    if (!decodedExactly(&key_bytes, public_key_base64)) return error.MalformedKey;
+    const key = Ed25519.PublicKey.fromBytes(key_bytes) catch return error.MalformedKey;
+
+    var verifier = (Ed25519.Signature.fromBytes(signature.bytes)).verifier(key) catch
+        return error.SignatureNotValid;
+    verifier.update(signature_preamble);
+    verifier.update(body);
+    verifier.verify() catch return error.SignatureNotValid;
+}
+
+/// Decodes standard base64 that must fill `out` exactly. A length this does
+/// not expect is a fault, never a short read, so the caller says which fault
+/// it is.
+fn decodedExactly(out: []u8, encoded: []const u8) bool {
+    const decoder = std.base64.standard.Decoder;
+    const size = decoder.calcSizeForSlice(encoded) catch return false;
+    if (size != out.len) return false;
+    decoder.decode(out, encoded) catch return false;
+    return true;
 }
 
 const testing = std.testing;
@@ -972,4 +1058,95 @@ test "a bundle carries a sandbox ceiling, and it reaches the check that enforces
     defer destroy(gpa, quiet);
     try std.testing.expectEqual(@as(?sandbox_mod.Ceiling, null), quiet.sandbox);
     try sandbox_mod.underCeiling(.{}, .native);
+}
+
+fn aKeyPair(seed: u8) Ed25519.KeyPair {
+    return Ed25519.KeyPair.generateDeterministic(@splat(seed)) catch unreachable;
+}
+
+fn base64Of(gpa: std.mem.Allocator, bytes: []const u8) ![]const u8 {
+    const encoder = std.base64.standard.Encoder;
+    const out = try gpa.alloc(u8, encoder.calcSize(bytes.len));
+    return encoder.encode(out, bytes);
+}
+
+fn signatureOver(gpa: std.mem.Allocator, pair: Ed25519.KeyPair, body: []const u8) ![]const u8 {
+    const signed = try std.mem.concat(gpa, u8, &.{ signature_preamble, body });
+    defer gpa.free(signed);
+    const sig = try pair.sign(signed, null);
+    return base64Of(gpa, &sig.toBytes());
+}
+
+test "a signature header names a key and carries 64 bytes, and anything else is refused" {
+    const gpa = testing.allocator;
+    const pair = aKeyPair(7);
+    const encoded = try signatureOver(gpa, pair, "body");
+    defer gpa.free(encoded);
+
+    const header = try std.fmt.allocPrint(gpa, "org-2026-01:{s}", .{encoded});
+    defer gpa.free(header);
+    const read = try parseSignature(header);
+    try testing.expectEqualStrings("org-2026-01", read.key_id);
+
+    try testing.expectError(error.MalformedSignature, parseSignature(encoded));
+    try testing.expectError(error.MalformedSignature, parseSignature("org-1:"));
+    try testing.expectError(error.MalformedSignature, parseSignature("ORG-1:AAAA"));
+    try testing.expectError(error.MalformedSignature, parseSignature("org/1:AAAA"));
+    try testing.expectError(error.MalformedSignature, parseSignature(":AAAA"));
+
+    // The right length, decoded from a key that is too short to be one.
+    const short = try std.fmt.allocPrint(gpa, "org-1:{s}", .{encoded[0 .. encoded.len - 4]});
+    defer gpa.free(short);
+    try testing.expectError(error.MalformedSignature, parseSignature(short));
+}
+
+test "a bundle verifies against the key that signed it and no other" {
+    const gpa = testing.allocator;
+    const body = ".{ .subject = \"ross\" }";
+
+    const pair = aKeyPair(1);
+    const encoded = try signatureOver(gpa, pair, body);
+    defer gpa.free(encoded);
+    const header = try std.fmt.allocPrint(gpa, "org-2026-01:{s}", .{encoded});
+    defer gpa.free(header);
+    const signature = try parseSignature(header);
+
+    const key = try base64Of(gpa, &pair.public_key.toBytes());
+    defer gpa.free(key);
+    try verifySignature(signature, key, body);
+
+    const other = try base64Of(gpa, &aKeyPair(2).public_key.toBytes());
+    defer gpa.free(other);
+    try testing.expectError(error.SignatureNotValid, verifySignature(signature, other, body));
+
+    // One byte of the body changed, and the same signature no longer answers.
+    const changed = ".{ .subject = \"rosz\" }";
+    try testing.expectError(error.SignatureNotValid, verifySignature(signature, key, changed));
+}
+
+test "the preamble is part of what is signed, so a bare body signature is refused" {
+    const gpa = testing.allocator;
+    const body = ".{ .subject = \"ross\" }";
+    const pair = aKeyPair(3);
+
+    const bare = try pair.sign(body, null);
+    const signature: Signature = .{ .key_id = "org-1", .bytes = bare.toBytes() };
+    const key = try base64Of(gpa, &pair.public_key.toBytes());
+    defer gpa.free(key);
+    try testing.expectError(error.SignatureNotValid, verifySignature(signature, key, body));
+}
+
+test "a stored key that is not 32 bytes is reported as the key, not the signature" {
+    const gpa = testing.allocator;
+    const body = "anything";
+    const pair = aKeyPair(4);
+    const encoded = try signatureOver(gpa, pair, body);
+    defer gpa.free(encoded);
+    const header = try std.fmt.allocPrint(gpa, "org-1:{s}", .{encoded});
+    defer gpa.free(header);
+    const signature = try parseSignature(header);
+
+    try testing.expectError(error.MalformedKey, verifySignature(signature, "AAAA", body));
+    try testing.expectError(error.MalformedKey, verifySignature(signature, "not base64 at all", body));
+    try testing.expectError(error.MalformedKey, verifySignature(signature, "", body));
 }
