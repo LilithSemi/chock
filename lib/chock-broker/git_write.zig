@@ -1,8 +1,10 @@
-//! Writing git state: the index a commit is built from, the commit itself, and the
+//! Writing git state: the index a commit is built from, the commit itself, and the    const who: ziggit.Committer = if (what.signing) |one|
 //! push that sends it. The agent reaches none of this directly. A tool call does.
 
 const std = @import("std");
 const ziggit = @import("ziggit");
+
+const sshsig = @import("sshsig.zig");
 
 /// The index a commit is built from. With no paths this is every change in the
 /// worktree. With paths it is HEAD, with only the named paths taken from the
@@ -67,31 +69,73 @@ fn refuseADirtyIndex(
 
 /// What a commit object holds. Both dates are given, because the landing keeps the
 /// author date of the commit it replays and takes the committer date from now.
+/// What a session signs its commits with, when its organization's policy is
+/// bound and the platform issued it a key.
+///
+/// The key stays in memory for the life of the session. Nothing is written to
+/// disk and no process is started, because chock writes the commit object
+/// itself and can sign the bytes where they are built.
+pub const Signing = struct {
+    pair: std.crypto.sign.Ed25519.KeyPair,
+    /// Who the platform says this login signs as. A signed commit carries
+    /// this and not what the repository's config holds, because the signature
+    /// is only worth something against the identity the platform issued.
+    name: []const u8,
+    email: []const u8,
+};
+
 pub const Commit = struct {
     tree: ziggit.Oid,
     parents: []const ziggit.Oid,
     message: []const u8,
     author: ziggit.Identity,
     committer: ziggit.Identity,
+    signing: ?Signing = null,
 };
 
 /// Writes the commit object and answers its id. The message gets the newline that
 /// completes its last line, which is what `git commit-tree` writes and which the
 /// object id covers.
+///
+/// A signed commit is built twice: once without the signature, which is the
+/// text the signature covers, and once with the `gpgsig` header holding it.
+/// That is how git signs a commit, and it is why the signature cannot cover
+/// itself.
 pub fn writeCommit(gpa: std.mem.Allocator, repo: *ziggit.Repository, what: Commit) !ziggit.Oid {
+    const unsigned = try commitText(gpa, what, &.{});
+    defer gpa.free(unsigned);
+
+    const signing = what.signing orelse
+        return repo.odb.write(.commit, unsigned, null);
+
+    const armored = try sshsig.sign(gpa, signing.pair, sshsig.git_namespace, unsigned);
+    defer gpa.free(armored);
+    const value = try sshsig.headerValue(gpa, armored);
+    defer gpa.free(value);
+
+    const signed = try commitText(gpa, what, &.{.{ .key = "gpgsig", .value = value }});
+    defer gpa.free(signed);
+    return repo.odb.write(.commit, signed, null);
+}
+
+fn commitText(
+    gpa: std.mem.Allocator,
+    what: Commit,
+    extra_headers: @FieldType(ziggit.Commit, "extra_headers"),
+) ![]u8 {
     var payload: std.Io.Writer.Allocating = .init(gpa);
-    defer payload.deinit();
+    errdefer payload.deinit();
     const object: ziggit.Commit = .{
         .tree = what.tree,
         .parents = what.parents,
         .author = what.author,
         .committer = what.committer,
-        .extra_headers = &.{},
+        .extra_headers = extra_headers,
         .message = what.message,
     };
     try object.write(&payload.writer);
     if (!std.mem.endsWith(u8, what.message, "\n")) try payload.writer.writeAll("\n");
-    return repo.odb.write(.commit, payload.written(), null);
+    return payload.toOwnedSlice();
 }
 
 /// What HEAD names where a commit is about to land.
@@ -130,17 +174,26 @@ pub const Recording = struct {
     message: []const u8,
     /// Seconds since the epoch, for both the author and the committer line.
     when: i64,
+    /// Set when the organization's policy is bound and the platform issued
+    /// this login a key. The commit is then signed, and it is attributed to
+    /// the platform's own name and address rather than the repository's.
+    signing: ?Signing = null,
 };
 
 /// Records the worktree as one commit, moves what HEAD names onto it, and leaves
 /// the index holding the committed tree. This is `git commit` without a git
 /// process, so none of the repository's own hooks and filters run.
 ///
-/// The author and the committer both come from `user.name` and `user.email` in
-/// the repository's own config. With neither set this refuses, exactly as git
-/// refuses a commit it cannot attribute.
+/// An unsigned commit is attributed from `user.name` and `user.email` in the
+/// repository's own config, and with neither set this refuses, exactly as git
+/// refuses a commit it cannot attribute. A signed commit is attributed from
+/// the platform instead, which is the only identity its signature verifies
+/// against, so it needs no repository config at all.
 pub fn commit(gpa: std.mem.Allocator, io: std.Io, repo: *ziggit.Repository, what: Recording) !ziggit.Oid {
-    const who = repo.refs.committer orelse return error.NoCommitterIdentity;
+    const who: ziggit.Committer = if (what.signing) |one|
+        .{ .name = one.name, .email = one.email }
+    else
+        repo.refs.committer orelse return error.NoCommitterIdentity;
     const head = try headOf(gpa, repo);
     defer if (head.branch) |name| gpa.free(name);
     const head_tree: ?ziggit.Oid = if (head.tip) |tip|
@@ -158,6 +211,7 @@ pub fn commit(gpa: std.mem.Allocator, io: std.Io, repo: *ziggit.Repository, what
     const identity = who.at(what.when);
     const parents: []const ziggit.Oid = if (head.tip) |tip| &.{tip} else &.{};
     const id = try writeCommit(gpa, repo, .{
+        .signing = what.signing,
         .tree = tree,
         .parents = parents,
         .message = what.message,
@@ -698,4 +752,84 @@ test "a hook the repository names runs for nobody, however a commit lands" {
 
     const marker = try std.fs.path.join(arena, &.{ scene.root, "hook-ran" });
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, marker, .{}));
+}
+
+test "a signed commit verifies with the git binary, as the platform's own signer" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var scene = try Scene.init(testing.allocator, tmp);
+    defer scene.deinit();
+    try setUp(&scene, arena);
+    try scene.write(arena, "a.txt", "signed\n");
+
+    const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(11));
+    const email = "0b7c1f2e-3a4d-4b5c-8d9e-0f1a2b3c4d5e@platform.example";
+
+    var repo = try scene.open(arena);
+    defer repo.deinit();
+    const id = try commit(arena, testing.io, &repo, .{
+        .paths = null,
+        .message = "signed by chock\n",
+        .when = 1_700_000_000,
+        .signing = .{ .pair = pair, .name = "Ross", .email = email },
+    });
+    var hex_buffer: [64]u8 = undefined;
+    const hex = try std.fmt.bufPrint(&hex_buffer, "{f}", .{id});
+
+    // The one file git needs to judge the signature, with the principal first
+    // the way the platform serves it.
+    const line = try sshsig.publicKeyLine(arena, pair.public_key);
+    const allowed = try std.fmt.allocPrint(arena, "{s} namespaces=\"git\" {s}\n", .{ email, line });
+    try scene.write(arena, "allowed_signers", allowed);
+    const allowed_path = try std.fs.path.join(arena, &.{ scene.root, "allowed_signers" });
+    try scene.git(&.{ "config", "gpg.format", "ssh" });
+    try scene.git(&.{ "config", "gpg.ssh.allowedSignersFile", allowed_path });
+
+    // `verify-commit` exits non zero on a bad signature, and `gitOut` refuses
+    // anything but a clean exit, so this line is the whole assertion.
+    _ = try scene.gitOut(arena, &.{ "verify-commit", hex });
+
+    try testing.expectEqualStrings("G", try scene.gitOut(arena, &.{ "log", "--format=%G?", "-1", hex }));
+    try testing.expectEqualStrings(email, try scene.gitOut(arena, &.{ "log", "--format=%GS", "-1", hex }));
+
+    // The commit is attributed to the platform, not to the repository's own
+    // user.name and user.email, which `Scene.init` set to something else.
+    try testing.expectEqualStrings(
+        "Ross <" ++ email ++ ">",
+        try scene.gitOut(arena, &.{ "log", "--format=%cn <%ce>", "-1", hex }),
+    );
+}
+
+test "an unsigned commit carries no signature and keeps the repository's own identity" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var scene = try Scene.init(testing.allocator, tmp);
+    defer scene.deinit();
+    try setUp(&scene, arena);
+    try scene.write(arena, "a.txt", "plain\n");
+
+    var repo = try scene.open(arena);
+    defer repo.deinit();
+    const id = try commit(arena, testing.io, &repo, .{
+        .paths = null,
+        .message = "not signed\n",
+        .when = 1_700_000_000,
+    });
+    var hex_buffer: [64]u8 = undefined;
+    const hex = try std.fmt.bufPrint(&hex_buffer, "{f}", .{id});
+
+    const body = try scene.gitOut(arena, &.{ "cat-file", "commit", hex });
+    try testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, body, "gpgsig"));
+    try testing.expectEqualStrings(
+        "Test <test@example.com>",
+        try scene.gitOut(arena, &.{ "log", "--format=%cn <%ce>", "-1", hex }),
+    );
 }

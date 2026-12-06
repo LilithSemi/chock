@@ -16,6 +16,8 @@ pub const askpass = @import("chock-broker/askpass.zig");
 
 pub const agentproxy = @import("chock-broker/agentproxy.zig");
 
+pub const sshsig = @import("chock-broker/sshsig.zig");
+
 pub const git_remote = @import("chock-broker/git_remote.zig");
 
 pub const review = @import("chock-broker/review.zig");
