@@ -428,6 +428,106 @@ pub fn lockRenewal(
     }
 }
 
+/// The name the signing key of one login is stored under. It sits beside the
+/// credential and under the same reserved prefix, so nothing a project
+/// declares can name it.
+pub fn commitKeyName(gpa: std.mem.Allocator, org: []const u8) NameError![]u8 {
+    if (!orgIsAcceptable(org)) return error.OrgNotAcceptable;
+    return std.mem.concat(gpa, u8, &.{ name_prefix, org, ":signing" });
+}
+
+/// The key one login signs its commits with.
+///
+/// Both halves are kept, because the public half is what the platform
+/// registered and what goes in a signature envelope, and keeping it costs
+/// nothing next to deriving it on every read.
+pub const CommitKey = struct {
+    /// Standard base64 of the 64 secret bytes, the way `std.crypto` holds
+    /// them, which carry the seed and the public half.
+    secret_key: []const u8,
+    /// The `ssh-ed25519 <base64>` line, as the platform holds it.
+    public_key: []const u8,
+
+    pub fn serialize(self: CommitKey, allocator: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
+        return std.json.Stringify.valueAlloc(allocator, self, .{});
+    }
+};
+
+/// A commit key held in memory, with the secret wiped on the way out.
+pub const HeldCommitKey = struct {
+    gpa: std.mem.Allocator,
+    bytes: []u8,
+    parsed: std.json.Parsed(CommitKey),
+
+    pub fn value(self: HeldCommitKey) CommitKey {
+        return self.parsed.value;
+    }
+
+    pub fn deinit(self: *HeldCommitKey) void {
+        std.crypto.secureZero(u8, self.bytes);
+        self.gpa.free(self.bytes);
+        self.parsed.deinit();
+        self.* = undefined;
+    }
+};
+
+/// Reads the commit key of one login, or null when the login has none.
+pub fn loadCommitKey(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    secrets: store.Secrets,
+    org: []const u8,
+    diag: ?*?store.Diagnostic,
+) Error!?HeldCommitKey {
+    const name = try commitKeyName(gpa, org);
+    defer gpa.free(name);
+
+    const bytes = try secrets.get(gpa, io, name, diag) orelse return null;
+    errdefer {
+        std.crypto.secureZero(u8, bytes);
+        gpa.free(bytes);
+    }
+    const parsed = std.json.parseFromSlice(CommitKey, gpa, bytes, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_if_needed,
+    }) catch return error.CredentialNotValid;
+    return .{ .gpa = gpa, .bytes = bytes, .parsed = parsed };
+}
+
+/// Stores the signing key of one login, in place of any key already there.
+pub fn saveCommitKey(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    secrets: store.Secrets,
+    org: []const u8,
+    key: CommitKey,
+    diag: ?*?store.Diagnostic,
+) Error!void {
+    const name = try commitKeyName(gpa, org);
+    defer gpa.free(name);
+
+    const text = try key.serialize(gpa);
+    defer {
+        std.crypto.secureZero(u8, text);
+        gpa.free(text);
+    }
+    try secrets.put(gpa, io, name, text, diag);
+}
+
+/// Deletes the signing key of one login. A login with no key is not a fault,
+/// so a logout that runs twice ends the same way.
+pub fn forgetCommitKey(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    secrets: store.Secrets,
+    org: []const u8,
+    diag: ?*?store.Diagnostic,
+) ForgetError!void {
+    const name = try commitKeyName(gpa, org);
+    defer gpa.free(name);
+    try secrets.remove(gpa, io, name, diag);
+}
+
 pub const keys_file_name = "platform-keys.zon";
 
 pub const keys_lock_name = "platform-keys.lock";
@@ -930,4 +1030,81 @@ test "nothing recorded reads back as no keys at all" {
     defer keys.deinit();
     try testing.expectEqual(@as(usize, 0), keys.file.platforms.len);
     try testing.expectEqual(@as(usize, 0), keys.forPlatform("https://platform.example").len);
+}
+
+test "a signing key is stored beside its login, under the reserved prefix" {
+    const gpa = testing.allocator;
+    var fake = FakeSecrets{};
+    defer fake.deinit(gpa);
+
+    const org = "0b7c1f2e-3a4d-4b5c-8d9e-0f1a2b3c4d5e";
+    const name = try commitKeyName(gpa, org);
+    defer gpa.free(name);
+    try testing.expectEqualStrings(name_prefix ++ "0b7c1f2e-3a4d-4b5c-8d9e-0f1a2b3c4d5e:signing", name);
+    try testing.expect(store.nameIsReserved(name));
+
+    // The credential and the signing key of one login are two names, so
+    // neither read can return the other.
+    const credential = try keyName(gpa, org);
+    defer gpa.free(credential);
+    try testing.expect(!std.mem.eql(u8, name, credential));
+
+    try testing.expectEqual(
+        @as(?HeldCommitKey, null),
+        try loadCommitKey(gpa, testing.io, fake.secrets(), org, null),
+    );
+
+    try saveCommitKey(gpa, testing.io, fake.secrets(), org, .{
+        .secret_key = "AAAA",
+        .public_key = "ssh-ed25519 BBBB",
+    }, null);
+
+    var held = (try loadCommitKey(gpa, testing.io, fake.secrets(), org, null)).?;
+    defer held.deinit();
+    try testing.expectEqualStrings("AAAA", held.value().secret_key);
+    try testing.expectEqualStrings("ssh-ed25519 BBBB", held.value().public_key);
+}
+
+test "a signing key is replaced, and dropped, without touching the credential" {
+    const gpa = testing.allocator;
+    var fake = FakeSecrets{};
+    defer fake.deinit(gpa);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const data_dir = try dirOf(&buffer, tmp.dir);
+
+    const org = aCredential().org;
+    try save(gpa, testing.io, fake.secrets(), data_dir, aCredential(), null);
+    try saveCommitKey(gpa, testing.io, fake.secrets(), org, .{
+        .secret_key = "first",
+        .public_key = "ssh-ed25519 one",
+    }, null);
+    try saveCommitKey(gpa, testing.io, fake.secrets(), org, .{
+        .secret_key = "second",
+        .public_key = "ssh-ed25519 two",
+    }, null);
+
+    {
+        var held = (try loadCommitKey(gpa, testing.io, fake.secrets(), org, null)).?;
+        defer held.deinit();
+        try testing.expectEqualStrings("second", held.value().secret_key);
+    }
+
+    try forgetCommitKey(gpa, testing.io, fake.secrets(), org, null);
+    try testing.expectEqual(
+        @as(?HeldCommitKey, null),
+        try loadCommitKey(gpa, testing.io, fake.secrets(), org, null),
+    );
+
+    // The login itself is untouched by any of that.
+    var login = (try load(gpa, testing.io, fake.secrets(), org, null)).?;
+    defer login.deinit();
+    try testing.expectEqualStrings("chock_at_one", login.value().access_token);
+}
+
+test "a signing key an org name could not own is refused before any store call" {
+    const gpa = testing.allocator;
+    try testing.expectError(error.OrgNotAcceptable, commitKeyName(gpa, "not-a-uuid"));
+    try testing.expectError(error.OrgNotAcceptable, commitKeyName(gpa, ""));
 }
