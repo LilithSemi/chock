@@ -473,9 +473,9 @@ pub const Ui = struct {
         const self = tap.ui orelse return;
         if (tap.first + tap.len > self.review_choices.len) return;
         const choices = self.review_choices[tap.first .. tap.first + tap.len];
-        var all_accepted = true;
-        for (choices) |choice| all_accepted = all_accepted and choice.accepted;
-        for (choices) |*choice| choice.accepted = !all_accepted;
+        var any_accepted = false;
+        for (choices) |choice| any_accepted = any_accepted or choice.accepted;
+        for (choices) |*choice| choice.accepted = !any_accepted;
         self.host.invalidate();
     }
 
@@ -4093,7 +4093,9 @@ test "switching transcripts drops actions from the previous session" {
 
 /// Taps the middle of each button in turn and answers which navigation requests
 /// that reached. The rectangles are read again before every tap, because a tap
-/// rebuilds the tree and moves what is under it.
+/// rebuilds the tree and moves what is under it. In a drawer, the buttons are
+/// read once the drawer has finished opening, and only those past the page's
+/// own buttons are tapped, because a tap on the scrim behind it closes it.
 fn tapsThatReachNavigation(gpa: std.mem.Allocator, ui: *Ui, size: phantom.LogicalSize) !Reached {
     var calls = phantom.backend.dom_calls.Recorder{ .gpa = gpa };
     defer calls.deinit();
@@ -4108,20 +4110,68 @@ fn tapsThatReachNavigation(gpa: std.mem.Allocator, ui: *Ui, size: phantom.Logica
     defer app.deinit();
 
     var reached: Reached = .{};
+    var clock: f64 = 1000;
+    var page: std.ArrayList(phantom.PhysicalRect) = .empty;
+    defer page.deinit(gpa);
+    navigationButtons(gpa, app.root, &page);
     var at: usize = 0;
-    while (at < 64) : (at += 1) {
+    while (at < page.items.len) : (at += 1) {
         var rects: std.ArrayList(phantom.PhysicalRect) = .empty;
         defer rects.deinit(gpa);
+        settle(app, &clock);
         navigationButtons(gpa, app.root, &rects);
-        if (at >= rects.items.len) break;
-        const rect = rects.items[at];
-        app.dispatchTap(rect.x + rect.width * 0.5, rect.y + rect.height * 0.5);
-        if (ui.takeProjectsRequest()) reached.projects = true;
-        if (ui.takeTeamsRequest()) reached.teams = true;
-        if (ui.takePeopleRequest()) reached.people = true;
-        if (ui.takeProvidersRequest()) reached.providers = true;
+        if (rects.items.len > page.items.len) {
+            // A drawer is open from the last step. A tap at the far corner is on its scrim.
+            app.dispatchTap(size.width - 1, size.height - 1);
+            settle(app, &clock);
+        }
+        tapAt(app, page.items[at]);
+        settle(app, &clock);
+        collect(ui, &reached);
+
+        var drawer: std.ArrayList(phantom.PhysicalRect) = .empty;
+        defer drawer.deinit(gpa);
+        navigationButtons(gpa, app.root, &drawer);
+        if (drawer.items.len <= page.items.len) continue;
+        const count = drawer.items.len - page.items.len;
+        var button: usize = 0;
+        while (button < count) : (button += 1) {
+            var open: std.ArrayList(phantom.PhysicalRect) = .empty;
+            defer open.deinit(gpa);
+            navigationButtons(gpa, app.root, &open);
+            if (open.items.len <= page.items.len) {
+                tapAt(app, page.items[at]);
+                settle(app, &clock);
+                open.clearRetainingCapacity();
+                navigationButtons(gpa, app.root, &open);
+            }
+            if (open.items.len <= page.items.len + button) break;
+            tapAt(app, open.items[page.items.len + button]);
+            settle(app, &clock);
+            collect(ui, &reached);
+        }
     }
     return reached;
+}
+
+fn tapAt(app: *phantom.web.WebApp, rect: phantom.PhysicalRect) void {
+    app.dispatchTap(rect.x + rect.width * 0.5, rect.y + rect.height * 0.5);
+}
+
+/// Moves the clock far past the longest animation, so a drawer is fully open or shut.
+fn settle(app: *phantom.web.WebApp, clock: *f64) void {
+    var step: usize = 0;
+    while (step < 4) : (step += 1) {
+        clock.* += 500;
+        app.tick(clock.*, clock.*);
+    }
+}
+
+fn collect(ui: *Ui, reached: *Reached) void {
+    if (ui.takeProjectsRequest()) reached.projects = true;
+    if (ui.takeTeamsRequest()) reached.teams = true;
+    if (ui.takePeopleRequest()) reached.people = true;
+    if (ui.takeProvidersRequest()) reached.providers = true;
 }
 
 const Reached = struct {

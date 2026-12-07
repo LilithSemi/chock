@@ -20,6 +20,7 @@ pub const start = @import("chock-ui/start.zig");
 
 test {
     _ = layout;
+    _ = ui;
     _ = model;
     _ = host;
     _ = source;
