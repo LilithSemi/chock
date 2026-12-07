@@ -169,6 +169,8 @@ const Output = enum { human, json, jsonl };
 pub const Display = struct {
     attach: ui.Attach,
     first_message: []const u8 = "",
+    /// An interface already open. The caller that made it frees it.
+    screen: ?*ui.Ui = null,
 };
 
 /// A provider selected by the authenticated daemon control plane. Its token is
@@ -259,10 +261,12 @@ pub fn mainWithInterface(
     args: []const []const u8,
     attach: ui.Attach,
     first_message: []const u8,
+    screen: ?*ui.Ui,
 ) !u8 {
     return mainWith(arena, gpa, environ, exe_path, args, .{
         .attach = attach,
         .first_message = first_message,
+        .screen = screen,
     }, true, false, null, null, null);
 }
 
@@ -12336,12 +12340,13 @@ fn runSession(
         .last_event_id = streamed_event,
     };
 
-    var screen: ?*ui.Ui = null;
-    defer if (screen) |one| one.deinit();
+    const lent: ?*ui.Ui = if (options.display) |wanted| wanted.screen else null;
+    var screen: ?*ui.Ui = lent;
+    defer if (screen) |one| if (lent == null) one.deinit();
 
     const layer_witness = witnessLayers(gpa, palisade.Sandbox.guarantees);
 
-    if (options.display) |wanted| {
+    if (options.display) |wanted| if (lent == null) {
         screen = ui.startUi(gpa, io, env, wanted.attach) catch |err| open_failed: {
             tty.print(
                 .warn,
@@ -12350,7 +12355,7 @@ fn runSession(
             );
             break :open_failed null;
         };
-    }
+    };
 
     const layers = sandboxLayers(
         palisade.Sandbox.guarantees,

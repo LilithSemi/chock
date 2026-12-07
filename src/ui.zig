@@ -11,6 +11,7 @@ const chock_proto = @import("chock-proto");
 const tty = @import("tty.zig");
 const interrupt = @import("interrupt.zig");
 const run = @import("run.zig");
+const workspaces_local = @import("workspaces_local.zig");
 const main_cmd = @import("main.zig");
 const approval = @import("approval.zig");
 const clock_mod = @import("clock.zig");
@@ -174,6 +175,28 @@ fn namesADisplay(env: *const std.process.Environ.Map) bool {
     return false;
 }
 
+const FirstScreen = struct {
+    message_in_hand: bool,
+    project_named: bool,
+};
+
+/// Whether to open the first screen rather than go straight into a session.
+///
+/// A message or `--project` already says where to go, so the screen is for
+/// the case where nothing does, which is every window opened from a menu.
+fn wantsFirstScreen(asked: FirstScreen) bool {
+    return !asked.message_in_hand and !asked.project_named;
+}
+
+test "the first screen opens only when nothing says which workspace to use" {
+    // A message or a named project is an answer already, so the screen would
+    // only be in the way.
+    try testing.expect(wantsFirstScreen(.{ .message_in_hand = false, .project_named = false }));
+    try testing.expect(!wantsFirstScreen(.{ .message_in_hand = true, .project_named = false }));
+    try testing.expect(!wantsFirstScreen(.{ .message_in_hand = false, .project_named = true }));
+    try testing.expect(!wantsFirstScreen(.{ .message_in_hand = true, .project_named = true }));
+}
+
 pub fn start(
     init: std.process.Init,
     exe_path: []const u8,
@@ -254,7 +277,57 @@ pub fn start(
         .window => .{ .window = .{} },
         .usage => unreachable,
     };
-    return run.mainWithInterface(arena, gpa, environ, exe_path, args, attach, piped orelse "");
+
+    // This function owns the interface it makes here. `runSession` borrows it
+    // and never frees it.
+    var first: ?*Ui = null;
+    defer if (first) |one| one.deinit();
+    var carried = args;
+    if (wantsFirstScreen(.{ .message_in_hand = message_in_hand, .project_named = asked.project != null })) {
+        const screen = try startUi(gpa, io, env, attach);
+        first = screen;
+        switch (try askWorkspace(arena, gpa, io, env, screen)) {
+            .left => return main_cmd.Exit.finished.code(),
+            .unavailable => return main_cmd.Exit.usage.code(),
+            .project => |root| carried = try std.mem.concat(arena, []const u8, &.{
+                &.{ "--project", root },
+                args,
+            }),
+        }
+    }
+    return run.mainWithInterface(arena, gpa, environ, exe_path, carried, attach, piped orelse "", first);
+}
+
+const Workspace = union(enum) {
+    left,
+    unavailable,
+    project: []const u8,
+};
+
+fn askWorkspace(
+    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    screen: *Ui,
+) !Workspace {
+    const here = try std.process.currentPathAlloc(io, arena);
+    var local: workspaces_local.Local = .init(gpa, io, env);
+    const facts: chock_ui.model.Facts = .{ .project = here };
+    const rows = chock_ui.start.Screen.rows(arena, local.workspaces(), facts) catch |err| {
+        tty.print(.err, "chock: the workspaces could not be listed: {s}\n", .{@errorName(err)});
+        return .unavailable;
+    };
+    screen.describe(facts);
+    screen.openFirstScreen(rows);
+    const at = screen.awaitFirstChoice() orelse return .left;
+    const row = rows[at];
+    if (row.kind != .workspace) {
+        // Nothing here asks for a path or an address yet.
+        tty.print(.warn, "chock: that choice needs a typed answer, which the first screen cannot take yet. Use --project.\n", .{});
+        return .unavailable;
+    }
+    return .{ .project = row.id };
 }
 
 fn pipedMessage(arena: std.mem.Allocator, io: std.Io) !?[]const u8 {
