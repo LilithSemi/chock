@@ -1929,6 +1929,7 @@ fn validUuid(text: []const u8) bool {
     return true;
 }
 
+// The picker client in src/workspaces_daemon.zig mirrors this check. Change both together.
 fn validRepositoryUrl(url: []const u8) bool {
     if (url.len < 13 or url.len > 2048 or !std.mem.startsWith(u8, url, "https://")) return false;
     if (std.mem.indexOfAny(u8, url, "\t\r\n\x00 \\?#") != null) return false;

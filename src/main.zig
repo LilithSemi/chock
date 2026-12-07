@@ -41,6 +41,8 @@ pub const daemon = @import("daemon.zig");
 
 pub const workspaces_local = @import("workspaces_local.zig");
 
+pub const workspaces_daemon = @import("workspaces_daemon.zig");
+
 /// Transport primitives for the client-hosted worker command.
 pub const worker_http = @import("worker_http.zig");
 
