@@ -14,6 +14,7 @@ const layout = @import("layout.zig");
 const model = @import("model.zig");
 const text_mod = @import("text.zig");
 const source_mod = @import("source.zig");
+const start = @import("start.zig");
 
 const Host = host_mod.Host;
 
@@ -335,6 +336,13 @@ pub const Ui = struct {
     /// a local, because a tap arrives after the frame that drew it is gone and
     /// the gesture holds this address.
     picker_taps: [max_picker_taps]Tap = @splat(.{}),
+    /// The first screen's rows while it is open. Null once it is closed, so the
+    /// session view draws again.
+    first_rows: ?[]const start.Row = null,
+    first_picked: usize = 0,
+    first_taps: [max_picker_taps]Tap = @splat(.{}),
+    first_chosen: ?usize = null,
+    first_left: bool = false,
     sessions_dir: []const u8 = "",
     current_session: []const u8 = "",
     taken: ?[]const u8 = null,
@@ -539,6 +547,78 @@ pub const Ui = struct {
         self.picked = tap.index;
         self.takePicked();
         self.host.invalidate();
+    }
+
+    fn onFirstTap(ctx: *anyopaque) void {
+        const tap: *Tap = @ptrCast(@alignCast(ctx));
+        const self = tap.ui orelse return;
+        // A tap arrives after the frame that drew it is gone, so the screen
+        // may already have closed.
+        const rows = self.first_rows orelse return;
+        if (tap.index >= rows.len) return;
+        self.first_picked = tap.index;
+        self.first_chosen = tap.index;
+        self.host.invalidate();
+    }
+
+    pub fn onFirstKey(context: *anyopaque, event: phantom.input.KeyEvent) bool {
+        if (event.action == .release) return false;
+        const self: *Ui = @ptrCast(@alignCast(context));
+        const rows = self.first_rows orelse return false;
+
+        switch (event.keysym) {
+            // Leaving needs no row to leave from, because a source that offers
+            // nothing gives an empty list and no screen may trap a person.
+            .escape => self.first_left = true,
+            .up => {
+                if (rows.len == 0) return false;
+                self.first_picked -|= 1;
+            },
+            .down => {
+                if (rows.len == 0) return false;
+                self.first_picked = @min(self.first_picked + 1, rows.len - 1);
+            },
+            .enter => {
+                if (rows.len == 0) return false;
+                self.first_chosen = self.first_picked;
+            },
+            else => return false,
+        }
+        self.host.invalidate();
+        return true;
+    }
+
+    /// Open the first screen over `rows`, which the caller keeps alive until
+    /// the await returns. The row for the current workspace starts selected.
+    pub fn openFirstScreen(self: *Ui, rows: []const start.Row) void {
+        self.first_rows = rows;
+        self.first_picked = 0;
+        for (rows, 0..) |one, at| {
+            if (one.current) self.first_picked = at;
+        }
+        self.first_chosen = null;
+        self.first_left = false;
+        self.host.invalidate();
+    }
+
+    /// The row index the person chose, once. Null when none is waiting.
+    pub fn takeFirstChoice(self: *Ui) ?usize {
+        const chosen = self.first_chosen orelse return null;
+        self.first_chosen = null;
+        return chosen;
+    }
+
+    /// Run the first screen until a row is chosen or the person leaves. Returns
+    /// the chosen row index, or null when they left. The screen is closed on return.
+    pub fn awaitFirstChoice(self: *Ui) ?usize {
+        while (self.first_chosen == null and !self.first_left) {
+            if (!self.paintWaiting(look_ms)) self.first_left = true;
+            if (!self.host.hasFocus()) self.host.focusLast();
+            _ = self.host.pumpKeys();
+        }
+        self.first_rows = null;
+        self.host.invalidate();
+        return self.takeFirstChoice();
     }
 
     const Running = struct {
@@ -2271,6 +2351,9 @@ pub const Ui = struct {
     fn bodyView(self: *Ui, ctx: *phantom.BuildContext) phantom.Widget {
         const colors = phantom.ColorScheme.tokyoNight();
         const measure = self.resize(ctx);
+        if (self.first_rows != null and self.first_chosen == null and !self.first_left) {
+            return self.firstScreenView(ctx, colors);
+        }
         if (self.current_session.len == 0 and
             phantom.MediaQuery.of(ctx).size.width < navigation_breakpoint)
         {
@@ -2330,6 +2413,87 @@ pub const Ui = struct {
         return ctx.new(phantom.KeyboardListener{
             .child = screen,
             .on_key = onSessionKey,
+            .ctx = self,
+        }).widget();
+    }
+
+    fn firstScreenView(
+        self: *Ui,
+        ctx: *phantom.BuildContext,
+        colors: phantom.ColorScheme,
+    ) phantom.Widget {
+        const arena = ctx.arena;
+        var lines: std.ArrayList(phantom.Widget) = .empty;
+        lines.append(arena, plainRow(ctx, "chock", colors.blue_light)) catch {};
+        lines.append(arena, plainRow(ctx, "", colors.fg)) catch {};
+
+        const inside: usize = 44;
+        const name = self.facts.model;
+        const used = (std.unicode.utf8CountCodepoints(name) catch name.len) + 4;
+        var top: std.ArrayList(u8) = .empty;
+        top.appendSlice(arena, "\u{256D}\u{2500} ") catch {};
+        top.appendSlice(arena, name) catch {};
+        top.append(arena, ' ') catch {};
+        for (0..inside -| used) |_| top.appendSlice(arena, "\u{2500}") catch {};
+        top.appendSlice(arena, "\u{256E}") catch {};
+        var middle: std.ArrayList(u8) = .empty;
+        middle.appendSlice(arena, "\u{2502} >") catch {};
+        for (0..inside -| 3) |_| middle.append(arena, ' ') catch {};
+        middle.appendSlice(arena, "\u{2502}") catch {};
+        var bottom: std.ArrayList(u8) = .empty;
+        bottom.appendSlice(arena, "\u{2570}") catch {};
+        for (0..inside -| 1) |_| bottom.appendSlice(arena, "\u{2500}") catch {};
+        bottom.appendSlice(arena, "\u{256F}") catch {};
+        lines.append(arena, plainRow(ctx, top.items, colors.fg_muted)) catch {};
+        lines.append(arena, plainRow(ctx, middle.items, colors.fg_muted)) catch {};
+        lines.append(arena, plainRow(ctx, bottom.items, colors.fg_muted)) catch {};
+        lines.append(arena, plainRow(ctx, "", colors.fg)) catch {};
+
+        const rows = self.first_rows orelse &[_]start.Row{};
+        for (rows, 0..) |one, at| {
+            const chosen = at == self.first_picked;
+            const words = if (one.kind == .workspace and one.sessions != 0)
+                std.fmt.allocPrint(arena, "{s}{s}  {d}", .{
+                    if (chosen) "> " else "  ",
+                    one.text,
+                    one.sessions,
+                }) catch one.text
+            else
+                std.fmt.allocPrint(arena, "{s}{s}", .{
+                    if (chosen) "> " else "  ",
+                    one.text,
+                }) catch one.text;
+            const drawn = row(ctx, self.measure, words, if (chosen)
+                colors.blue_light
+            else if (one.current)
+                colors.fg
+            else
+                colors.fg_muted);
+            if (at >= max_picker_taps) {
+                lines.append(arena, drawn) catch {};
+                continue;
+            }
+            self.first_taps[at] = .{ .ui = self, .index = at };
+            lines.append(arena, ctx.new(phantom.GestureDetector{
+                .child = drawn,
+                .on_tap = onFirstTap,
+                .ctx = &self.first_taps[at],
+            }).widget()) catch {};
+        }
+
+        lines.append(arena, plainRow(ctx, "", colors.fg)) catch {};
+        const edge = model.edgeText(arena, self.facts) catch "";
+        lines.append(arena, plainRow(ctx, edge, colors.fg_dim)) catch {};
+
+        return ctx.new(phantom.KeyboardListener{
+            .child = ctx.new(phantom.DecoratedBox{
+                .color = colors.bg,
+                .child = ctx.new(phantom.Padding{
+                    .insets = .all(16),
+                    .child = ctx.new(phantom.Column(.{ .children = lines.items })).widget(),
+                }).widget(),
+            }).widget(),
+            .on_key = onFirstKey,
             .ctx = self,
         }).widget();
     }
