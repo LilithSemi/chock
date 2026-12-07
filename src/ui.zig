@@ -287,11 +287,21 @@ pub fn start(
     defer if (first) |one| one.deinit();
     var carried = args;
     if (wantsFirstScreen(.{ .message_in_hand = message_in_hand, .project_named = asked.project != null })) {
-        const screen = try startUi(gpa, io, env, attach);
+        const screen = startUi(gpa, io, env, attach) catch |err| {
+            // A first screen with no interface cannot ask anything, so there is
+            // no plain fallback the way a session with a message has one.
+            tty.print(
+                .err,
+                "chock: the first screen could not open ({s}). " ++
+                    "Give a message or --project to run without it.\n",
+                .{@errorName(err)},
+            );
+            return main_cmd.Exit.faulted.code();
+        };
         first = screen;
         switch (try askWorkspace(arena, gpa, io, env, screen)) {
             .left => return main_cmd.Exit.finished.code(),
-            .unavailable => return main_cmd.Exit.usage.code(),
+            .unavailable => return main_cmd.Exit.faulted.code(),
             .project => |root| carried = try std.mem.concat(arena, []const u8, &.{
                 &.{ "--project", root },
                 args,
@@ -325,12 +335,12 @@ fn askWorkspace(
     screen.openFirstScreen(rows);
     const at = screen.awaitFirstChoice() orelse return .left;
     const row = rows[at];
+    // A workspace row is already an answer, and nothing a retry could change,
+    // so it never enters the loop below.
+    if (row.kind == .workspace) return .{ .project = row.id };
     var failure: ?Workspaces.Error = null;
     while (true) {
-        const typed: []const u8 = switch (row.kind) {
-            .workspace => "",
-            .open_path, .clone => askTyped(arena, screen, row.kind, failure) orelse return .left,
-        };
+        const typed = askTyped(arena, screen, row.kind, failure) orelse return .left;
         if (resolve(arena, local.workspaces(), row.kind, row.id, typed)) |id| {
             return .{ .project = id };
         } else |err| failure = err;
