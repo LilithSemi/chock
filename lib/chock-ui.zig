@@ -15,6 +15,7 @@ pub const source = @import("chock-ui/source.zig");
 pub const Source = source.Source;
 
 pub const text = @import("chock-ui/text.zig");
+pub const workspaces = @import("chock-ui/workspaces.zig");
 
 test {
     _ = layout;
@@ -22,4 +23,5 @@ test {
     _ = host;
     _ = source;
     _ = text;
+    _ = workspaces;
 }
