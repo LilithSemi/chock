@@ -12,6 +12,9 @@ const tty = @import("tty.zig");
 const interrupt = @import("interrupt.zig");
 const run = @import("run.zig");
 const workspaces_local = @import("workspaces_local.zig");
+const workspaces = chock_ui.workspaces;
+const Workspaces = workspaces.Workspaces;
+const FakeSource = workspaces.Fake;
 const main_cmd = @import("main.zig");
 const approval = @import("approval.zig");
 const clock_mod = @import("clock.zig");
@@ -322,12 +325,129 @@ fn askWorkspace(
     screen.openFirstScreen(rows);
     const at = screen.awaitFirstChoice() orelse return .left;
     const row = rows[at];
-    if (row.kind != .workspace) {
-        // Nothing here asks for a path or an address yet.
-        tty.print(.warn, "chock: that choice needs a typed answer, which the first screen cannot take yet. Use --project.\n", .{});
-        return .unavailable;
+    var failure: ?Workspaces.Error = null;
+    while (true) {
+        const typed: []const u8 = switch (row.kind) {
+            .workspace => "",
+            .open_path, .clone => askTyped(arena, screen, row.kind, failure) orelse return .left,
+        };
+        if (resolve(arena, local.workspaces(), row.kind, row.id, typed)) |id| {
+            return .{ .project = id };
+        } else |err| failure = err;
     }
-    return .{ .project = row.id };
+}
+
+/// The workspace id a chosen row stands for. A row that needs a typed answer
+/// goes to the source, which has no function to call when it does not offer
+/// the action.
+fn resolve(
+    arena: std.mem.Allocator,
+    source: Workspaces,
+    kind: chock_ui.start.Row.Kind,
+    id: []const u8,
+    typed: []const u8,
+) Workspaces.Error![]const u8 {
+    switch (kind) {
+        .workspace => return id,
+        .open_path => {
+            if (!source.canOpenPath()) return error.NotOffered;
+            return (try source.openPath(arena, typed)).id;
+        },
+        .clone => {
+            if (!source.canClone()) return error.NotOffered;
+            return (try source.clone(arena, typed)).id;
+        },
+    }
+}
+
+/// Null when the person declines or leaves. The text lives in the arena.
+fn askTyped(
+    arena: std.mem.Allocator,
+    screen: *Ui,
+    kind: chock_ui.start.Row.Kind,
+    failure: ?Workspaces.Error,
+) ?[]const u8 {
+    const what = if (kind == .clone) "Git url to clone" else "Path of the project";
+    const text = if (failure) |err|
+        std.fmt.allocPrint(arena, "{s} ({s}). Try again, or send nothing to leave.", .{ what, failureText(err) }) catch what
+    else
+        what;
+    screen.showQuestion(.{ .agent_kind = "chock", .text = text });
+    defer screen.clearQuestion();
+    while (true) {
+        switch (screen.awaitText(Ui.look_ms)) {
+            .waiting => continue,
+            .canceled, .declined => return null,
+            .answered => |said| {
+                const trimmed = std.mem.trim(u8, said, " \t\r\n");
+                if (trimmed.len == 0) return null;
+                return arena.dupe(u8, trimmed) catch null;
+            },
+        }
+    }
+}
+
+fn failureText(err: Workspaces.Error) []const u8 {
+    return switch (err) {
+        error.NotOffered => "this source does not offer that",
+        error.SourceFailed => "that did not open",
+        error.OutOfMemory => "out of memory",
+    };
+}
+
+test "a chosen workspace row answers its id and asks nothing" {
+    var fake: FakeSource = .{ .offers_path = true, .offers_clone = true };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const id = try resolve(arena.allocator(), fake.workspaces(), .workspace, "/home/x/a", "");
+    try testing.expectEqualStrings("/home/x/a", id);
+    try testing.expectEqualStrings("", fake.opened);
+    try testing.expectEqualStrings("", fake.cloned);
+}
+
+test "a typed path answers the id the source gives" {
+    var fake: FakeSource = .{ .offers_path = true };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const id = try resolve(arena.allocator(), fake.workspaces(), .open_path, "", "/home/x/new");
+    try testing.expectEqualStrings("/home/x/new", id);
+    try testing.expectEqualStrings("/home/x/new", fake.opened);
+}
+
+test "a typed url answers the id the source gives" {
+    var fake: FakeSource = .{ .offers_clone = true };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const id = try resolve(arena.allocator(), fake.workspaces(), .clone, "", "https://git.example/x");
+    try testing.expectEqualStrings("https://git.example/x", id);
+    try testing.expectEqualStrings("https://git.example/x", fake.cloned);
+}
+
+test "a source that refuses the path answers its failure, not a workspace" {
+    const Refuses = struct {
+        fn list(_: *anyopaque, _: std.mem.Allocator) Workspaces.Error![]const workspaces.Workspace {
+            return &.{};
+        }
+        fn open(_: *anyopaque, _: std.mem.Allocator, _: []const u8) Workspaces.Error!workspaces.Workspace {
+            return error.SourceFailed;
+        }
+        const table = Workspaces.VTable{ .list = list, .openPath = open };
+    };
+    var unused: u8 = 0;
+    const source: Workspaces = .{ .ptr = &unused, .vtable = &Refuses.table };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectError(error.SourceFailed, resolve(arena.allocator(), source, .open_path, "", "/nope"));
+}
+
+test "a source that offers nothing is never called" {
+    var fake: FakeSource = .{};
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectError(error.NotOffered, resolve(arena.allocator(), fake.workspaces(), .open_path, "", "/x"));
+    try testing.expectError(error.NotOffered, resolve(arena.allocator(), fake.workspaces(), .clone, "", "u"));
+    try testing.expectEqualStrings("", fake.opened);
+    try testing.expectEqualStrings("", fake.cloned);
 }
 
 fn pipedMessage(arena: std.mem.Allocator, io: std.Io) !?[]const u8 {
