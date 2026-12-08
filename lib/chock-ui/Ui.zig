@@ -2574,7 +2574,6 @@ pub const Ui = struct {
     fn resize(self: *Ui, ctx: *phantom.BuildContext) layout.Measure {
         const measure = layout.Measure.of(ctx);
         self.measure = measure;
-        _ = ctx.owner.activeView() orelse return measure;
         const media = phantom.MediaQuery.of(ctx);
         var width = media.size.width;
         var height = media.size.height;
@@ -4387,4 +4386,47 @@ test "a tap where a navigation button is drawn reaches that button" {
         try std.testing.expect(reached.people);
         try std.testing.expect(reached.providers);
     }
+}
+
+/// A window around the whole interface, for a test that mounts it without a
+/// backend. Only a `MediaQuery` tells the tree how big the window is.
+const Mounted = struct {
+    ui: *Ui,
+
+    pub const State = struct {
+        base: phantom.StateBase = .{},
+        ui: ?*Ui = null,
+
+        pub fn initState(self: *State, config: *const Mounted) !void {
+            self.ui = config.ui;
+        }
+
+        pub fn build(self: *State, ctx: *phantom.BuildContext) anyerror!phantom.Widget {
+            const ui = self.ui orelse return ctx.new(phantom.Text{ .text = "" }).widget();
+            return Ui.rootOf(ctx, ui);
+        }
+    };
+};
+
+test "the layout takes its room from the window and not from an attached view" {
+    const gpa = std.testing.allocator;
+    const ui = try Ui.init(gpa, std.testing.io, host_mod.quiet);
+    defer ui.deinit();
+    ui.showQuestion(.{ .agent_kind = "chock", .text = "Path of the project" });
+
+    const size: phantom.LogicalSize = .{ .width = 960, .height = 800 };
+    const metrics: phantom.MediaQueryData = .{ .size = size, .dpr = 1 };
+    const wrap: Mounted = .{ .ui = ui };
+    const media: phantom.MediaQuery = .{
+        .data = &metrics,
+        .child = phantom.StatefulWidget(Mounted, &wrap),
+    };
+    var harness = try phantom.testing.mount(gpa, media.widget());
+    defer harness.deinit();
+    harness.viewport = size;
+    try harness.pump();
+
+    // Zero rows gives no transcript, no approval and no question band, so a
+    // question asked before a backend attaches a view would draw nowhere.
+    try std.testing.expect(ui.rows > 0);
 }
