@@ -2427,26 +2427,24 @@ pub const Ui = struct {
         lines.append(arena, plainRow(ctx, "chock", colors.blue_light)) catch {};
         lines.append(arena, plainRow(ctx, "", colors.fg)) catch {};
 
-        const inside: usize = 44;
-        const name = self.facts.model;
-        const used = (std.unicode.utf8CountCodepoints(name) catch name.len) + 4;
-        var top: std.ArrayList(u8) = .empty;
-        top.appendSlice(arena, "\u{256D}\u{2500} ") catch {};
-        top.appendSlice(arena, name) catch {};
-        top.append(arena, ' ') catch {};
-        for (0..inside -| used) |_| top.appendSlice(arena, "\u{2500}") catch {};
-        top.appendSlice(arena, "\u{256E}") catch {};
-        var middle: std.ArrayList(u8) = .empty;
-        middle.appendSlice(arena, "\u{2502} >") catch {};
-        for (0..inside -| 3) |_| middle.append(arena, ' ') catch {};
-        middle.appendSlice(arena, "\u{2502}") catch {};
-        var bottom: std.ArrayList(u8) = .empty;
-        bottom.appendSlice(arena, "\u{2570}") catch {};
-        for (0..inside -| 1) |_| bottom.appendSlice(arena, "\u{2500}") catch {};
-        bottom.appendSlice(arena, "\u{256F}") catch {};
-        lines.append(arena, plainRow(ctx, top.items, colors.fg_muted)) catch {};
-        lines.append(arena, plainRow(ctx, middle.items, colors.fg_muted)) catch {};
-        lines.append(arena, plainRow(ctx, bottom.items, colors.fg_muted)) catch {};
+        // The box a person types into. It is drawn with a decoration and not
+        // with box characters, because the bundled faces have no glyph for the
+        // corners and a cell backend makes its own from the border.
+        const media = phantom.MediaQuery.of(ctx);
+        const room = @max(0, media.size.width - media.view_padding.left - media.view_padding.right);
+        const frame_width = @min(@max(room - 32, 0), 520);
+        lines.append(arena, ctx.new(phantom.SizedBox{
+            .width = frame_width,
+            .child = ctx.new(phantom.DecoratedBox{
+                .radius = 8,
+                .border_color = colors.fg_dim,
+                .border_width = 1,
+                .child = ctx.new(phantom.Padding{
+                    .insets = .symmetric(12, 10),
+                    .child = plainRow(ctx, ">", colors.fg_muted),
+                }).widget(),
+            }).widget(),
+        }).widget()) catch {};
         lines.append(arena, plainRow(ctx, "", colors.fg)) catch {};
 
         const rows = self.first_rows orelse &[_]start.Row{};
@@ -3170,9 +3168,11 @@ pub const Ui = struct {
                 break :marks cells;
             },
         };
+        // The caret is ASCII because the bundled faces have no block, and a
+        // window draws it as a replacement box.
         lines.add(ctx.arena, self.regionRow(ctx, std.fmt.allocPrint(
             ctx.arena,
-            answer_prompt ++ "{s}\u{2588}",
+            answer_prompt ++ "{s}_",
             .{shown},
         ) catch answer_prompt, colors.fg));
 
