@@ -601,6 +601,12 @@ pub const Ui = struct {
         self.host.invalidate();
     }
 
+    /// True while the first screen holds the window. It then draws alone,
+    /// without the application navigation.
+    pub fn firstScreenOpen(self: *const Ui) bool {
+        return self.first_rows != null and self.first_chosen == null and !self.first_left;
+    }
+
     /// The row index the person chose, once. Null when none is waiting.
     pub fn takeFirstChoice(self: *Ui) ?usize {
         const chosen = self.first_chosen orelse return null;
@@ -2017,6 +2023,9 @@ pub const Ui = struct {
     }
 
     fn view(self: *Ui, ctx: *phantom.BuildContext) phantom.Widget {
+        // The first screen takes the whole window. The application navigation
+        // belongs to a session, and no session is open behind it.
+        if (self.firstScreenOpen()) return self.bodyView(ctx);
         return self.scaffoldView(ctx);
     }
 
@@ -2351,9 +2360,7 @@ pub const Ui = struct {
     fn bodyView(self: *Ui, ctx: *phantom.BuildContext) phantom.Widget {
         const colors = phantom.ColorScheme.tokyoNight();
         const measure = self.resize(ctx);
-        if (self.first_rows != null and self.first_chosen == null and !self.first_left) {
-            return self.firstScreenView(ctx, colors);
-        }
+        if (self.firstScreenOpen()) return self.firstScreenView(ctx, colors);
         if (self.current_session.len == 0 and
             phantom.MediaQuery.of(ctx).size.width < navigation_breakpoint)
         {
