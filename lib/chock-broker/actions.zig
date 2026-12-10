@@ -1305,6 +1305,14 @@ fn gateHost(
     return found;
 }
 
+/// A URL is written on the request line as given, so a space, a control byte or DEL would end that line.
+pub fn hasUnsafeUrlByte(url: []const u8) bool {
+    for (url) |byte| {
+        if (byte < 0x21 or byte == 0x7f) return true;
+    }
+    return false;
+}
+
 fn performNetFetch(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -1312,6 +1320,7 @@ fn performNetFetch(
     a: NetFetch,
     diag: ?*?Diagnostic,
 ) PerformError!Result {
+    if (hasUnsafeUrlByte(a.url)) return error.UrlNotUsable;
     const uri = std.Uri.parse(a.url) catch return error.UrlNotUsable;
     if (!std.mem.eql(u8, uri.scheme, "http") and !std.mem.eql(u8, uri.scheme, "https")) {
         _ = diagnostic.note(diag, .{ .scheme_not_fetchable = uri.scheme });
