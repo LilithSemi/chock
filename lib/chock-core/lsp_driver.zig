@@ -536,14 +536,46 @@ pub const Driver = struct {
         return out.toOwnedSlice(arena);
     }
 
+    /// Reads a file under the work root. Every component opens with no link
+    /// followed, and a path with a `..` or a leading slash reads nothing.
     fn readSource(
         self: *const Driver,
         arena: std.mem.Allocator,
         io: std.Io,
         path: []const u8,
     ) ?[]const u8 {
-        const full = std.fs.path.join(arena, &.{ self.work_root, path }) catch return null;
-        return std.Io.Dir.cwd().readFileAlloc(io, full, arena, .limited(max_source_bytes)) catch null;
+        if (path.len == 0 or path[0] == '/') return null;
+        var root = std.Io.Dir.cwd().openDir(io, self.work_root, .{}) catch return null;
+        var held = root.handle;
+        defer {
+            if (held != root.handle) _ = std.posix.system.close(held);
+            root.close(io);
+        }
+
+        var parts = std.mem.splitScalar(u8, path, '/');
+        while (parts.next()) |part| {
+            if (part.len == 0 or std.mem.eql(u8, part, ".")) continue;
+            if (std.mem.eql(u8, part, "..")) return null;
+            const last = parts.peek() == null;
+            const name = std.mem.concatWithSentinel(arena, u8, &.{part}, 0) catch return null;
+            const next = std.posix.openat(held, name, .{
+                .ACCMODE = .RDONLY,
+                .NOFOLLOW = true,
+                .NONBLOCK = last,
+                .DIRECTORY = !last,
+                .CLOEXEC = true,
+            }, 0) catch return null;
+            if (held != root.handle) _ = std.posix.system.close(held);
+            held = next;
+            if (last) {
+                const file: std.Io.File = .{ .handle = held, .flags = .{ .nonblocking = false } };
+                const stat = file.stat(io) catch return null;
+                if (stat.kind != .file) return null;
+                var reader = file.reader(io, &.{});
+                return reader.interface.allocRemaining(arena, .limited(max_source_bytes)) catch null;
+            }
+        }
+        return null;
     }
 
     fn send(
@@ -1495,4 +1527,77 @@ test "a program that cannot be one label of a rule gets no action name at all" {
     try testing.expectEqual(@as(?[]const u8, null), actionInto(&buffer, &.{""}));
     try testing.expectEqual(@as(?[]const u8, null), actionInto(&buffer, &.{}));
     try testing.expectEqual(@as(?[]const u8, null), actionInto(&buffer, &.{"/usr/bin/"}));
+}
+
+test "a path that leaves the workspace by dot dot reads nothing" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var temp = testing.tmpDir(.{});
+    defer temp.cleanup();
+    var where: [std.fs.max_path_bytes]u8 = undefined;
+    const base = where[0..try temp.dir.realPath(testing.io, &where)];
+
+    try temp.dir.createDirPath(testing.io, "work");
+    try temp.dir.writeFile(testing.io, .{ .sub_path = "outside.txt", .data = "host secret" });
+    try temp.dir.symLink(testing.io, "../outside.txt", "work/link", .{});
+
+    const driver = Driver{
+        .gpa = testing.allocator,
+        .process = undefined,
+        .request = undefined,
+        .work_root = try std.fs.path.join(arena, &.{ base, "work" }),
+        .sandbox_root = "/srv/project",
+    };
+
+    try testing.expectEqual(@as(?[]const u8, null), driver.readSource(arena, testing.io, "../outside.txt"));
+}
+test "a path that leaves the workspace by a link reads nothing" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var temp = testing.tmpDir(.{});
+    defer temp.cleanup();
+    var where: [std.fs.max_path_bytes]u8 = undefined;
+    const base = where[0..try temp.dir.realPath(testing.io, &where)];
+
+    try temp.dir.createDirPath(testing.io, "work");
+    try temp.dir.writeFile(testing.io, .{ .sub_path = "outside.txt", .data = "host secret" });
+    try temp.dir.symLink(testing.io, "../outside.txt", "work/link", .{});
+
+    const driver = Driver{
+        .gpa = testing.allocator,
+        .process = undefined,
+        .request = undefined,
+        .work_root = try std.fs.path.join(arena, &.{ base, "work" }),
+        .sandbox_root = "/srv/project",
+    };
+
+    try testing.expectEqual(@as(?[]const u8, null), driver.readSource(arena, testing.io, "link"));
+}
+
+test "a fifo in the workspace reads nothing and does not block" {
+    if (comptime @import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var temp = testing.tmpDir(.{});
+    defer temp.cleanup();
+    var where: [std.fs.max_path_bytes]u8 = undefined;
+    const base = where[0..try temp.dir.realPath(testing.io, &where)];
+    try temp.dir.createDirPath(testing.io, "work");
+    const fifo = try std.fmt.allocPrintSentinel(arena, "{s}/work/pipe", .{base}, 0);
+    try testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(std.os.linux.mknod(fifo, std.os.linux.S.IFIFO | 0o600, 0)));
+
+    const driver = Driver{
+        .gpa = testing.allocator,
+        .process = undefined,
+        .request = undefined,
+        .work_root = try std.fs.path.join(arena, &.{ base, "work" }),
+        .sandbox_root = "/srv/project",
+    };
+    try testing.expectEqual(@as(?[]const u8, null), driver.readSource(arena, testing.io, "pipe"));
 }

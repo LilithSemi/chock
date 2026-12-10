@@ -14246,10 +14246,13 @@ fn guestShares(
         try wanted.append(arena, .{ .host_path = dir, .writable = true });
     }
     if (started.scratch_dir) |dir| {
-        try wanted.append(arena, .{ .host_path = dir, .writable = true });
+        const mounted = try std.fs.path.join(arena, &.{ dir, chock_core.scratchpad.scratch_leaf });
+        try wanted.append(arena, .{ .host_path = mounted, .writable = true });
+        const children = try std.fs.path.join(arena, &.{ dir, chock_core.scratchpad.agents_leaf });
+        try wanted.append(arena, .{ .host_path = children, .writable = false });
     }
     if (started.tasks_dir) |dir| {
-        try wanted.append(arena, .{ .host_path = dir, .writable = true });
+        try wanted.append(arena, .{ .host_path = dir, .writable = false });
     }
     if (started.memory_dir) |dir| {
         try wanted.append(arena, .{ .host_path = dir, .writable = true });

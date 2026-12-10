@@ -4640,8 +4640,21 @@ fn guestShares(
         return null;
 
     const scratch_dir = session_paths.scratchpadDir(arena, daemon.env, id) catch return null;
-    session_paths.createDirAll(daemon.io, scratch_dir) catch return null;
-    grant(arena, &out, daemon.io, resolvedOr(daemon.io, scratch_dir, &resolve_buffer), true) catch
+    chock_core.scratchpad.makeLayout(daemon.io, scratch_dir, null) catch return null;
+    const scratch_mount = std.fs.path.join(arena, &.{ scratch_dir, chock_core.scratchpad.scratch_leaf }) catch
+        return null;
+    grant(arena, &out, daemon.io, resolvedOr(daemon.io, scratch_mount, &resolve_buffer), true) catch
+        return null;
+    const tasks_mount = std.fs.path.join(arena, &.{ scratch_dir, chock_core.scratchpad.tasks_leaf }) catch
+        return null;
+    grant(arena, &out, daemon.io, resolvedOr(daemon.io, tasks_mount, &resolve_buffer), false) catch
+        return null;
+    const agents_mount = std.fs.path.join(arena, &.{ scratch_dir, chock_core.scratchpad.agents_leaf }) catch
+        return null;
+    grant(arena, &out, daemon.io, resolvedOr(daemon.io, agents_mount, &resolve_buffer), false) catch
+        return null;
+    const stage_mount = chock_core.scratchpad.stageDir(arena, scratch_dir) catch return null;
+    grant(arena, &out, daemon.io, resolvedOr(daemon.io, stage_mount, &resolve_buffer), true) catch
         return null;
 
     const memory_dir = session_paths.memoryDir(arena, daemon.env, root) catch return null;
@@ -6425,7 +6438,9 @@ test "a guest's grant holds every directory its session offers" {
         paths.work,
         project,
         try session_paths.cacheDir(arena, &env, project),
-        try session_paths.scratchpadDir(arena, &env, &id),
+        try std.fs.path.join(arena, &.{ try session_paths.scratchpadDir(arena, &env, &id), "scratch" }),
+        try std.fs.path.join(arena, &.{ try session_paths.scratchpadDir(arena, &env, &id), "tasks" }),
+        try std.fs.path.join(arena, &.{ try session_paths.scratchpadDir(arena, &env, &id), "agents" }),
         try session_paths.memoryDir(arena, &env, project),
         (try run_cmd.toolStagingDir(arena, try session_paths.scratchpadDir(arena, &env, &id))).?,
     };
@@ -6676,6 +6691,51 @@ test "a session is granted nothing it never asks for" {
         for (shares) |share| {
             if (!vmm.shareCovers(one, share.host_path)) continue;
             const message = try std.fmt.allocPrint(arena, "{s} is granted as {s}\n", .{ one, share.name });
+            try testing.expectEqualStrings("", message);
+        }
+    }
+}
+
+test "no writable guest share holds the task or supervisor directories" {
+    const gpa = testing.allocator;
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const io = testing.io;
+
+    var said: tty.Capture = undefined;
+    said.start(io, gpa);
+    defer said.stop(io);
+
+    var temp = testing.tmpDir(.{});
+    defer temp.cleanup();
+    var where: [std.fs.max_path_bytes]u8 = undefined;
+    const length = try temp.dir.realPath(io, &where);
+    const base = where[0..length];
+
+    const project = try std.fs.path.join(arena, &.{ base, "project" });
+    try session_paths.createDirAll(io, project);
+
+    var env = std.process.Environ.Map.init(arena);
+    try env.put("HOME", try std.fs.path.join(arena, &.{ base, "home" }));
+    try env.put("XDG_STATE_HOME", try std.fs.path.join(arena, &.{ base, "state" }));
+    try env.put("XDG_DATA_HOME", try std.fs.path.join(arena, &.{ base, "data" }));
+    try env.put("TMPDIR", try std.fs.path.join(arena, &.{ base, "tmp" }));
+
+    var daemon: Daemon = .{ .gpa = gpa, .io = io, .exe_path = "chock", .env = &env };
+    const id = session_paths.newId(io);
+
+    const shares = guestShares(arena, &daemon, &id, project).?;
+
+    const scratch = try session_paths.scratchpadDir(arena, &env, &id);
+    for ([_][]const u8{ "tasks", "supervisors", "tasks/supervisors" }) |leaf| {
+        const inside = try std.fs.path.join(arena, &.{ scratch, leaf });
+        for (shares) |share| {
+            if (!share.writable) continue;
+            if (!vmm.shareCovers(inside, share.host_path)) continue;
+            const message = try std.fmt.allocPrint(arena, "writable share {s} holds {s}\n", .{ share.host_path, inside });
             try testing.expectEqualStrings("", message);
         }
     }

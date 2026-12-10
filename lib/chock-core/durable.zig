@@ -56,6 +56,21 @@ pub fn beginSupervisor() void {
     }
 }
 
+// The standard library declares no `getpgid`, so this names the one in libc.
+extern "c" fn getpgid(pid: Pid) Pid;
+
+/// A supervisor calls setsid, so its group id is its own pid. A pid read from
+/// disk that is not a group leader cannot be a supervisor this table made.
+pub fn isSupervisorLeader(pid: Pid) bool {
+    if (pid <= 0) return false;
+    if (comptime builtin.os.tag == .macos) return getpgid(pid) == pid;
+    if (comptime builtin.os.tag == .linux) {
+        const group = std.os.linux.getpgid(pid);
+        return std.os.linux.errno(group) == .SUCCESS and group == @as(usize, @intCast(pid));
+    }
+    return false;
+}
+
 pub fn terminate(pid: Pid) void {
     if (pid <= 0) return;
     if (comptime builtin.os.tag == .macos) {

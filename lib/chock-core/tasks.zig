@@ -369,11 +369,13 @@ pub const Table = struct {
                 allocator.free(lease.command);
             }
             self.started = @max(self.started, number);
-            self.supervisors[number - 1] = lease.supervisor_pid;
+            // The pid came off disk, so it is kept only when it is a group leader.
+            const adopted: SupervisorPid = if (durable.isSupervisorLeader(lease.supervisor_pid)) lease.supervisor_pid else 0;
+            self.supervisors[number - 1] = adopted;
             writeLeaseValue(self.gpa, io, self.dir, .{
                 .task_id = &id,
                 .command = lease.command,
-                .supervisor_pid = lease.supervisor_pid,
+                .supervisor_pid = adopted,
                 .owner_pid = durable.currentPid(),
                 .cancel_requested = lease.cancel_requested,
             }) catch return error.OutOfMemory;
@@ -391,14 +393,16 @@ pub const Table = struct {
             allocator.free(lease.command);
         }
         if (lease.owner_pid != durable.currentPid()) return false;
+        const supervisor = self.supervisors[number - 1];
+        if (supervisor <= 0) return false;
         writeLeaseValue(allocator, io, self.dir, .{
             .task_id = lease.task_id,
             .command = lease.command,
-            .supervisor_pid = lease.supervisor_pid,
+            .supervisor_pid = supervisor,
             .owner_pid = lease.owner_pid,
             .cancel_requested = true,
         }) catch return false;
-        durable.terminate(lease.supervisor_pid);
+        durable.terminate(supervisor);
         return true;
     }
 
@@ -530,10 +534,24 @@ const Job = struct {
 };
 
 fn writeOutput(io: std.Io, path: []const u8, bytes: []const u8) u64 {
-    var file = std.Io.Dir.createFileAbsolute(io, path, .{
-        .permissions = .fromMode(0o600),
-    }) catch return 0;
+    const parent = std.fs.path.dirname(path) orelse return 0;
+    var dir = std.Io.Dir.openDirAbsolute(io, parent, .{}) catch return 0;
+    defer dir.close(io);
+    var name: [std.fs.max_path_bytes]u8 = undefined;
+    const leaf = std.fmt.bufPrintSentinel(&name, "{s}", .{std.fs.path.basename(path)}, 0) catch return 0;
+    // A link at the leaf makes the open fail, and a file this table wrote is rewritten.
+    const fd = std.posix.openat(dir.handle, leaf, .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .NOFOLLOW = true,
+        .NONBLOCK = true,
+        .CLOEXEC = true,
+    }, 0o600) catch return 0;
+    var file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
     defer file.close(io);
+    const stat = file.stat(io) catch return 0;
+    if (stat.kind != .file) return 0;
     file.writeStreamingAll(io, bytes) catch return 0;
     return bytes.len;
 }
@@ -1018,4 +1036,114 @@ test "the background bound is far above a tool call's own, and is still a bound"
     const call_bound = @import("tools.zig").default_timeout_ns;
     try testing.expect(default_timeout_ns > call_bound);
     try testing.expectEqual(@as(u64, 30 * 60 * std.time.ns_per_s), default_timeout_ns);
+}
+
+test "task output written through a symlink fails and leaves the target alone" {
+    var temp = testing.tmpDir(.{});
+    defer temp.cleanup();
+    var where: [std.fs.max_path_bytes]u8 = undefined;
+    const base = where[0..try temp.dir.realPath(testing.io, &where)];
+
+    try temp.dir.writeFile(testing.io, .{ .sub_path = "target", .data = "host file" });
+    try temp.dir.symLink(testing.io, "target", "task-01.out", .{});
+
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buffer, "{s}/task-01.out", .{base});
+    const written = writeOutput(testing.io, path, "payload");
+
+    var read: [64]u8 = undefined;
+    const after = try temp.dir.readFile(testing.io, "target", &read);
+    try testing.expectEqualStrings("host file", after);
+    try testing.expectEqual(@as(u64, 0), written);
+}
+
+test "cancel signals only the supervisor the table started, never a pid from the lease" {
+    if (comptime !durable_supervisors) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var fake = FakeRunner{ .output = "unused" };
+    var harness = try TestTable.init(gpa, &fake);
+    defer harness.deinit(gpa);
+
+    const victim = try std.process.spawn(testing.io, .{
+        .argv = &.{ "sleep", "30" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    const victim_pid: SupervisorPid = victim.id.?;
+
+    try writeLeaseValue(gpa, testing.io, harness.dir, .{
+        .task_id = "task-01",
+        .command = "make test",
+        .supervisor_pid = victim_pid,
+        .owner_pid = durable.currentPid(),
+    });
+    harness.table.supervisors[0] = 0;
+    _ = harness.table.cancel(gpa, testing.io, "task-01");
+
+    var waited: usize = 0;
+    var tries: usize = 0;
+    while (tries < 20) : (tries += 1) {
+        waited = reapIfEnded(victim_pid, true);
+        if (waited != 0) break;
+        std.Io.sleep(testing.io, .fromMilliseconds(50), .awake) catch {};
+    }
+    if (waited == 0) {
+        std.posix.kill(victim_pid, .KILL) catch {};
+        _ = reapIfEnded(victim_pid, false);
+    }
+    try testing.expectEqual(@as(usize, 0), waited);
+}
+
+// The standard library spells `waitpid` differently on each platform. With
+// `no_hang` the answer is zero while the child still runs.
+fn reapIfEnded(pid: SupervisorPid, no_hang: bool) usize {
+    var status: i32 = 0;
+    if (comptime @import("builtin").os.tag == .linux) {
+        const flags: u32 = if (no_hang) std.os.linux.W.NOHANG else 0;
+        return std.os.linux.waitpid(pid, &status, flags);
+    }
+    const answered = std.c.waitpid(pid, &status, if (no_hang) 1 else 0);
+    return if (answered <= 0) 0 else @intCast(answered);
+}
+
+test "task output is rewritten over a regular file the table wrote" {
+    var temp = testing.tmpDir(.{});
+    defer temp.cleanup();
+    var where: [std.fs.max_path_bytes]u8 = undefined;
+    const base = where[0..try temp.dir.realPath(testing.io, &where)];
+
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buffer, "{s}/task-01.out", .{base});
+    try testing.expectEqual(@as(u64, 5), writeOutput(testing.io, path, "first"));
+    try testing.expectEqual(@as(u64, 6), writeOutput(testing.io, path, "second"));
+
+    var read: [64]u8 = undefined;
+    try testing.expectEqualStrings("second", try temp.dir.readFile(testing.io, "task-01.out", &read));
+}
+
+test "the output of a dead supervisor that wrote it is kept and reported" {
+    if (comptime !durable_supervisors) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var fake = FakeRunner{ .output = "unused" };
+    var harness = try TestTable.init(gpa, &fake);
+    defer harness.deinit(gpa);
+
+    try writeLeaseValue(gpa, testing.io, harness.dir, .{
+        .task_id = "task-01",
+        .command = "make test",
+        .supervisor_pid = 2_000_000_000,
+        .owner_pid = durable.currentPid(),
+    });
+    const host_path = try hostPathFor(gpa, harness.dir, "task-01");
+    defer gpa.free(host_path);
+    try testing.expectEqual(@as(u64, 7), writeOutput(testing.io, host_path, "partial"));
+
+    const completion = try deadCompletion(gpa, testing.io, harness.dir, "task-01");
+    defer {
+        gpa.free(completion.id);
+        gpa.free(completion.command);
+        gpa.free(completion.output_path);
+    }
+    try testing.expect(completion.output_bytes != 0);
 }
