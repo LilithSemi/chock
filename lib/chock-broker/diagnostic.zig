@@ -271,7 +271,7 @@ pub const Diagnostic = union(enum) {
             ),
             .object_not_moved => |fault| try writer.print(
                 "the object {s} could not be put in the project: {s}",
-                .{ fault.path, @errorName(fault.err) },
+                .{ fault.path, objectFaultText(fault.err) },
             ),
             .model_not_on_roster => |alias| try writer.print(
                 "the roster of this session does not name the model {s}",
@@ -424,6 +424,16 @@ pub const Diagnostic = union(enum) {
 };
 
 /// A site that hands one over must release it itself when this answers false.
+fn objectFaultText(err: anyerror) []const u8 {
+    return switch (err) {
+        error.ObjectDoesNotHashToItsName => "its bytes do not hash to the name it is filed under, so it is not that object",
+        error.SymLinkLoop => "the entry in the scratch store is a symbolic link",
+        error.ObjectNotAFile => "the entry in the scratch store is not a regular file",
+        error.ObjectCopyFailed => "reading the scratch entry or writing the project copy failed",
+        else => @errorName(err),
+    };
+}
+
 pub fn note(out: ?*?Diagnostic, value: Diagnostic) bool {
     const slot = out orelse return false;
     if (slot.* != null) return false;
@@ -617,4 +627,16 @@ test "a refused host tells the person the rule to write, and never tells them to
     } };
     const nothing = try std.fmt.bufPrint(&none_buffer, "{f}", .{&unnamed});
     try testing.expect(std.mem.indexOf(u8, nothing, "not a host name") != null);
+}
+
+test "a refused object names the object and the reason" {
+    var buffer: [512]u8 = undefined;
+    const forged = Diagnostic{ .object_not_moved = .{ .path = "abab", .err = error.ObjectDoesNotHashToItsName } };
+    const said = try std.fmt.bufPrint(&buffer, "{f}", .{&forged});
+    try testing.expect(std.mem.indexOf(u8, said, "abab") != null);
+    try testing.expect(std.mem.indexOf(u8, said, "do not hash to the name") != null);
+
+    const link = Diagnostic{ .object_not_moved = .{ .path = "abab", .err = error.SymLinkLoop } };
+    const linked = try std.fmt.bufPrint(&buffer, "{f}", .{&link});
+    try testing.expect(std.mem.indexOf(u8, linked, "symbolic link") != null);
 }

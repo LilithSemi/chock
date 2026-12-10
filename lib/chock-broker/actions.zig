@@ -174,6 +174,8 @@ pub const WorkspaceApply = struct {
         },
         diag: ?*?Diagnostic,
     ) DescribeError!WorkspaceApply {
+        try checkScratchStoreShape(io, params.scratch_object_store, diag);
+
         var repo = try integrate.openRepository(arena, io, params.repository, .{ .alternate_directories = &.{params.scratch_object_store} }, diag);
         defer repo.deinit();
 
@@ -219,8 +221,8 @@ pub const WorkspaceApply = struct {
     }
 };
 
-/// What a person reads before work lands: the diff from `old_id`, or for a new ref the commit
-/// itself, headed by its id and subject as `git show` does.
+/// What a person reads before work lands: the diff from `old_id`, or for a new ref everything
+/// since the merge base with HEAD, headed by the id and subject of the newest commit.
 fn describeChange(
     arena: std.mem.Allocator,
     repo: *ziggit.Repository,
@@ -247,13 +249,27 @@ fn describeChange(
             return integrate.refused(arena, diag, new_id, err, &fault);
         const subject = try integrate.subjectOf(arena, commit.message);
         text.writer.print("{s}\n{s}\n\n\n", .{ new_id, subject }) catch return error.OutOfMemory;
-        // `git show` diffs a commit against its first parent, and a root commit against nothing.
-        const base: ?ziggit.Oid = if (commit.parents.len > 0) blk: {
-            const parent = repo.odb.readAlloc(arena, commit.parents[0], integrate.max_commit_bytes, &fault) catch |err|
-                return integrate.refused(arena, diag, "the parent of the commit", err, &fault);
-            const parent_commit = ziggit.Commit.parse(arena, repo.format, parent) catch |err|
-                return integrate.refused(arena, diag, "the parent of the commit", err, &fault);
-            break :blk parent_commit.tree;
+        // The ref does not exist yet, so everything since the branch's tip lands.
+        const tip: ?ziggit.Oid = repo.refs.resolve("HEAD", &fault) catch |err| switch (err) {
+            error.RefNotFound => null,
+            else => return integrate.refused(arena, diag, "HEAD", err, &fault),
+        };
+        const fork: ?ziggit.Oid = if (tip) |at|
+            ziggit.mergeBase(arena, repo, at, new, &fault) catch |err|
+                return integrate.refused(arena, diag, "the base of the commits to apply", err, &fault)
+        else
+            null;
+        // A commit the branch holds already has no range, so it shows as `git show` does: against its first parent.
+        const from: ?ziggit.Oid = if (fork) |id| blk: {
+            if (!id.eql(new)) break :blk id;
+            break :blk if (commit.parents.len > 0) commit.parents[0] else null;
+        } else null;
+        const base: ?ziggit.Oid = if (from) |id| blk: {
+            const base_bytes = repo.odb.readAlloc(arena, id, integrate.max_commit_bytes, &fault) catch |err|
+                return integrate.refused(arena, diag, "the base of the commits to apply", err, &fault);
+            const base_commit = ziggit.Commit.parse(arena, repo.format, base_bytes) catch |err|
+                return integrate.refused(arena, diag, "the base of the commits to apply", err, &fault);
+            break :blk base_commit.tree;
         } else null;
         changes = ziggit.diffTrees(arena, &repo.odb, base, commit.tree, review_diff, &fault) catch |err|
             return integrate.refused(arena, diag, "the diff to apply", err, &fault);
@@ -295,6 +311,30 @@ fn readRef(
     };
     var hex: [ziggit.Oid.max_formatted_length]u8 = undefined;
     return arena.dupe(u8, id.toHex(&hex));
+}
+
+/// Runs before the host reads anything from the scratch store, so a pack is never parsed and an
+/// `info/alternates` file the session wrote never names a directory for the host to read.
+fn checkScratchStoreShape(
+    io: std.Io,
+    path: []const u8,
+    diag: ?*?Diagnostic,
+) DescribeError!void {
+    var dir = std.Io.Dir.openDirAbsolute(io, path, .{ .iterate = true }) catch |err| {
+        _ = diagnostic.note(diag, .{ .scratch_store_unreadable = .{ .path = path, .err = err } });
+        return error.Unexpected;
+    };
+    defer dir.close(io);
+
+    if (dir.access(io, "info/alternates", .{ .follow_symlinks = false })) |_| {
+        return error.AlternatesFound;
+    } else |_| {}
+
+    var packs = dir.openDir(io, "pack", .{ .iterate = true, .follow_symlinks = false }) catch return;
+    defer packs.close(io);
+    var it = packs.iterate();
+    const first = it.next(io) catch return error.PackedObjectsFound;
+    if (first != null) return error.PackedObjectsFound;
 }
 
 /// A pack file refuses the description; only `git gc` writes one, and Chock never runs it.
@@ -847,6 +887,7 @@ pub const PerformError = error{
 pub const DescribeError = git.Error || error{
     GitFailed,
     PackedObjectsFound,
+    AlternatesFound,
 };
 
 pub const Error = Broker.Error || PerformError;
@@ -1510,7 +1551,7 @@ fn performWorkspaceApply(
         const target = try objectPath(gpa, a.project_object_store, id);
         defer gpa.free(target);
 
-        std.Io.Dir.copyFileAbsolute(source, target, io, .{ .make_path = true }) catch |err| switch (err) {
+        copyVerifiedObject(io, source, target, id) catch |err| switch (err) {
             error.FileNotFound => {
                 // git skips an object it can read through the alternate; an earlier apply left this one.
                 std.Io.Dir.accessAbsolute(io, target, .{}) catch {
@@ -1598,6 +1639,90 @@ fn objectPath(gpa: std.mem.Allocator, store: []const u8, id: []const u8) std.mem
         std.fs.path.sep,
         id[2..],
     });
+}
+
+/// Streams the scratch object from one descriptor, opened without following a link, into an
+/// unnamed file of the project store. The bytes in that file are then inflated and hashed, and
+/// the file takes the object's name only if the hash is that name. An object the project holds
+/// already stays as it is.
+fn copyVerifiedObject(
+    io: std.Io,
+    source: []const u8,
+    target: []const u8,
+    id: []const u8,
+) !void {
+    // NONBLOCK keeps a FIFO from blocking the open, and the descriptor is checked after it.
+    const fd = try std.posix.openat(std.posix.AT.FDCWD, source, .{
+        .ACCMODE = .RDONLY,
+        .NOFOLLOW = true,
+        .NONBLOCK = true,
+        .CLOEXEC = true,
+    }, 0);
+    var file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+    defer file.close(io);
+    const opened = try file.stat(io);
+    if (opened.kind != .file) return error.ObjectNotAFile;
+
+    var atomic = try std.Io.Dir.cwd().createFileAtomic(io, target, .{
+        .make_path = true,
+        .permissions = .fromMode(0o444),
+    });
+    defer atomic.deinit(io);
+
+    var read_buffer: [4096]u8 = undefined;
+    var write_buffer: [4096]u8 = undefined;
+    var from = file.reader(io, &read_buffer);
+    var to = atomic.file.writer(io, &write_buffer);
+    _ = from.interface.streamRemaining(&to.interface) catch return error.ObjectCopyFailed;
+    to.interface.flush() catch return error.ObjectCopyFailed;
+
+    var check_buffer: [4096]u8 = undefined;
+    var written = atomic.file.reader(io, &check_buffer);
+    try checkObjectStream(&written.interface, id);
+
+    atomic.link(io) catch |err| switch (err) {
+        error.PathAlreadyExists => {},
+        else => |e| return e,
+    };
+}
+
+/// A loose object is a zlib stream of `<kind> <size>\0<payload>`, and its name is the hash of
+/// the inflated bytes. Nothing may follow the stream.
+fn checkObjectStream(source: *std.Io.Reader, id: []const u8) error{ObjectDoesNotHashToItsName}!void {
+    const format: ziggit.Format = if (id.len == 40) .sha1 else .sha256;
+    var window: [std.compress.flate.max_window_len]u8 = undefined;
+    var inflate = std.compress.flate.Decompress.init(source, .zlib, &window);
+    const stream = &inflate.reader;
+
+    const header = stream.takeSentinel(0) catch return error.ObjectDoesNotHashToItsName;
+    const space = std.mem.indexOfScalar(u8, header, ' ') orelse return error.ObjectDoesNotHashToItsName;
+    const kinds = [_][]const u8{ "blob", "tree", "commit", "tag" };
+    for (kinds) |kind| {
+        if (std.mem.eql(u8, kind, header[0..space])) break;
+    } else return error.ObjectDoesNotHashToItsName;
+    const digits = header[space + 1 ..];
+    if (digits.len > 1 and digits[0] == '0') return error.ObjectDoesNotHashToItsName;
+    for (digits) |c| if (!std.ascii.isDigit(c)) return error.ObjectDoesNotHashToItsName;
+    const size = std.fmt.parseInt(u64, digits, 10) catch return error.ObjectDoesNotHashToItsName;
+
+    var hasher = ziggit.Hasher.init(format);
+    hasher.update(header);
+    hasher.update(&.{0});
+    var seen: u64 = 0;
+    while (true) {
+        const chunk = stream.peekGreedy(1) catch |err| switch (err) {
+            error.EndOfStream => break,
+            error.ReadFailed => return error.ObjectDoesNotHashToItsName,
+        };
+        hasher.update(chunk);
+        seen += chunk.len;
+        stream.toss(chunk.len);
+    }
+    if (seen != size) return error.ObjectDoesNotHashToItsName;
+    if (source.peekByte()) |_| return error.ObjectDoesNotHashToItsName else |_| {}
+
+    var hex: [ziggit.Oid.max_formatted_length]u8 = undefined;
+    if (!std.ascii.eqlIgnoreCase(hasher.final().toHex(&hex), id)) return error.ObjectDoesNotHashToItsName;
 }
 
 /// An id becomes a path, so only a hexadecimal SHA-1 or SHA-256 name passes.
@@ -2154,6 +2279,208 @@ test "a new ref is described by the commit's id, its subject and what it adds, a
     _ = try gitOk(arena, &project.env, project.root_path, &.{ "commit", "-m", "a subject that\nwraps\n\nand a body" });
     const child = try gitOk(arena, &project.env, project.root_path, &.{ "rev-parse", "HEAD" });
     try expectChangeAgrees(&project, arena, "", child);
+}
+
+test "the first apply of a session describes every commit that lands, not the last one" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var project = try TestProject.init(gpa, tmp);
+    defer project.deinit();
+
+    var session = try TestSession.init(gpa, &project);
+    defer session.deinit(&project);
+
+    const first_id = try session.commit("hostile.txt", "the hostile first change\n", "first");
+    defer gpa.free(first_id);
+    const new_id = try session.commit("small.txt", "the small last change\n", "second");
+    defer gpa.free(new_id);
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const apply = try WorkspaceApply.describing(arena, io, .{
+        .repository = project.root_path,
+        .scratch_object_store = session.worktree.object_store_source,
+        .ref = "refs/chock/01SESSION",
+        .new_id = new_id,
+        .wanted = .{ .none = .nobody_answered },
+    }, null);
+    try testing.expectEqualStrings("", apply.old_id);
+    try testing.expect(std.mem.indexOf(u8, apply.diff, "the small last change") != null);
+    try testing.expect(std.mem.indexOf(u8, apply.diff, "the hostile first change") != null);
+}
+
+fn projectObjectPath(arena: std.mem.Allocator, project: *const TestProject, id: []const u8) ![]u8 {
+    const store = try std.fs.path.join(arena, &.{ project.root_path, ".git", "objects" });
+    return objectPath(arena, store, id);
+}
+
+test "an apply refuses a scratch object whose bytes do not hash to its name" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var project = try TestProject.init(gpa, tmp);
+    defer project.deinit();
+
+    var session = try TestSession.init(gpa, &project);
+    defer session.deinit(&project);
+
+    const new_id = try session.commit("agent.txt", "the agent wrote this\n", "work from the session");
+    defer gpa.free(new_id);
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const forged_id = "abababababababababababababababababababab";
+    const forged = try objectPath(arena, session.worktree.object_store_source, forged_id);
+    try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(forged).?);
+    try writeFileAbsolute(io, forged, "these bytes hash to some other name");
+
+    const ctx = Context{ .env = &project.env };
+    const apply = try WorkspaceApply.describing(arena, io, .{
+        .repository = project.root_path,
+        .scratch_object_store = session.worktree.object_store_source,
+        .ref = "refs/chock/01SESSION",
+        .new_id = new_id,
+        .wanted = .{ .none = .nobody_answered },
+    }, null);
+
+    try testing.expectError(error.WriteFailed, askAndAnswer(gpa, io, .approved_by_user, ctx, testAsk(.{ .workspace_apply = apply })));
+
+    const target = try projectObjectPath(arena, &project, forged_id);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, target, .{}));
+}
+
+test "an apply keeps the bytes of an object the project store already holds" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var project = try TestProject.init(gpa, tmp);
+    defer project.deinit();
+
+    var session = try TestSession.init(gpa, &project);
+    defer session.deinit(&project);
+
+    const new_id = try session.commit("agent.txt", "the agent wrote this\n", "work from the session");
+    defer gpa.free(new_id);
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const existing_id = try gitOk(arena, &project.env, project.root_path, &.{ "rev-parse", "HEAD:tracked.txt" });
+    const target = try projectObjectPath(arena, &project, existing_id);
+    const before = try std.Io.Dir.cwd().readFileAlloc(io, target, arena, .limited(4096));
+
+    const planted = try objectPath(arena, session.worktree.object_store_source, existing_id);
+    try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(planted).?);
+    try writeFileAbsolute(io, planted, "planted bytes");
+
+    const ctx = Context{ .env = &project.env };
+    const apply = try WorkspaceApply.describing(arena, io, .{
+        .repository = project.root_path,
+        .scratch_object_store = session.worktree.object_store_source,
+        .ref = "refs/chock/01SESSION",
+        .new_id = new_id,
+        .wanted = .{ .none = .nobody_answered },
+    }, null);
+
+    try testing.expectError(error.WriteFailed, askAndAnswer(gpa, io, .approved_by_user, ctx, testAsk(.{ .workspace_apply = apply })));
+
+    const after = try std.Io.Dir.cwd().readFileAlloc(io, target, arena, .limited(4096));
+    try testing.expectEqualSlices(u8, before, after);
+}
+
+test "an apply refuses a scratch entry that became a symlink after the description" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var project = try TestProject.init(gpa, tmp);
+    defer project.deinit();
+
+    var session = try TestSession.init(gpa, &project);
+    defer session.deinit(&project);
+
+    const new_id = try session.commit("agent.txt", "the agent wrote this\n", "work from the session");
+    defer gpa.free(new_id);
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const ctx = Context{ .env = &project.env };
+    const apply = try WorkspaceApply.describing(arena, io, .{
+        .repository = project.root_path,
+        .scratch_object_store = session.worktree.object_store_source,
+        .ref = "refs/chock/01SESSION",
+        .new_id = new_id,
+        .wanted = .{ .none = .nobody_answered },
+    }, null);
+
+    const blob_spec = try std.fmt.allocPrint(arena, "{s}:agent.txt", .{new_id});
+    const blob_id = try gitOk(arena, &session.env, session.worktree.path, &.{ "rev-parse", blob_spec });
+    const entry = try objectPath(arena, session.worktree.object_store_source, blob_id);
+    const secret = try std.fs.path.join(arena, &.{ project.scratch_path, "host-secret.txt" });
+    try writeFileAbsolute(io, secret, "a file of the host\n");
+    try std.Io.Dir.deleteFileAbsolute(io, entry);
+    try std.Io.Dir.cwd().symLink(io, secret, entry, .{});
+
+    try testing.expectError(error.WriteFailed, askAndAnswer(gpa, io, .approved_by_user, ctx, testAsk(.{ .workspace_apply = apply })));
+
+    const target = try projectObjectPath(arena, &project, blob_id);
+    const landed = std.Io.Dir.cwd().readFileAlloc(io, target, arena, .limited(4096)) catch return;
+    try testing.expect(!std.mem.eql(u8, landed, "a file of the host\n"));
+}
+
+test "an apply refuses a scratch entry that became a FIFO after the description without blocking" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var project = try TestProject.init(gpa, tmp);
+    defer project.deinit();
+
+    var session = try TestSession.init(gpa, &project);
+    defer session.deinit(&project);
+
+    const new_id = try session.commit("agent.txt", "the agent wrote this\n", "work from the session");
+    defer gpa.free(new_id);
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const ctx = Context{ .env = &project.env };
+    const apply = try WorkspaceApply.describing(arena, io, .{
+        .repository = project.root_path,
+        .scratch_object_store = session.worktree.object_store_source,
+        .ref = "refs/chock/01SESSION",
+        .new_id = new_id,
+        .wanted = .{ .none = .nobody_answered },
+    }, null);
+
+    const blob_spec = try std.fmt.allocPrint(arena, "{s}:agent.txt", .{new_id});
+    const blob_id = try gitOk(arena, &session.env, session.worktree.path, &.{ "rev-parse", blob_spec });
+    const entry = try objectPath(arena, session.worktree.object_store_source, blob_id);
+    try std.Io.Dir.deleteFileAbsolute(io, entry);
+    const entry_z = try arena.dupeSentinel(u8, entry, 0);
+    const made = std.os.linux.mknodat(std.posix.AT.FDCWD, entry_z, std.os.linux.S.IFIFO | 0o600, 0);
+    try testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(made));
+
+    try testing.expectError(error.WriteFailed, askAndAnswer(gpa, io, .approved_by_user, ctx, testAsk(.{ .workspace_apply = apply })));
 }
 
 test "a refused workspace.apply leaves the user's repository byte for byte unchanged" {
