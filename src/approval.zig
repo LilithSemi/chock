@@ -244,10 +244,14 @@ pub const Terminal = struct {
             return .canceled;
         };
         defer self.gpa.free(action);
+        const recorded = Broker.recordableDecision(self.gpa, io, self.storage, request_id, decision) catch |err| {
+            self.report(err, "the answer could not be recorded");
+            return .canceled;
+        };
 
         _ = self.locked.append(self.gpa, io, .{ .approval_response = .{
             .request_id = request_id,
-            .decision = decision,
+            .decision = recorded,
             .responder = responder,
             .action = action,
         } }, std.Io.Timestamp.now(io, .real).toMilliseconds()) catch |err| {
@@ -408,10 +412,14 @@ pub const Display = struct {
             return .canceled;
         };
         defer self.gpa.free(action);
+        const recorded = Broker.recordableDecision(self.gpa, io, self.storage, request_id, decision) catch |err| {
+            self.report(err, "the answer could not be recorded");
+            return .canceled;
+        };
 
         _ = self.locked.append(self.gpa, io, .{ .approval_response = .{
             .request_id = request_id,
-            .decision = decision,
+            .decision = recorded,
             .responder = display_responder,
             .action = action,
         } }, std.Io.Timestamp.now(io, .real).toMilliseconds()) catch |err| {
@@ -490,6 +498,14 @@ pub fn promptText(
     const reason = try agentLine(gpa, request.reason);
     defer gpa.free(reason);
     try text.print(gpa, "  reason   {s}\n", .{reason});
+    if (chock_proto.state.SessionGrants.grantableRequest(request.action, request.source)) {
+        if (request.scope.len != 0) {
+            // The scope holds names the agent chose, so it is filtered like the rest.
+            const scope = try agentLine(gpa, request.scope);
+            defer gpa.free(scope);
+            try text.print(gpa, "  scope    {s}\n", .{scope});
+        } else try text.appendSlice(gpa, "  scope    a repeat of this summary and detail\n");
+    }
 
     switch (request.review) {
         .none => {},
@@ -506,10 +522,13 @@ pub fn promptText(
     try text.appendSlice(gpa, shown);
 
     switch (client) {
-        .terminal => try text.appendSlice(
-            gpa,
-            "\nAllow this once, or for the rest of the session? [y/N/a] ",
-        ),
+        .terminal => if (chock_proto.state.SessionGrants.grantableRequest(request.action, request.source))
+            try text.appendSlice(
+                gpa,
+                "\nAllow this once, or for the rest of the session within the scope above? [y/N/a] ",
+            )
+        else
+            try text.appendSlice(gpa, "\nAllow this? [y/N] "),
         .socket => try text.appendSlice(gpa, "\nAllow this? [y/N] "),
     }
     return text.toOwnedSlice(gpa);
@@ -696,7 +715,7 @@ fn drive(
 
     const broker = Broker{ .policy = policy, .waiter = terminal.waiter() };
     const outcome = broker.request(gpa, io, store, &locked, .{
-        .action = "workspace.apply",
+        .action = "git.push",
         .summary = "move 3 objects and set refs/chock/01APPROVAL",
         .detail = "a1b2c3 fix the parser\n",
         .reason = "the session made a commit",
@@ -810,7 +829,7 @@ test "a yes and a no both leave a record that replays, written through the one h
             }),
             result.answers[0],
         );
-        try testing.expect(std.mem.indexOf(u8, result.shown, "workspace.apply") != null);
+        try testing.expect(std.mem.indexOf(u8, result.shown, "git.push") != null);
         try testing.expect(std.mem.indexOf(u8, result.shown, "[y/N/a]") != null);
     }
 }
@@ -870,7 +889,7 @@ test "a person who says always is not asked again, through a real Terminal and n
     defer chock_policy.table.Table.destroy(gpa, policy);
 
     const ask = Broker.Request{
-        .action = "workspace.apply",
+        .action = "git.push",
         .summary = "move 3 objects and set refs/chock/01SESSIONGRANT",
         .detail = "a1b2c3 fix the parser\n",
         .reason = "the session made a commit",
@@ -967,10 +986,10 @@ test "a person who says always is not asked again, through a real Terminal and n
         switch (parsed.value.event) {
             .approval_request => |request| {
                 questions += 1;
-                try testing.expectEqualStrings("workspace.apply", request.action);
+                try testing.expectEqualStrings("git.push", request.action);
             },
             .approval_response => |response| {
-                try testing.expectEqualStrings("workspace.apply", response.action);
+                try testing.expectEqualStrings("git.push", response.action);
                 try testing.expectEqual(Decision.approved_by_user_for_session, response.decision);
                 if (response.request_id == 0) {
                     grant_records += 1;
@@ -1033,7 +1052,7 @@ test "the question is asked once however many looks it takes, and the wait is bo
     defer locked.unlock(io) catch {};
 
     _ = try locked.append(gpa, io, .{ .approval_request = .{
-        .action = "workspace.apply",
+        .action = "git.push",
         .summary = "move 3 objects",
         .detail = "a1b2c3 fix the parser\n",
         .reason = "the session made a commit",
@@ -1098,7 +1117,7 @@ test "the question names the act, the chain, the reason and the review" {
         .{ .agent_kind = "main", .reason = "the task named a build" },
     };
     const text = try promptText(gpa, .{
-        .action = "workspace.apply",
+        .action = "git.push",
         .summary = "move 3 objects and set refs/chock/01ABC",
         .detail = "a1b2c3 fix the parser\n",
         .reason = "the session made a commit",
@@ -1112,7 +1131,7 @@ test "the question names the act, the chain, the reason and the review" {
     }, .terminal);
     defer gpa.free(text);
 
-    try testing.expect(std.mem.indexOf(u8, text, "workspace.apply") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "git.push") != null);
     try testing.expect(std.mem.indexOf(u8, text, "source   a Nix build") != null);
     try testing.expect(std.mem.indexOf(u8, text, "main -> coder") != null);
     try testing.expect(std.mem.indexOf(u8, text, "move 3 objects") != null);
@@ -1147,7 +1166,7 @@ test "a diff too large for a screen is cut, and says how much was left out" {
     @memset(detail, 'x');
 
     const text = try promptText(gpa, .{
-        .action = "workspace.apply",
+        .action = "git.push",
         .summary = "a very large change",
         .detail = detail,
         .reason = "the session made a commit",
@@ -1163,7 +1182,7 @@ test "a diff too large for a screen is cut, and says how much was left out" {
     try testing.expect(std.mem.endsWith(
         u8,
         text,
-        "Allow this once, or for the rest of the session? [y/N/a] ",
+        "Allow this once, or for the rest of the session within the scope above? [y/N/a] ",
     ));
 }
 
@@ -1193,7 +1212,17 @@ test "a socket peer is never shown the letter it cannot keep" {
 
     const terminal_text = try promptText(gpa, request, .terminal);
     defer gpa.free(terminal_text);
-    try testing.expect(std.mem.indexOf(u8, terminal_text, "[y/N/a]") != null);
+    try testing.expect(std.mem.indexOf(u8, terminal_text, "[y/N/a]") == null);
+    try testing.expect(std.mem.indexOf(u8, terminal_text, "scope") == null);
+    try testing.expect(std.mem.endsWith(u8, terminal_text, "\nAllow this? [y/N] "));
+
+    var push = request;
+    push.action = "git.push";
+    push.scope = "https://example.test/a.git refs/heads/main";
+    const push_text = try promptText(gpa, push, .terminal);
+    defer gpa.free(push_text);
+    try testing.expect(std.mem.indexOf(u8, push_text, "  scope    https://example.test/a.git refs/heads/main\n") != null);
+    try testing.expect(std.mem.indexOf(u8, push_text, "[y/N/a]") != null);
 }
 
 test "only a plain yes is a yes" {

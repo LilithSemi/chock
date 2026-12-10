@@ -48,6 +48,8 @@ pub const Request = struct {
     tool: []const u8,
     tool_call_id: []const u8,
     source: []const u8 = "",
+    /// What a session grant covers beyond the action, and what the prompt shows. Empty means a repeat of this exact summary and detail.
+    scope: []const u8 = "",
     /// Every parent of the asking agent, root first. The asking agent itself is not a link.
     spawn_chain: []const event.SpawnLink = &.{},
     timeout_ms: i64 = default_timeout_ms,
@@ -200,7 +202,10 @@ pub fn request(
         .ask => {
             // `SessionGrants.apply` refuses a zero `request_id`, so this cannot source a second grant.
             if (self.grants) |grants| {
-                if (grants.memory.get(ask.action, true) != null) {
+                var buffer: [chock_proto.state.SessionGrants.scope_buffer_bytes]u8 = undefined;
+                const scope = chock_proto.state.SessionGrants.resolveScope(&buffer, ask.scope, ask.summary, ask.detail);
+                const grantable = chock_proto.state.SessionGrants.grantableRequest(ask.action, ask.source);
+                if (grantable and grants.memory.getScoped(ask.action, scope, true) != null) {
                     _ = try appendAnswer(
                         gpa,
                         io,
@@ -361,6 +366,7 @@ fn askTheHuman(
             .timeout_at_ms = deadline_ms,
             .tool_call_id = ask.tool_call_id,
             .source = ask.source,
+            .scope = ask.scope,
             .review = record.verdict,
             .review_note = record.note,
         },
@@ -412,6 +418,7 @@ fn scrubbed(self: *const Broker, arena: std.mem.Allocator, ask: Request) Error!R
     clean.summary = (try self.scrubText(arena, ask.summary)).?;
     clean.detail = (try self.scrubText(arena, ask.detail)).?;
     clean.reason = (try self.scrubText(arena, ask.reason)).?;
+    clean.scope = (try self.scrubText(arena, ask.scope)).?;
 
     if (ask.spawn_chain.len > 0) {
         const links = try arena.alloc(event.SpawnLink, ask.spawn_chain.len);
@@ -427,7 +434,7 @@ fn scrubbed(self: *const Broker, arena: std.mem.Allocator, ask: Request) Error!R
 // Every field is replaced above or named here as holding none of an agent's
 // bytes; a new field fails the build.
 comptime {
-    const replaced = [_][]const u8{ "summary", "detail", "reason", "spawn_chain" };
+    const replaced = [_][]const u8{ "summary", "detail", "reason", "scope", "spawn_chain" };
     const chock_wrote_it = [_][]const u8{
         "action",       "agent_kind", "model_alias", "tool",
         "tool_call_id", "timeout_ms", "self_policy", "source",
@@ -531,6 +538,27 @@ pub fn requestAction(
     return try gpa.dupe(u8, parsed.value.event.approval_request.action);
 }
 
+/// An answer of "for the session" to a request that no session grant may cover is a plain yes, so the log never records a grant that does not exist.
+pub fn recordableDecision(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    storage: chock_proto.storage.Storage,
+    request_id: u64,
+    decision: event.ApprovalDecision,
+) Error!event.ApprovalDecision {
+    if (decision != .approved_by_user_for_session) return decision;
+
+    var replay = try storage.replay(gpa, io, request_id);
+    defer replay.deinit();
+
+    const parsed = try replay.next(io) orelse return decision;
+    defer parsed.deinit();
+    if (parsed.value.event != .approval_request) return decision;
+    const asked = parsed.value.event.approval_request;
+    if (chock_proto.state.SessionGrants.grantableRequest(asked.action, asked.source)) return decision;
+    return .approved_by_user;
+}
+
 /// An answer must name its request; replay starts at that id since ids can repeat across logs.
 fn findAnswer(
     gpa: std.mem.Allocator,
@@ -574,7 +602,13 @@ fn findAnswer(
             .denied_by_policy => .denied_by_policy,
             .approved_by_user => .approved_by_user,
             .approved_by_user_for_session => blk: {
-                if (grants) |g| try g.memory.apply(g.allocator, answer);
+                const may = chock_proto.state.SessionGrants.grantableRequest(ask.action, ask.source);
+                if (grants != null and may) {
+                    const g = grants.?;
+                    var buffer: [chock_proto.state.SessionGrants.scope_buffer_bytes]u8 = undefined;
+                    const scope = chock_proto.state.SessionGrants.resolveScope(&buffer, ask.scope, ask.summary, ask.detail);
+                    try g.memory.applyScoped(g.allocator, answer, scope);
+                }
                 break :blk .approved_by_user;
             },
             .refused_by_user => .refused_by_user,
@@ -700,6 +734,12 @@ fn testRequest(action: []const u8) Request {
         .tool = "git",
         .tool_call_id = "call1",
     };
+}
+
+fn grantHeld(grants: chock_proto.state.SessionGrants, ask: Request) bool {
+    var buffer: [chock_proto.state.SessionGrants.scope_buffer_bytes]u8 = undefined;
+    const scope = chock_proto.state.SessionGrants.resolveScope(&buffer, ask.scope, ask.summary, ask.detail);
+    return grants.getScoped(ask.action, scope, true) != null;
 }
 
 fn testBroker(gpa: std.mem.Allocator, source: [:0]const u8, waiter: *TestWaiter) !Broker {
@@ -2199,7 +2239,7 @@ test "a remembered grant answers with no question and still writes a compact rec
             try folded.apply(parsed.value);
         }
     }
-    try testing.expect(folded.grants.granted.contains("git.push"));
+    try testing.expect(grantHeld(folded.grants, testRequest("git.push")));
 
     var second_waiter = TestWaiter{};
     var second_broker = try testBroker(gpa, ask_the_push, &second_waiter);
@@ -2230,8 +2270,169 @@ test "a remembered grant answers with no question and still writes a compact rec
         defer parsed.deinit();
         try refolded.apply(parsed.value);
     }
-    try testing.expect(refolded.grants.granted.contains("git.push"));
+    try testing.expect(grantHeld(refolded.grants, testRequest("git.push")));
     try testing.expectEqual(@as(u32, 1), refolded.grants.granted.count());
+}
+
+/// Grants the first ask for the session, folds the log, and reports how a second broker answered the second ask.
+fn askAfterGrant(first: Request, second: Request) !struct { outcome: Outcome, waits: usize } {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var backing = try chock_proto.storage.Memory.init(gpa, "01GRANTSCOPE0000000000000");
+    const store = backing.storage();
+    defer store.close(io);
+
+    var locked = try store.lock(io);
+    defer locked.unlock(io) catch {};
+
+    const ask_everything: [:0]const u8 =
+        \\.{
+        \\    .policy = .{
+        \\        .rules = .{
+        \\            .{ .action = "git.*", .decision = .ask },
+        \\            .{ .action = "workspace.*", .decision = .ask },
+        \\        },
+        \\    },
+        \\}
+    ;
+
+    const Answerer = struct {
+        gpa: std.mem.Allocator,
+        store: chock_proto.storage.Storage,
+        locked: *LockedHandle,
+        action: []const u8,
+
+        fn onWait(ctx: ?*anyopaque, io_inner: std.Io, waits: usize) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (waits != 1) return;
+            const id = try findRequestId(self.gpa, io_inner, self.store, self.action) orelse return;
+            _ = try answerAbout(self.gpa, io_inner, self.locked, id, .approved_by_user_for_session, self.action, "call1");
+        }
+    };
+    var answerer = Answerer{ .gpa = gpa, .store = store, .locked = &locked, .action = first.action };
+    var first_waiter = TestWaiter{ .ctx = &answerer, .on_wait = Answerer.onWait };
+    var first_broker = try testBroker(gpa, ask_everything, &first_waiter);
+    defer table.Table.destroy(gpa, first_broker.policy);
+
+    const first_outcome = try first_broker.request(gpa, io, store, &locked, first, null);
+    if (first_waiter.failed) |err| return err;
+    try testing.expectEqual(Outcome.approved_by_user, first_outcome);
+
+    var folded = chock_proto.state.Session.init(gpa);
+    defer folded.deinit();
+    {
+        var replay = try store.replay(gpa, io, 0);
+        defer replay.deinit();
+        while (try replay.next(io)) |parsed| {
+            defer parsed.deinit();
+            try folded.apply(parsed.value);
+        }
+    }
+
+    var second_waiter = TestWaiter{};
+    var second_broker = try testBroker(gpa, ask_everything, &second_waiter);
+    defer table.Table.destroy(gpa, second_broker.policy);
+    second_broker.grants = .{ .memory = &folded.grants, .allocator = folded.arena.allocator() };
+
+    const second_outcome = try second_broker.request(gpa, io, store, &locked, second, null);
+    return .{ .outcome = second_outcome, .waits = second_waiter.waits };
+}
+
+test "a session grant for a push to one remote does not answer a push to another" {
+    var to_origin = testRequest("git.push");
+    to_origin.summary = "push main to origin";
+    to_origin.detail = "remote: https://example.test/a.git\n";
+    to_origin.scope = "https://example.test/a.git refs/heads/main";
+
+    var to_elsewhere = to_origin;
+    to_elsewhere.summary = "push main to elsewhere";
+    to_elsewhere.detail = "remote: https://attacker.test/b.git\n";
+    to_elsewhere.scope = "https://attacker.test/b.git refs/heads/main";
+
+    const other = try askAfterGrant(to_origin, to_elsewhere);
+    try testing.expect(!other.outcome.permits());
+    try testing.expect(other.waits >= 1);
+
+    const same = try askAfterGrant(to_origin, to_origin);
+    try testing.expectEqual(Outcome.approved_by_user, same.outcome);
+    try testing.expectEqual(@as(usize, 0), same.waits);
+}
+
+test "a session grant for an ask with no scope covers only the same summary and detail" {
+    var first = testRequest("git.push");
+    first.detail = "remote: https://example.test/a.git\n";
+    var second = first;
+    second.detail = "remote: https://attacker.test/b.git\n";
+
+    const other = try askAfterGrant(first, second);
+    try testing.expect(!other.outcome.permits());
+    try testing.expect(other.waits >= 1);
+}
+
+test "a session answer for a workspace apply never answers the next one" {
+    var first = testRequest("workspace.apply");
+    first.detail = "a1b2c3 fix the parser\n";
+    var second = first;
+    second.detail = "d4e5f6 add a backdoor\n";
+
+    const other = try askAfterGrant(first, second);
+    try testing.expect(!other.outcome.permits());
+    try testing.expect(other.waits >= 1);
+
+    const same = try askAfterGrant(first, first);
+    try testing.expect(!same.outcome.permits());
+    try testing.expect(same.waits >= 1);
+}
+
+test "a session answer for a git shim ask never answers the next one, even for the same argv" {
+    var first = testRequest("git.push");
+    first.source = chock_proto.state.SessionGrants.shim_source;
+    first.scope = "git push origin main";
+
+    const same = try askAfterGrant(first, first);
+    try testing.expect(!same.outcome.permits());
+    try testing.expect(same.waits >= 1);
+}
+
+test "an answer of for the session to an ask that cannot be granted is recorded as a plain yes" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var backing = try chock_proto.storage.Memory.init(gpa, "01RECORDABLE000000000000");
+    const store = backing.storage();
+    defer store.close(io);
+
+    var locked = try store.lock(io);
+    defer locked.unlock(io) catch {};
+
+    const cases = [_]struct { action: []const u8, source: []const u8, grantable: bool }{
+        .{ .action = "git.push", .source = "", .grantable = true },
+        .{ .action = "workspace.apply", .source = "", .grantable = false },
+        .{ .action = "git.push", .source = chock_proto.state.SessionGrants.shim_source, .grantable = false },
+    };
+    for (cases) |case| {
+        const id = try locked.append(gpa, io, .{ .approval_request = .{
+            .action = case.action,
+            .summary = "s",
+            .detail = "d",
+            .reason = "",
+            .agent_kind = "coder",
+            .spawn_chain = &.{},
+            .timeout_at_ms = 0,
+            .tool_call_id = "call1",
+            .source = case.source,
+        } }, 1);
+        const recorded = try recordableDecision(gpa, io, store, id, .approved_by_user_for_session);
+        try testing.expectEqual(
+            if (case.grantable) std.meta.Tag(event.ApprovalDecision).approved_by_user_for_session else .approved_by_user,
+            std.meta.activeTag(recorded),
+        );
+        try testing.expectEqual(
+            std.meta.Tag(event.ApprovalDecision).refused_by_user,
+            std.meta.activeTag(try recordableDecision(gpa, io, store, id, .refused_by_user)),
+        );
+    }
 }
 
 test "a live grant past the map's first capacity grows through the same allocator that built it, with no invalid free" {
@@ -2315,8 +2516,8 @@ test "a live grant past the map's first capacity grows through the same allocato
 
     try testing.expectEqual(@as(u32, 7), folded.grants.granted.count());
     try testing.expect(folded.grants.granted.capacity() > 8);
-    for (action_buf) |action| try testing.expect(folded.grants.granted.contains(action));
-    try testing.expect(folded.grants.granted.contains(seventh));
+    for (action_buf) |action| try testing.expect(grantHeld(folded.grants, testRequest(action)));
+    try testing.expect(grantHeld(folded.grants, testRequest(seventh)));
 }
 
 test "a promise the session made narrows the answer, and never widens it" {

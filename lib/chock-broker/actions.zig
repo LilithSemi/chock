@@ -430,6 +430,24 @@ pub const Action = union(Kind) {
         return std.meta.activeTag(self).wireName();
     }
 
+    /// What a session grant covers beyond the action name. Empty means a repeat of the exact question.
+    pub fn scope(self: Action, gpa: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
+        return switch (self) {
+            .git_commit => |a| gpa.dupe(u8, a.repository),
+            .git_push => |a| std.fmt.allocPrint(gpa, "{s} {s}{s}", .{
+                a.remote_url,
+                a.remote_ref,
+                if (a.force) " force" else "",
+            }),
+            .git_branch_delete => |a| std.fmt.allocPrint(gpa, "{s} {s}", .{ a.repository, a.branch }),
+            .net_fetch => |a| std.fmt.allocPrint(gpa, "{s} {s}", .{ a.method.wireName(), a.host }),
+            .nix_build => |a| gpa.dupe(u8, a.installable),
+            .file_write => |a| gpa.dupe(u8, a.path),
+            .model_select => |a| std.fmt.allocPrint(gpa, "{s} {s}", .{ a.from, a.to }),
+            .workspace_apply => gpa.alloc(u8, 0),
+        };
+    }
+
     pub fn summary(self: Action, gpa: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
         return switch (self) {
             .git_commit => |a| std.fmt.allocPrint(
@@ -908,11 +926,14 @@ pub fn run(
     defer gpa.free(summary);
     const detail = try ask.action.detail(gpa);
     defer gpa.free(detail);
+    const scope = try ask.action.scope(gpa);
+    defer gpa.free(scope);
 
     const outcome = try broker.request(gpa, io, storage, locked, .{
         .action = ask.action.name(),
         .summary = summary,
         .detail = detail,
+        .scope = scope,
         .reason = ask.reason,
         .agent_kind = ask.agent_kind,
         .model_alias = ask.model_alias,

@@ -5274,9 +5274,19 @@ fn answerClientHostedApproval(
         return;
     };
     defer daemon.gpa.free(action);
+    const recorded = chock_broker.Broker.recordableDecision(
+        daemon.gpa,
+        daemon.io,
+        opened.storage(),
+        request_id,
+        one.decision.decision(),
+    ) catch {
+        fail(writer, "the approval request could not be read");
+        return;
+    };
     _ = locked.append(daemon.gpa, daemon.io, .{ .approval_response = .{
         .request_id = request_id,
-        .decision = one.decision.decision(),
+        .decision = recorded,
         .responder = "",
         .action = action,
         .responder_id = responder_id,

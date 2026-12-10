@@ -223,28 +223,131 @@ pub const SelfPolicy = struct {
 };
 
 /// A memory of an answer, not a permission; can't detect a narrowing outliving a grant, since `apply` folds only `approval.response`.
+/// A key is the action alone when no scope was shown, else the action, a zero byte, and the scope.
 pub const SessionGrants = struct {
     granted: std.StringHashMapUnmanaged(void) = .empty,
+    /// Scope of each asked, unanswered request that carried one, by request id.
+    /// A null scope marks a request that no session grant may cover.
+    asked: std.AutoHashMapUnmanaged(u64, ?[]const u8) = .empty,
 
-    /// Exact match, never an `else`: an unrecognised decision must not fall
-    /// into a grant. Zero `request_id` is refused too, since self-answers carry zero too.
+    const separator: u8 = 0;
+
+    /// The git shim asks with this source. Its scope is a whole argv, which a later call does not repeat.
+    pub const shim_source = "git";
+
+    /// These land content or spend a secret, so one answer must never cover the next ask.
+    pub fn grantable(action: []const u8) bool {
+        if (std.mem.eql(u8, action, "workspace.apply")) return false;
+        if (std.mem.eql(u8, action, "workspace.integrate")) return false;
+        return !std.mem.startsWith(u8, action, "secret.use.");
+    }
+
+    pub const max_scope_bytes = 512;
+    pub const scope_buffer_bytes = 6 + 2 * std.crypto.hash.sha2.Sha256.digest_length;
+
+    /// The scope the person saw: the one the request names, else the exact summary and detail, as a digest.
+    pub fn resolveScope(
+        out: *[scope_buffer_bytes]u8,
+        scope: []const u8,
+        summary: []const u8,
+        detail: []const u8,
+    ) []const u8 {
+        if (scope.len != 0 and scope.len <= max_scope_bytes) return scope;
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update(scope);
+        hash.update(&.{separator});
+        hash.update(summary);
+        hash.update(&.{separator});
+        hash.update(detail);
+        var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+        hash.final(&digest);
+        const hex = std.fmt.bytesToHex(digest, .lower);
+        @memcpy(out[0..6], "exact:");
+        @memcpy(out[6..], &hex);
+        return out;
+    }
+
+    pub fn grantableRequest(action: []const u8, source: []const u8) bool {
+        return grantable(action) and !std.mem.eql(u8, source, shim_source);
+    }
+
+    pub fn noteRequest(
+        self: *SessionGrants,
+        allocator: std.mem.Allocator,
+        request_id: u64,
+        request: event.ApprovalRequest,
+    ) std.mem.Allocator.Error!void {
+        if (!grantableRequest(request.action, request.source)) {
+            try self.asked.put(allocator, request_id, null);
+            return;
+        }
+        var buffer: [scope_buffer_bytes]u8 = undefined;
+        const scope = resolveScope(&buffer, request.scope, request.summary, request.detail);
+        try self.asked.put(allocator, request_id, try allocator.dupe(u8, scope));
+    }
+
+    /// The scope comes from the request this response answers. A request with none, such as one an older build wrote, has the empty scope.
     pub fn apply(
         self: *SessionGrants,
         allocator: std.mem.Allocator,
         response: event.ApprovalResponse,
     ) std.mem.Allocator.Error!void {
+        const scope = if (self.asked.fetchRemove(response.request_id)) |entry|
+            (entry.value orelse return)
+        else
+            "";
+        try self.applyScoped(allocator, response, scope);
+    }
+
+    /// Exact match, never an `else`: an unrecognised decision must not fall
+    /// into a grant. Zero `request_id` is refused too, since self-answers carry zero too.
+    pub fn applyScoped(
+        self: *SessionGrants,
+        allocator: std.mem.Allocator,
+        response: event.ApprovalResponse,
+        scope: []const u8,
+    ) std.mem.Allocator.Error!void {
         if (response.decision != .approved_by_user_for_session) return;
         if (response.action.len == 0 or response.request_id == 0) return;
-        if (self.granted.contains(response.action)) return;
-        const owned = try allocator.dupe(u8, response.action);
+        if (!grantable(response.action)) return;
+        if (std.mem.indexOfScalar(u8, response.action, separator) != null) return;
+        const owned = try keyFor(allocator, response.action, scope);
+        if (self.granted.contains(owned)) {
+            allocator.free(owned);
+            return;
+        }
+        errdefer allocator.free(owned);
         try self.granted.put(allocator, owned, {});
     }
 
     /// True only when the table's fresh answer was exactly `ask`; a flag, since `chock_proto` can't import `chock_policy`.
     pub fn get(self: SessionGrants, action: []const u8, fresh_decision_is_ask: bool) ?bool {
-        if (!fresh_decision_is_ask) return null;
-        if (self.granted.contains(action)) return true;
-        return null;
+        return self.getScoped(action, "", fresh_decision_is_ask);
+    }
+
+    pub fn getScoped(
+        self: SessionGrants,
+        action: []const u8,
+        scope: []const u8,
+        fresh_decision_is_ask: bool,
+    ) ?bool {
+        if (!fresh_decision_is_ask or !grantable(action)) return null;
+        if (scope.len == 0) return if (self.granted.contains(action)) true else null;
+        var buffer: [1024 + max_scope_bytes]u8 = undefined;
+        if (action.len + 1 + scope.len > buffer.len) return null;
+        @memcpy(buffer[0..action.len], action);
+        buffer[action.len] = separator;
+        @memcpy(buffer[action.len + 1 ..][0..scope.len], scope);
+        return if (self.granted.contains(buffer[0 .. action.len + 1 + scope.len])) true else null;
+    }
+
+    fn keyFor(allocator: std.mem.Allocator, action: []const u8, scope: []const u8) std.mem.Allocator.Error![]u8 {
+        if (scope.len == 0) return allocator.dupe(u8, action);
+        return std.fmt.allocPrint(allocator, "{s}{c}{s}", .{ action, separator, scope });
+    }
+
+    fn actionOf(key: []const u8) []const u8 {
+        return key[0 .. std.mem.indexOfScalar(u8, key, separator) orelse key.len];
     }
 
     /// Only stricter-than-`ask` invalidates; a grant under `ask` still answers a fresh `ask`. `unknown` reads narrowest, so it invalidates.
@@ -263,7 +366,7 @@ pub const SessionGrants = struct {
         defer doomed.deinit(allocator);
         var it = self.granted.keyIterator();
         while (it.next()) |key| {
-            if (matchesPattern(restriction.action, key.*)) try doomed.append(allocator, key.*);
+            if (matchesPattern(restriction.action, actionOf(key.*))) try doomed.append(allocator, key.*);
         }
         for (doomed.items) |key| _ = self.granted.remove(key);
     }
@@ -388,6 +491,7 @@ pub const Session = struct {
                 }
                 try self.self_policy.apply(allocator, update);
             },
+            .approval_request => |request| try self.grants.noteRequest(allocator, envelope.id, request),
             .approval_response => |response| try self.grants.apply(allocator, response),
             .compaction => |compaction| {
                 try self.applyCompaction(allocator, compaction);
@@ -497,6 +601,7 @@ pub const PolicyFold = struct {
                 }
                 try self.self_policy.apply(allocator, update);
             },
+            .approval_request => |request| try self.grants.noteRequest(allocator, envelope.id, request),
             .approval_response => |response| try self.grants.apply(allocator, response),
             else => {},
         }
@@ -1151,8 +1256,12 @@ test "a grant for the rest of the session survives a resume, because it is folde
     const plain_response_id = try locked.append(allocator, io, plain_response, 4);
     try live.apply(.{ .id = plain_response_id, .session = "01GRANTS", .time_ms = 4, .event = plain_response });
 
-    try std.testing.expectEqual(true, live.grants.get("git.push", true).?);
-    try std.testing.expectEqual(@as(?bool, null), live.grants.get("git.commit", true));
+    var seen: [SessionGrants.scope_buffer_bytes]u8 = undefined;
+    const scope = SessionGrants.resolveScope(&seen, "", "push to origin", "a1b2c3 fix the parser");
+    try std.testing.expectEqual(true, live.grants.getScoped("git.push", scope, true).?);
+    try std.testing.expectEqual(@as(?bool, null), live.grants.getScoped("git.push", "exact:other", true));
+    try std.testing.expectEqual(@as(?bool, null), live.grants.get("git.push", true));
+    try std.testing.expectEqual(@as(?bool, null), live.grants.getScoped("git.commit", scope, true));
     try std.testing.expectEqual(@as(?bool, null), live.grants.get("git.fetch", true));
 
     var replayed = Session.init(allocator);
@@ -1164,9 +1273,66 @@ test "a grant for the rest of the session survives a resume, because it is folde
         try replayed.apply(envelope.value);
     }
 
-    try std.testing.expectEqual(true, replayed.grants.get("git.push", true).?);
-    try std.testing.expectEqual(@as(?bool, null), replayed.grants.get("git.commit", true));
+    try std.testing.expectEqual(true, replayed.grants.getScoped("git.push", scope, true).?);
+    try std.testing.expectEqual(@as(?bool, null), replayed.grants.getScoped("git.push", "exact:other", true));
+    try std.testing.expectEqual(@as(?bool, null), replayed.grants.getScoped("git.commit", scope, true));
     try std.testing.expectEqual(@as(?bool, null), replayed.grants.get("git.fetch", true));
+}
+
+test "a grant for a push to one remote does not cover a push to another, and a workspace apply is never granted" {
+    const allocator = std.testing.allocator;
+    var session = Session.init(allocator);
+    defer session.deinit();
+
+    const asks = [_]struct { id: u64, action: []const u8, scope: []const u8 }{
+        .{ .id = 1, .action = "git.push", .scope = "https://example.test/a.git refs/heads/main" },
+        .{ .id = 3, .action = "workspace.apply", .scope = "" },
+        .{ .id = 5, .action = "secret.use.TOKEN", .scope = "" },
+    };
+    for (asks) |ask| {
+        try session.apply(.{ .id = ask.id, .session = "01S", .time_ms = 1, .event = .{ .approval_request = .{
+            .action = ask.action,
+            .summary = "s",
+            .detail = "d",
+            .reason = "",
+            .agent_kind = "coder",
+            .spawn_chain = &.{},
+            .timeout_at_ms = 0,
+            .tool_call_id = "call1",
+            .scope = ask.scope,
+        } } });
+        try session.apply(.{ .id = ask.id + 1, .session = "01S", .time_ms = 2, .event = .{ .approval_response = .{
+            .request_id = ask.id,
+            .decision = .approved_by_user_for_session,
+            .responder = "terminal",
+            .action = ask.action,
+        } } });
+    }
+
+    const granted = "https://example.test/a.git refs/heads/main";
+    try std.testing.expectEqual(true, session.grants.getScoped("git.push", granted, true).?);
+    try std.testing.expectEqual(@as(?bool, null), session.grants.getScoped("git.push", "https://attacker.test/b.git refs/heads/main", true));
+    try std.testing.expectEqual(@as(?bool, null), session.grants.getScoped("git.push", "https://example.test/a.git refs/heads/other", true));
+    try std.testing.expectEqual(@as(?bool, null), session.grants.get("git.push", true));
+    try std.testing.expectEqual(@as(?bool, null), session.grants.getScoped("workspace.apply", "", true));
+    try std.testing.expectEqual(@as(usize, 1), session.grants.granted.count());
+}
+
+test "a grant an older build wrote without a request in the log answers nothing a scoped ask can match" {
+    const allocator = std.testing.allocator;
+    var session = Session.init(allocator);
+    defer session.deinit();
+
+    try session.apply(.{ .id = 2, .session = "01S", .time_ms = 1, .event = .{ .approval_response = .{
+        .request_id = 1,
+        .decision = .approved_by_user_for_session,
+        .responder = "terminal",
+        .action = "git.push",
+    } } });
+
+    var seen: [SessionGrants.scope_buffer_bytes]u8 = undefined;
+    const scope = SessionGrants.resolveScope(&seen, "", "push to anywhere", "any detail");
+    try std.testing.expectEqual(@as(?bool, null), session.grants.getScoped("git.push", scope, true));
 }
 
 test "the overlay is read only where a question was actually asked" {

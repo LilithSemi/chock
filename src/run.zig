@@ -18552,6 +18552,8 @@ test "a mid session restrict_self invalidates a remembered grant on the very nex
     defer storage.close(io);
 
     const action = "git.push";
+    var scope_buffer: [chock_proto.state.SessionGrants.scope_buffer_bytes]u8 = undefined;
+    const scope = chock_proto.state.SessionGrants.resolveScope(&scope_buffer, "", "push the branch to origin", "");
 
     var locked = try storage.lock(io);
     const request_id = try locked.append(gpa, io, .{ .approval_request = .{
@@ -18577,13 +18579,13 @@ test "a mid session restrict_self invalidates a remembered grant on the very nex
     defer stale.deinit();
     var stale_at: u64 = 0;
     foldSessionSince(gpa, io, storage, &stale, &stale_at);
-    try std.testing.expect(stale.grants.get(action, true) != null);
+    try std.testing.expect(stale.grants.getScoped(action, scope, true) != null);
 
     var live = chock_proto.state.Session.init(gpa);
     defer live.deinit();
     var live_at: u64 = 0;
     foldSessionSince(gpa, io, storage, &live, &live_at);
-    try std.testing.expect(live.grants.get(action, true) != null);
+    try std.testing.expect(live.grants.getScoped(action, scope, true) != null);
 
     var locked2 = try storage.lock(io);
     _ = try locked2.append(gpa, io, .{ .policy_self = .{
@@ -18592,10 +18594,10 @@ test "a mid session restrict_self invalidates a remembered grant on the very nex
     } }, 0);
     try locked2.unlock(io);
 
-    try std.testing.expect(stale.grants.get(action, true) != null);
+    try std.testing.expect(stale.grants.getScoped(action, scope, true) != null);
 
     foldSessionSince(gpa, io, storage, &live, &live_at);
-    try std.testing.expect(live.grants.get(action, true) == null);
+    try std.testing.expect(live.grants.getScoped(action, scope, true) == null);
 }
 
 test "a promise a parent made binds its subagents, out of the parent's own log" {

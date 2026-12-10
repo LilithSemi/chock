@@ -26,7 +26,7 @@ pub const Reason = enum {
 
 pub const unreadable_action = "git.unknown";
 
-pub const request_source = "git";
+pub const request_source = chock_proto.state.SessionGrants.shim_source;
 
 pub const Ask = struct {
     subcommand: []const u8,
@@ -329,11 +329,14 @@ pub fn decide(
     defer gpa.free(summary);
     const detail = try detailOf(gpa, ask, argv);
     defer gpa.free(detail);
+    const scope = try std.mem.join(gpa, " ", argv);
+    defer gpa.free(scope);
 
     const outcome = try broker.request(gpa, io, storage, locked, .{
         .action = action,
         .summary = summary,
         .detail = detail,
+        .scope = scope,
         .reason = caller.reason,
         .agent_kind = caller.agent_kind,
         .model_alias = caller.model_alias,
