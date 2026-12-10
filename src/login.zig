@@ -321,26 +321,7 @@ fn openAiCredential(
         reportBrowserFailure(url);
     };
 
-    var stream = try listener.accept(io);
-    defer stream.close(io);
-    var read_buffer: [16 * 1024]u8 = undefined;
-    var reader = stream.reader(io, &read_buffer);
-    var write_buffer: [4 * 1024]u8 = undefined;
-    var writer = stream.writer(io, &write_buffer);
-    var server = std.http.Server.init(&reader.interface, &writer.interface);
-    var request = try server.receiveHead();
-    const callback = oauth.parseCallback(arena, request.head.target, "/auth/callback", &attempt) catch |err| {
-        request.respond("OpenAI login was not accepted. You can close this page.\n", .{
-            .status = .bad_request,
-            .keep_alive = false,
-            .extra_headers = &.{.{ .name = "content-type", .value = "text/plain; charset=utf-8" }},
-        }) catch {};
-        return err;
-    };
-    try request.respond("OpenAI returned to Chock. You can close this page and return to the terminal.\n", .{
-        .keep_alive = false,
-        .extra_headers = &.{.{ .name = "content-type", .value = "text/plain; charset=utf-8" }},
-    });
+    const callback = try awaitCallback(arena, io, &listener, &attempt, .{});
 
     const client_id = try oauth_openai.issuedClientId(registration, callback);
     var zurl_transport: oauth.ZurlTransport = .init(io);
@@ -384,6 +365,86 @@ fn openAiCredential(
     };
     if (!saved.hasInferenceScope()) return error.InferenceScopeNotGranted;
     return saved.serialize(gpa);
+}
+
+/// A person signs in at the browser with a password and a second factor, so the
+/// whole wait is ten minutes. One connection gets ten seconds to send its
+/// request line.
+const CallbackWait = struct {
+    total_ms: u32 = 10 * 60 * 1000,
+    read_ms: u32 = 10 * 1000,
+};
+
+const callback_path = "/auth/callback";
+const max_request_line = 8 * 1024;
+
+/// Returns the callback that carries this attempt's state. A connection that
+/// sends nothing, or a request for another path or state, is answered and
+/// dropped, and the wait goes on until the deadline.
+fn awaitCallback(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    listener: *std.Io.net.Server,
+    attempt: *const oauth.Attempt,
+    wait: CallbackWait,
+) !oauth.Callback {
+    const started = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+    while (true) {
+        const spent = std.Io.Timestamp.now(io, .awake).toMilliseconds() - started;
+        if (spent >= wait.total_ms) return error.CallbackTimedOut;
+        const left: i32 = @intCast(wait.total_ms - spent);
+
+        var fds = [_]std.posix.pollfd{.{ .fd = listener.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+        if (try std.posix.poll(&fds, left) == 0) return error.CallbackTimedOut;
+
+        var stream = try listener.accept(io);
+        defer stream.close(io);
+
+        var line: [max_request_line]u8 = undefined;
+        const target = readTarget(stream, &line, @min(wait.read_ms, @as(u32, @intCast(left)))) orelse continue;
+        const callback = oauth.parseCallback(arena, target, callback_path, attempt) catch |err| switch (err) {
+            error.WrongPath, error.MissingState, error.StateMismatch, error.BadEncoding => {
+                respond(io, stream, "404 Not Found", "This is not the Chock login callback.\n");
+                continue;
+            },
+            else => {
+                respond(io, stream, "400 Bad Request", "The login was not accepted. You can close this page.\n");
+                return err;
+            },
+        };
+        respond(io, stream, "200 OK", "Chock received the login. You can close this page and return to the terminal.\n");
+        return callback;
+    }
+}
+
+/// The target of a GET request line, read within `budget_ms`, or null.
+fn readTarget(stream: std.Io.net.Stream, buffer: []u8, budget_ms: u32) ?[]const u8 {
+    var filled: usize = 0;
+    var spent: u32 = 0;
+    while (std.mem.indexOf(u8, buffer[0..filled], "\r\n") == null) {
+        if (filled == buffer.len or spent >= budget_ms) return null;
+        var fds = [_]std.posix.pollfd{.{ .fd = stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+        const step: u32 = @min(budget_ms - spent, 50);
+        spent += step;
+        if ((std.posix.poll(&fds, @intCast(step)) catch return null) == 0) continue;
+        const count = std.posix.read(stream.socket.handle, buffer[filled..]) catch return null;
+        if (count == 0) return null;
+        filled += count;
+    }
+    const end = std.mem.indexOf(u8, buffer[0..filled], "\r\n").?;
+    var parts = std.mem.splitScalar(u8, buffer[0..end], ' ');
+    if (!std.mem.eql(u8, parts.next() orelse return null, "GET")) return null;
+    return parts.next();
+}
+
+fn respond(io: std.Io, stream: std.Io.net.Stream, status: []const u8, body: []const u8) void {
+    var buffer: [1024]u8 = undefined;
+    var writer = stream.writer(io, &buffer);
+    writer.interface.print(
+        "HTTP/1.1 {s}\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n{s}",
+        .{ status, body.len, body },
+    ) catch return;
+    writer.interface.flush() catch {};
 }
 
 fn openBrowser(io: std.Io, env: *const std.process.Environ.Map, url: []const u8) !void {
@@ -699,29 +760,10 @@ fn mcpLogin(
     tty.print(.plain, "chock login: opening the authorization server in your browser. Waiting for the callback on 127.0.0.1...\n", .{});
     openBrowser(io, env, url) catch reportBrowserFailure(url);
 
-    var stream = listener.accept(io) catch |err| {
-        tty.print(.err, "chock login: accepting the OAuth callback failed: {t}\n", .{err});
-        return Exit.usage.code();
-    };
-    defer stream.close(io);
-    var read_buffer: [16 * 1024]u8 = undefined;
-    var reader = stream.reader(io, &read_buffer);
-    var write_buffer: [4 * 1024]u8 = undefined;
-    var writer = stream.writer(io, &write_buffer);
-    var server = std.http.Server.init(&reader.interface, &writer.interface);
-    var request = server.receiveHead() catch |err| {
-        tty.print(.err, "chock login: reading the OAuth callback failed: {t}\n", .{err});
-        return Exit.usage.code();
-    };
-    const callback = oauth.parseCallback(arena, request.head.target, "/auth/callback", &attempt) catch |err| {
-        request.respond("MCP authorization was not accepted. You can close this page.\n", .{
-            .status = .bad_request,
-            .keep_alive = false,
-        }) catch {};
+    const callback = awaitCallback(arena, io, &listener, &attempt, .{}) catch |err| {
         tty.print(.err, "chock login: the OAuth callback was not accepted: {t}\n", .{err});
         return Exit.usage.code();
     };
-    request.respond("The MCP server returned to Chock. You can close this page.\n", .{ .keep_alive = false }) catch {};
 
     const call: oauth.Call = .{
         .transport = transport,
@@ -2075,4 +2117,105 @@ fn encodeBase64(gpa: std.mem.Allocator, bytes: []const u8) std.mem.Allocator.Err
     const out = try gpa.alloc(u8, encoder.calcSize(bytes.len));
     _ = encoder.encode(out, bytes);
     return out;
+}
+
+const CallbackRun = struct {
+    listener: *std.Io.net.Server,
+    attempt: *const oauth.Attempt,
+    wait: CallbackWait,
+    done: std.atomic.Value(bool) = .init(false),
+    failure: ?anyerror = null,
+    code: [16]u8 = undefined,
+    code_len: usize = 0,
+
+    fn run(self: *CallbackRun) void {
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        if (awaitCallback(arena_state.allocator(), testing.io, self.listener, self.attempt, self.wait)) |callback| {
+            const code = callback.code();
+            self.code_len = @min(code.len, self.code.len);
+            @memcpy(self.code[0..self.code_len], code[0..self.code_len]);
+        } else |err| {
+            self.failure = err;
+        }
+        self.done.store(true, .release);
+    }
+
+    /// Gives up after a fixed time, so a callback that never returns cannot
+    /// hold the test suite.
+    fn finishedWithin(self: *CallbackRun, io: std.Io, limit_ms: usize) bool {
+        var waited: usize = 0;
+        while (waited < limit_ms and !self.done.load(.acquire)) : (waited += 20) {
+            std.Io.sleep(io, .fromNanoseconds(20 * std.time.ns_per_ms), .awake) catch return false;
+        }
+        return self.done.load(.acquire);
+    }
+};
+
+fn sendRequest(io: std.Io, stream: std.Io.net.Stream, target: []const u8) !void {
+    var buffer: [512]u8 = undefined;
+    var writer = stream.writer(io, &buffer);
+    try writer.interface.print("GET {s} HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n", .{target});
+    try writer.interface.flush();
+}
+
+test "a connection that sends nothing does not stop the callback that carries the right state" {
+    const io = testing.io;
+
+    const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try address.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const where = try std.Io.net.IpAddress.parse("127.0.0.1", listener.socket.address.getPort());
+
+    var attempt = oauth.Attempt.init(io);
+    defer attempt.wipe();
+    var run: CallbackRun = .{
+        .listener = &listener,
+        .attempt = &attempt,
+        .wait = .{ .total_ms = 20_000, .read_ms = 300 },
+    };
+    const thread = try std.Thread.spawn(.{}, CallbackRun.run, .{&run});
+
+    var holder = try where.connect(io, .{ .mode = .stream });
+    var stray = try where.connect(io, .{ .mode = .stream });
+    var real = try where.connect(io, .{ .mode = .stream });
+    var target_buffer: [128]u8 = undefined;
+    try sendRequest(io, stray, "/auth/callback?code=wrong&state=wrong");
+    try sendRequest(io, real, try std.fmt.bufPrint(&target_buffer, "/auth/callback?code=right&state={s}", .{attempt.state}));
+
+    const finished = run.finishedWithin(io, 5000);
+    holder.close(io);
+    stray.close(io);
+    real.close(io);
+    thread.join();
+
+    try testing.expect(finished);
+    try testing.expectEqual(@as(?anyerror, null), run.failure);
+    try testing.expectEqualStrings("right", run.code[0..run.code_len]);
+}
+
+test "a wait for the callback ends at its deadline" {
+    const io = testing.io;
+
+    const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try address.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const where = try std.Io.net.IpAddress.parse("127.0.0.1", listener.socket.address.getPort());
+
+    var attempt = oauth.Attempt.init(io);
+    defer attempt.wipe();
+    var run: CallbackRun = .{
+        .listener = &listener,
+        .attempt = &attempt,
+        .wait = .{ .total_ms = 200, .read_ms = 100 },
+    };
+    const thread = try std.Thread.spawn(.{}, CallbackRun.run, .{&run});
+
+    const finished = run.finishedWithin(io, 5000);
+    // A late connection frees a wait that has no deadline, so the join cannot hang.
+    if (!finished) (try where.connect(io, .{ .mode = .stream })).close(io);
+    thread.join();
+
+    try testing.expect(finished);
+    try testing.expectEqual(@as(?anyerror, error.CallbackTimedOut), run.failure);
 }
