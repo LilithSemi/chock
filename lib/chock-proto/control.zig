@@ -156,6 +156,31 @@ pub fn unixAddress(path: []const u8) error{PathTooLong}!std.Io.net.UnixAddress {
     return std.Io.net.UnixAddress.init(path) catch error.PathTooLong;
 }
 
+/// Waits until `reader` holds `delimiter` or the deadline passes. A true
+/// answer means a read of that line cannot block. A false answer means the
+/// peer sent too little in time, or closed, and the caller drops the
+/// connection. The deadline is for a request that is not complete yet, so a
+/// stream that already runs does not use it.
+pub fn awaitDelimiter(
+    io: std.Io,
+    handle: std.posix.fd_t,
+    reader: *std.Io.Reader,
+    delimiter: []const u8,
+    deadline_ms: i64,
+) bool {
+    while (true) {
+        if (std.mem.indexOf(u8, reader.buffered(), delimiter) != null) return true;
+        // A full buffer is the parser's to refuse, and a read would not fit.
+        if (reader.buffered().len >= reader.buffer.len) return true;
+        const left = deadline_ms - std.Io.Timestamp.now(io, .awake).toMilliseconds();
+        if (left <= 0) return false;
+        var fds = [1]std.posix.pollfd{.{ .fd = handle, .events = std.posix.POLL.IN, .revents = 0 }};
+        const ready = std.posix.poll(&fds, @intCast(@min(left, std.math.maxInt(i32)))) catch return false;
+        if (ready == 0) return false;
+        reader.fillMore() catch return false;
+    }
+}
+
 /// Null when the kernel won't say; a TCP peer has no identity.
 pub fn peerUid(handle: std.posix.fd_t) ?std.posix.uid_t {
     switch (builtin.os.tag) {
@@ -2276,4 +2301,27 @@ test "a two line prompt comes back whole through the wire encoding" {
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, line, "\n"));
     const parsed = try Request.parse(std.mem.trimEnd(u8, line, "\n"));
     try testing.expectEqualStrings(text, try decodeMessage(arena, parsed.prompt.message));
+}
+
+test "awaitDelimiter gives up on a peer that sends nothing and accepts a full line" {
+    const io = testing.io;
+    const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try address.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const client = try (Address{ .ip = .{ .host = "127.0.0.1", .port = server.socket.address.getPort() } }).connect(io);
+    defer client.close(io);
+    const accepted = try server.accept(io);
+    defer accepted.close(io);
+
+    var read_buffer: [64]u8 = undefined;
+    var reader = accepted.reader(io, &read_buffer);
+    const now_ms = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+    try testing.expect(!awaitDelimiter(io, accepted.socket.handle, &reader.interface, "\n", now_ms + 100));
+
+    var write_buffer: [16]u8 = undefined;
+    var writer = client.writer(io, &write_buffer);
+    try writer.interface.writeAll("hello\n");
+    try writer.interface.flush();
+    const later_ms = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+    try testing.expect(awaitDelimiter(io, accepted.socket.handle, &reader.interface, "\n", later_ms + 5000));
 }

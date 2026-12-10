@@ -65,9 +65,11 @@ fn daemonOidcSetup(serve: *Serve, arena: std.mem.Allocator, input: OidcSetupInpu
     if (!handshake.ok() or !capture.accepted or capture.refused) return error.OidcSetupRefused;
 }
 
-fn daemonOidcBegin(serve: *Serve, arena: std.mem.Allocator, redirect_uri: []const u8) !OidcAuthorization {
+fn daemonOidcBegin(serve: *Serve, arena: std.mem.Allocator, redirect_uri: []const u8, client: []const u8, token: []const u8) !OidcAuthorization {
     const payload = try std.json.Stringify.valueAlloc(arena, .{
         .redirect_uri = redirect_uri,
+        .client = client,
+        .token = token,
         .allow_http = serve.allow_http,
     }, .{});
     const encoded = try arena.alloc(u8, std.base64.url_safe_no_pad.Encoder.calcSize(payload.len));
@@ -579,6 +581,7 @@ const Serve = struct {
     check_host: bool = false,
     auth_asked_ms: std.atomic.Value(i64) = .init(0),
     live: std.atomic.Value(usize) = .init(0),
+    head_deadline_ms: i64 = 10_000,
 };
 
 fn authEnabled(serve: *const Serve) bool {
@@ -966,6 +969,72 @@ const Connection = struct {
     stream: std.Io.net.Stream,
 };
 
+/// A body that arrives slower than this runs out of time.
+const min_body_bytes_per_second: i64 = 4096;
+
+/// A stream reader that gives up when the peer sends nothing before a deadline.
+/// The reader must stay where `init` put it, because its vtable finds this struct from the reader.
+const GuardedReader = struct {
+    reader: std.Io.net.Stream.Reader,
+    original: *const std.Io.Reader.VTable,
+    /// Absolute time on the awake clock. The read fails after it.
+    deadline_ms: i64,
+    /// When above zero, every read gets this long and `deadline_ms` is ignored.
+    idle_ms: i64,
+
+    const vtable: std.Io.Reader.VTable = .{ .stream = streamGuarded, .readVec = readVecGuarded };
+
+    fn init(self: *GuardedReader, stream: std.Io.net.Stream, io: std.Io, buffer: []u8) void {
+        self.reader = stream.reader(io, buffer);
+        self.original = self.reader.interface.vtable;
+        self.reader.interface.vtable = &vtable;
+        self.deadline_ms = std.math.maxInt(i64);
+        self.idle_ms = 0;
+    }
+
+    /// Reads from now on must finish `total_ms` from now, or take at most `idle_ms` each.
+    fn expect(self: *GuardedReader, total_ms: i64, idle_ms: i64) void {
+        self.deadline_ms = std.Io.Timestamp.now(self.reader.io, .awake).toMilliseconds() + total_ms;
+        self.idle_ms = idle_ms;
+    }
+
+    fn wait(io_r: *std.Io.Reader) std.Io.Reader.Error!*GuardedReader {
+        const reader: *std.Io.net.Stream.Reader = @alignCast(@fieldParentPtr("interface", io_r));
+        const self: *GuardedReader = @alignCast(@fieldParentPtr("reader", reader));
+        const now_ms = std.Io.Timestamp.now(reader.io, .awake).toMilliseconds();
+        const left = if (self.idle_ms > 0) self.idle_ms else self.deadline_ms -| now_ms;
+        if (left <= 0) return error.ReadFailed;
+        var fds = [1]std.posix.pollfd{.{ .fd = reader.stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+        const ready = std.posix.poll(&fds, @intCast(@min(left, std.math.maxInt(i32)))) catch return error.ReadFailed;
+        if (ready == 0) return error.ReadFailed;
+        return self;
+    }
+
+    fn streamGuarded(io_r: *std.Io.Reader, io_w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self = try wait(io_r);
+        return self.original.stream(io_r, io_w, limit);
+    }
+
+    fn readVecGuarded(io_r: *std.Io.Reader, data: [][]u8) std.Io.Reader.Error!usize {
+        const self = try wait(io_r);
+        return self.original.readVec(io_r, data);
+    }
+};
+
+/// The address of a peer as hex, without the port. A local socket has no address, and all of those share one text.
+fn clientText(buffer: *[32]u8, address: std.Io.net.IpAddress) []const u8 {
+    switch (address) {
+        .ip4 => |one| {
+            buffer[0..8].* = std.fmt.bytesToHex(one.bytes, .lower);
+            return buffer[0..8];
+        },
+        .ip6 => |one| {
+            buffer.* = std.fmt.bytesToHex(one.bytes, .lower);
+            return buffer[0..];
+        },
+    }
+}
+
 fn runConnection(conn: Connection) void {
     const serve = conn.serve;
     var stream = conn.stream;
@@ -978,14 +1047,25 @@ fn runConnection(conn: Connection) void {
     defer arena.deinit();
 
     var read_buffer: [max_head_bytes]u8 = undefined;
-    var stream_reader = stream.reader(serve.io, &read_buffer);
+    var guarded: GuardedReader = undefined;
+    guarded.init(stream, serve.io, &read_buffer);
     var write_buffer: [64 * 1024]u8 = undefined;
     var stream_writer = stream.writer(serve.io, &write_buffer);
 
-    var http = std.http.Server.init(&stream_reader.interface, &stream_writer.interface);
+    var http = std.http.Server.init(&guarded.reader.interface, &stream_writer.interface);
+    var client_text: [32]u8 = undefined;
+    const client = clientText(&client_text, stream.socket.address);
     while (true) {
+        // A read has a deadline while the client is still sending. A reply that the host writes, such as an event stream, has none.
+        guarded.expect(serve.head_deadline_ms, 0);
         var request = http.receiveHead() catch return;
-        handle(serve, arena.allocator(), &request) catch return;
+        if (request.head.transfer_encoding == .chunked) {
+            guarded.expect(0, serve.head_deadline_ms);
+        } else {
+            const length: i64 = @intCast(@min(request.head.content_length orelse 0, 1 << 30));
+            guarded.expect(serve.head_deadline_ms + @divTrunc(length * 1000, min_body_bytes_per_second), 0);
+        }
+        handle(serve, arena.allocator(), &request, client) catch return;
         _ = arena.reset(.retain_capacity);
     }
 }
@@ -1037,18 +1117,18 @@ pub const Route = enum {
     asset,
 };
 
-fn beginLogin(serve: *Serve, arena: std.mem.Allocator, request: *std.http.Server.Request) !void {
+fn beginLogin(serve: *Serve, arena: std.mem.Allocator, request: *std.http.Server.Request, client: []const u8) !void {
     if (!serve.oidc_enabled.load(.acquire)) {
         try sendWhole(request, "sign-in is not configured\n", .{ .status = .service_unavailable });
         return;
     }
     const callback_url = serve.callback_url.?;
-    const authorization = daemonOidcBegin(serve, arena, callback_url) catch {
+    const authorization = daemonOidcBegin(serve, arena, callback_url, client, cookieValue(request, "chock_session") orelse "") catch {
         try sendWhole(request, "could not start sign-in\n", .{ .status = .bad_gateway });
         return;
     };
     const secure = if (std.mem.startsWith(u8, serve.external_url.?, "https://")) "; Secure" else "";
-    const cookie = try std.fmt.allocPrint(arena, "chock_oidc_state={s}; Path=/auth/callback; HttpOnly; SameSite=Lax; Max-Age=600{s}", .{ authorization.state, secure });
+    const cookie = try std.fmt.allocPrint(arena, "chock_oidc_state={s}; Path=/auth/callback; HttpOnly; SameSite=Lax; Max-Age=300{s}", .{ authorization.state, secure });
     const headers = [_]std.http.Header{
         .{ .name = "location", .value = authorization.url },
         .{ .name = "set-cookie", .value = cookie },
@@ -2144,7 +2224,7 @@ fn isSessionName(said: []const u8) bool {
     return true;
 }
 
-fn handle(serve: *Serve, arena: std.mem.Allocator, request: *std.http.Server.Request) !void {
+fn handle(serve: *Serve, arena: std.mem.Allocator, request: *std.http.Server.Request, client: []const u8) !void {
     const route = routeOf(request.head.target) orelse {
         try sendWhole(request, "not found\n", .{ .status = .not_found });
         return;
@@ -2272,7 +2352,7 @@ fn handle(serve: *Serve, arena: std.mem.Allocator, request: *std.http.Server.Req
             serve.oidc_enabled.store(mode.oidc, .release);
             serve.service_auth.store(mode.service, .release);
             if (mode.oidc)
-                try beginLogin(serve, arena, request)
+                try beginLogin(serve, arena, request, client)
             else
                 try sendMember(request, "index.html");
         },
@@ -3910,13 +3990,14 @@ fn serveLines(serve: *Serve, arena: std.mem.Allocator, request: *std.http.Server
 }
 
 fn serveEvents(serve: *Serve, arena: std.mem.Allocator, request: *std.http.Server.Request) !void {
-    const session = queryValue(request.head.target, "session") orelse {
+    const session_head = queryValue(request.head.target, "session") orelse {
         try sendWhole(request, "that needs a session\n", .{ .status = .bad_request });
         return;
     };
     const after = lastEventId(request) orelse parseAfter(queryValue(request.head.target, "after"));
     const project = projectOf(serve, arena, request.head.target);
-    // The head is freed once the response starts, so the cookie is copied first.
+    // The head is freed once the response starts, so the session and the cookie are copied first.
+    const session = try arena.dupe(u8, session_head);
     const token: ?[]const u8 = if (authEnabled(serve)) if (cookieValue(request, "chock_session")) |value|
         try arena.dupe(u8, value)
     else
@@ -5645,4 +5726,167 @@ test "a two line prompt reaches the daemon as one line and decodes whole" {
     var room = std.heap.ArenaAllocator.init(testing.allocator);
     defer room.deinit();
     try testing.expectEqualStrings(text, try control.decodeMessage(room.allocator(), parsed.prompt.message));
+}
+
+test "an event stream asks the daemon for the session its request named, whatever the body held" {
+    const io = testing.io;
+    const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var gateway_server = try address.listen(io, .{ .reuse_address = true });
+    defer gateway_server.deinit(io);
+
+    var daemon: RecordingDaemon = undefined;
+    const daemon_thread = try daemon.start(io);
+    var daemon_finished = false;
+    defer if (!daemon_finished) daemon.finish(daemon_thread);
+
+    const Gateway = struct {
+        io: std.Io,
+        server: *std.Io.net.Server,
+        serve: *Serve,
+
+        fn run(self: *@This()) void {
+            var stream = self.server.accept(self.io) catch return;
+            defer stream.close(self.io);
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            var read_buffer: [max_head_bytes]u8 = undefined;
+            var reader = stream.reader(self.io, &read_buffer);
+            var write_buffer: [4 * 1024]u8 = undefined;
+            var writer = stream.writer(self.io, &write_buffer);
+            var http = std.http.Server.init(&reader.interface, &writer.interface);
+            var request = http.receiveHead() catch return;
+            serveEvents(self.serve, arena.allocator(), &request) catch return;
+        }
+    };
+
+    var serve = gatewayFor(&daemon, io);
+    serve.service_auth = .init(false);
+    var gateway = Gateway{ .io = io, .server = &gateway_server, .serve = &serve };
+    const gateway_thread = try std.Thread.spawn(.{}, Gateway.run, .{&gateway});
+
+    const client = try (control.Address{ .ip = .{
+        .host = "127.0.0.1",
+        .port = gateway_server.socket.address.getPort(),
+    } }).connect(io);
+    defer client.close(io);
+    var client_write: [4 * 1024]u8 = undefined;
+    var client_writer = client.writer(io, &client_write);
+    const body_len = 2 * max_head_bytes;
+    try client_writer.interface.print(
+        "GET /events?session=named-session HTTP/1.1\r\nhost: x\r\ncontent-length: {d}\r\n\r\n",
+        .{body_len},
+    );
+    try client_writer.interface.splatByteAll('Z', body_len);
+    try client_writer.interface.flush();
+
+    var client_read: [4 * 1024]u8 = undefined;
+    var client_reader = client.reader(io, &client_read);
+    _ = client_reader.interface.discardRemaining() catch {};
+    gateway_thread.join();
+    daemon.finish(daemon_thread);
+    daemon_finished = true;
+
+    try testing.expect(std.mem.indexOf(u8, daemon.seen[0..daemon.seen_len], "named-session") != null);
+}
+
+test "a gateway connection that sends nothing does not hold its slot for good" {
+    const io = testing.io;
+    var serve: Serve = .{
+        .gpa = testing.allocator,
+        .io = io,
+        .daemon = .{ .unix = "/nonexistent" },
+        .project = "/project",
+        .owner_uid = std.posix.system.getuid(),
+        .head_deadline_ms = 200,
+    };
+
+    const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try address.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const client = try (control.Address{ .ip = .{
+        .host = "127.0.0.1",
+        .port = server.socket.address.getPort(),
+    } }).connect(io);
+    var client_open = true;
+    defer if (client_open) client.close(io);
+    const accepted = try server.accept(io);
+
+    _ = serve.live.fetchAdd(1, .monotonic);
+    const thread = try std.Thread.spawn(.{}, runConnection, .{Connection{
+        .serve = &serve,
+        .stream = accepted,
+    }});
+
+    var waited_ms: u32 = 0;
+    while (waited_ms < 5000 and serve.live.load(.monotonic) != 0) : (waited_ms += 50) {
+        std.Io.sleep(io, .fromMilliseconds(50), .awake) catch break;
+    }
+    const released = serve.live.load(.monotonic) == 0;
+
+    client.close(io);
+    client_open = false;
+    thread.join();
+    try testing.expect(released);
+}
+
+test "a gateway connection that sends a head and then no body does not hold its slot for good" {
+    const io = testing.io;
+    var serve: Serve = .{
+        .gpa = testing.allocator,
+        .io = io,
+        .daemon = .{ .unix = "/nonexistent" },
+        .project = "/project",
+        .owner_uid = std.posix.system.getuid(),
+        .head_deadline_ms = 200,
+    };
+
+    const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try address.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const client = try (control.Address{ .ip = .{
+        .host = "127.0.0.1",
+        .port = server.socket.address.getPort(),
+    } }).connect(io);
+    var client_open = true;
+    defer if (client_open) client.close(io);
+    const accepted = try server.accept(io);
+
+    var write_buffer: [256]u8 = undefined;
+    var writer = client.writer(io, &write_buffer);
+    try writer.interface.writeAll("POST /nothing HTTP/1.1\r\nhost: x\r\ncontent-length: 100\r\n\r\n");
+    try writer.interface.flush();
+
+    _ = serve.live.fetchAdd(1, .monotonic);
+    const thread = try std.Thread.spawn(.{}, runConnection, .{Connection{
+        .serve = &serve,
+        .stream = accepted,
+    }});
+
+    var waited_ms: u32 = 0;
+    while (waited_ms < 5000 and serve.live.load(.monotonic) != 0) : (waited_ms += 50) {
+        std.Io.sleep(io, .fromMilliseconds(50), .awake) catch break;
+    }
+    const released = serve.live.load(.monotonic) == 0;
+
+    client.close(io);
+    client_open = false;
+    thread.join();
+    try testing.expect(released);
+}
+
+test "the client text of an accepted connection is the address of its peer" {
+    const io = testing.io;
+    const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try address.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const client = try (control.Address{ .ip = .{
+        .host = "127.0.0.1",
+        .port = server.socket.address.getPort(),
+    } }).connect(io);
+    defer client.close(io);
+    const accepted = try server.accept(io);
+    defer accepted.close(io);
+
+    var text: [32]u8 = undefined;
+    try testing.expectEqualStrings("7f000001", clientText(&text, accepted.socket.address));
 }

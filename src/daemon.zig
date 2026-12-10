@@ -47,6 +47,15 @@ const max_connections: usize = 64;
 
 const max_pending_oidc_attempts: usize = 128;
 
+/// An attempt only lives from the redirect to the identity provider until the callback. Five minutes covers a password and a second factor.
+const oidc_attempt_seconds: i64 = 300;
+
+/// Attempts without a login session may hold this many slots. The other 32 wait for a caller that has one.
+const max_pending_oidc_anonymous: usize = 96;
+
+/// One caller holds at most this many pending sign-ins. A caller over it replaces its own oldest.
+const max_pending_oidc_per_client: usize = 8;
+
 test "service OIDC configuration persistence module is linked" {
     _ = service_oidc_config.Config;
 }
@@ -57,6 +66,8 @@ const PendingOidcAttempt = struct {
     expires: i64,
     callback_url: [max_oidc_callback_url]u8,
     callback_url_len: usize,
+    client: u64,
+    credentialed: bool,
 
     fn wipe(self: *PendingOidcAttempt) void {
         self.attempt.wipe();
@@ -163,6 +174,7 @@ const Daemon = struct {
     pending_oidc: [max_pending_oidc_attempts]?PendingOidcAttempt = @splat(null),
     sessions: std.ArrayList(Session) = .empty,
     live: std.atomic.Value(usize) = .init(0),
+    head_deadline_ms: i64 = 10_000,
     sandbox: chock_policy.sandbox.Block = .{},
     socket_dir: []const u8 = "",
     project_store_dir: []const u8 = "",
@@ -762,8 +774,15 @@ fn serve(daemon: *Daemon, arena: std.mem.Allocator, stream: *std.Io.net.Stream) 
     // The buffer is local, so a handler that returns without flushing leaves its answer here and the client gets nothing back.
     defer writer.flush() catch {};
 
+    // The deadline covers the greeting and the request line. A reply that streams after them has none.
+    const deadline_ms = std.Io.Timestamp.now(daemon.io, .awake).toMilliseconds() + daemon.head_deadline_ms;
+    if (!control.awaitDelimiter(daemon.io, stream.socket.handle, reader, "\n", deadline_ms)) return;
     if (!greet(reader, writer)) return;
 
+    if (!control.awaitDelimiter(daemon.io, stream.socket.handle, reader, "\n", deadline_ms)) {
+        fail(writer, "the request had no line to read");
+        return;
+    }
     // takeDelimiterExclusive stops before the line break, so a second read on one connection would see an empty line forever.
     const line = (reader.takeDelimiter('\n') catch null) orelse {
         fail(writer, "the request had no line to read");
@@ -822,7 +841,7 @@ fn serve(daemon: *Daemon, arena: std.mem.Allocator, stream: *std.Io.net.Stream) 
         .projects => handleProjects(daemon, arena, writer),
         .watch => |one| handleWatch(daemon, arena, writer, stream.socket.handle, one),
         .answer => |one| handleAnswer(daemon, arena, writer, one),
-        .auth_oidc_begin => |one| handleAuthOidcBegin(daemon, arena, writer, one),
+        .auth_oidc_begin => |one| handleAuthOidcBegin(daemon, arena, writer, one, control.peerUid(stream.socket.handle)),
         .auth_oidc_exchange => |one| handleAuthOidcExchange(daemon, arena, writer, one),
         .auth_session => |one| handleAuthSession(daemon, arena, writer, one),
         .auth_logout => |one| handleAuthLogout(daemon, writer, one),
@@ -1177,6 +1196,8 @@ const login_session_ms: i64 = 30 * std.time.ms_per_day;
 const OidcBeginInput = struct {
     redirect_uri: []const u8,
     allow_http: bool = false,
+    client: []const u8 = "",
+    token: []const u8 = "",
 };
 const OidcExchangeInput = struct { target: []const u8, cookie_state: []const u8 };
 
@@ -1185,6 +1206,7 @@ fn handleAuthOidcBegin(
     arena: std.mem.Allocator,
     writer: *std.Io.Writer,
     one: control.Request.AuthOidcBegin,
+    peer: ?std.posix.uid_t,
 ) void {
     const oidc = daemon.oidc orelse {
         fail(writer, "the daemon has no OIDC provider configured");
@@ -1226,30 +1248,78 @@ fn handleAuthOidcBegin(
         return;
     };
 
+    // A valid login session proves the caller is signed in already. Nobody can forge one by flooding.
+    const credentialed = input.token.len > 0 and hasLoginSession(daemon, arena, input.token);
     const now = std.Io.Clock.real.now(daemon.io).toSeconds();
     daemon.oidc_mutex.lockUncancelable(daemon.io);
     defer daemon.oidc_mutex.unlock(daemon.io);
-    var available: ?usize = null;
-    for (&daemon.pending_oidc, 0..) |*entry, index| {
-        if (entry.* == null or entry.*.?.expires <= now) {
-            if (entry.*) |*expired| expired.wipe();
-            available = index;
-            break;
-        }
-    }
-    const index = available orelse {
+    // The gateway names the browser it serves. Only an owner socket reaches this verb, so the daemon trusts that name, and a peer without one is keyed by its uid.
+    const peer_uid = peer orelse std.math.maxInt(std.posix.uid_t);
+    const client = if (input.client.len > 0)
+        std.hash.Wyhash.hash(1, input.client)
+    else
+        std.hash.Wyhash.hash(2, std.mem.asBytes(&peer_uid));
+    const index = claimOidcSlot(daemon, now, client, credentialed) orelse {
         fail(writer, "too many sign-in attempts are pending");
         return;
     };
     var pending: PendingOidcAttempt = .{
         .attempt = attempt,
-        .expires = now + 600,
+        .expires = now + oidc_attempt_seconds,
         .callback_url = @splat(0),
         .callback_url_len = input.redirect_uri.len,
+        .client = client,
+        .credentialed = credentialed,
     };
     @memcpy(pending.callback_url[0..input.redirect_uri.len], input.redirect_uri);
     daemon.pending_oidc[index] = pending;
     writer.print(control.ok_prefix ++ "{s}\t{s}\n", .{ url, &attempt.state }) catch {};
+}
+
+fn hasLoginSession(daemon: *Daemon, arena: std.mem.Allocator, token: []const u8) bool {
+    const database = if (daemon.database) |*value| value else return false;
+    const now_ms = std.Io.Timestamp.now(daemon.io, .real).toMilliseconds();
+    const found = database.resolveLoginSession(arena, token, now_ms) catch return false;
+    const session = found orelse return false;
+    arena.free(session.instance_role);
+    return true;
+}
+
+/// Picks a free slot for a new sign-in attempt, or null. The caller holds `oidc_mutex`.
+/// An attempt without a login session may fill `max_pending_oidc_anonymous` slots, so the rest stay free for one with a session.
+fn claimOidcSlot(daemon: *Daemon, now: i64, client: u64, credentialed: bool) ?usize {
+    var available: ?usize = null;
+    var held: usize = 0;
+    var anonymous: usize = 0;
+    var oldest: ?usize = null;
+    var oldest_any: ?usize = null;
+    for (&daemon.pending_oidc, 0..) |*entry, index| {
+        if (entry.* != null and entry.*.?.expires <= now) {
+            entry.*.?.wipe();
+            entry.* = null;
+        }
+        const pending = entry.* orelse {
+            if (available == null) available = index;
+            continue;
+        };
+        if (pending.credentialed) continue;
+        anonymous += 1;
+        if (oldest_any == null or pending.expires < daemon.pending_oidc[oldest_any.?].?.expires) oldest_any = index;
+        if (pending.client != client) continue;
+        held += 1;
+        if (oldest == null or pending.expires < daemon.pending_oidc[oldest.?].?.expires) oldest = index;
+    }
+    if (credentialed) return available orelse evictOidcSlot(daemon, oldest_any);
+    if (held >= max_pending_oidc_per_client) return evictOidcSlot(daemon, oldest);
+    if (anonymous >= max_pending_oidc_anonymous) return evictOidcSlot(daemon, oldest_any);
+    return available orelse evictOidcSlot(daemon, oldest_any);
+}
+
+fn evictOidcSlot(daemon: *Daemon, index: ?usize) ?usize {
+    const found = index orelse return null;
+    daemon.pending_oidc[found].?.wipe();
+    daemon.pending_oidc[found] = null;
+    return found;
 }
 
 /// Provider credentials, OAuth attempts, and tokens stay inside the daemon.
@@ -6749,4 +6819,181 @@ test "no writable guest share holds the task or supervisor directories" {
             try testing.expectEqualStrings("", message);
         }
     }
+}
+
+test "a connection that sends nothing does not hold its slot for good" {
+    const io = testing.io;
+    var env = std.process.Environ.Map.init(testing.allocator);
+    defer env.deinit();
+    var daemon: Daemon = .{ .gpa = testing.allocator, .io = io, .exe_path = "chock", .env = &env, .head_deadline_ms = 200 };
+    defer daemon.deinit();
+
+    const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try address.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const client = try (control.Address{ .ip = .{
+        .host = "127.0.0.1",
+        .port = server.socket.address.getPort(),
+    } }).connect(io);
+    var client_open = true;
+    defer if (client_open) client.close(io);
+    const accepted = try server.accept(io);
+
+    _ = daemon.live.fetchAdd(1, .monotonic);
+    const thread = try std.Thread.spawn(.{}, runConnection, .{Connection{
+        .daemon = &daemon,
+        .stream = accepted,
+    }});
+
+    var waited_ms: u32 = 0;
+    while (waited_ms < 5000 and daemon.live.load(.monotonic) != 0) : (waited_ms += 50) {
+        std.Io.sleep(io, .fromMilliseconds(50), .awake) catch break;
+    }
+    const released = daemon.live.load(.monotonic) == 0;
+
+    client.close(io);
+    client_open = false;
+    thread.join();
+    try testing.expect(released);
+}
+
+test "failed sign-ins that nobody finished do not stop the next sign-in" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    var daemon: Daemon = .{
+        .gpa = gpa,
+        .io = io,
+        .exe_path = "chock",
+        .env = &env,
+        .oidc = .{ .provider = .generic, .issuer = "https://auth.example", .client_id = "chock" },
+        .oidc_metadata = .{
+            .issuer = "https://auth.example",
+            .authorization_endpoint = "https://auth.example/authorize",
+            .token_endpoint = "https://auth.example/token",
+            .jwks_uri = "https://auth.example/jwks",
+        },
+    };
+    defer daemon.deinit();
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const encoder = std.base64.url_safe_no_pad.Encoder;
+    const flood_body = "{\"redirect_uri\":\"https://chock.example/auth/callback\",\"client\":\"flood\"}";
+    const flood = try arena.alloc(u8, encoder.calcSize(flood_body.len));
+    _ = encoder.encode(flood, flood_body);
+    const person_body = "{\"redirect_uri\":\"https://chock.example/auth/callback\",\"client\":\"person\"}";
+    const person = try arena.alloc(u8, encoder.calcSize(person_body.len));
+    _ = encoder.encode(person, person_body);
+
+    for (0..max_pending_oidc_attempts + 1) |_| {
+        var out: std.Io.Writer.Allocating = .init(arena);
+        handleAuthOidcBegin(&daemon, arena, &out.writer, .{ .input = flood }, null);
+        const said = out.written();
+        if (!std.mem.startsWith(u8, said, control.ok_prefix)) {
+            try testing.expectEqualStrings(control.ok_prefix, said);
+            return error.SignInRefused;
+        }
+    }
+
+    var out: std.Io.Writer.Allocating = .init(arena);
+    handleAuthOidcBegin(&daemon, arena, &out.writer, .{ .input = person }, null);
+    try testing.expect(std.mem.startsWith(u8, out.written(), control.ok_prefix));
+
+    var held: usize = 0;
+    for (daemon.pending_oidc) |entry| {
+        if (entry != null) held += 1;
+    }
+    try testing.expectEqual(max_pending_oidc_per_client + 1, held);
+}
+
+test "a sign-in without a client name is keyed by the uid of its peer" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    var daemon: Daemon = .{
+        .gpa = gpa,
+        .io = io,
+        .exe_path = "chock",
+        .env = &env,
+        .oidc = .{ .provider = .generic, .issuer = "https://auth.example", .client_id = "chock" },
+        .oidc_metadata = .{
+            .issuer = "https://auth.example",
+            .authorization_endpoint = "https://auth.example/authorize",
+            .token_endpoint = "https://auth.example/token",
+            .jwks_uri = "https://auth.example/jwks",
+        },
+    };
+    defer daemon.deinit();
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const encoder = std.base64.url_safe_no_pad.Encoder;
+    const body = "{\"redirect_uri\":\"https://chock.example/auth/callback\"}";
+    const input = try arena.alloc(u8, encoder.calcSize(body.len));
+    _ = encoder.encode(input, body);
+
+    for (0..max_pending_oidc_per_client + 1) |_| {
+        var out: std.Io.Writer.Allocating = .init(arena);
+        handleAuthOidcBegin(&daemon, arena, &out.writer, .{ .input = input }, 1000);
+        try testing.expect(std.mem.startsWith(u8, out.written(), control.ok_prefix));
+    }
+    var out: std.Io.Writer.Allocating = .init(arena);
+    handleAuthOidcBegin(&daemon, arena, &out.writer, .{ .input = input }, 1001);
+    try testing.expect(std.mem.startsWith(u8, out.written(), control.ok_prefix));
+
+    var held: usize = 0;
+    for (daemon.pending_oidc) |entry| {
+        if (entry != null) held += 1;
+    }
+    try testing.expectEqual(max_pending_oidc_per_client + 1, held);
+}
+
+test "a flood from many addresses cannot keep out a new sign-in, with or without a session" {
+    const io = testing.io;
+    var env = std.process.Environ.Map.init(testing.allocator);
+    defer env.deinit();
+    var daemon: Daemon = .{ .gpa = testing.allocator, .io = io, .exe_path = "chock", .env = &env };
+    defer daemon.deinit();
+
+    const now: i64 = 1000;
+    var client: u64 = 0;
+    while (client < 500) : (client += 1) {
+        const index = claimOidcSlot(&daemon, now, client, false) orelse return error.FloodRefused;
+        daemon.pending_oidc[index] = .{
+            .attempt = oauth.Attempt.init(io),
+            .expires = now + oidc_attempt_seconds + @as(i64, @intCast(client)),
+            .callback_url = @splat(0),
+            .callback_url_len = 0,
+            .client = client,
+            .credentialed = false,
+        };
+    }
+
+    var taken: usize = 0;
+    for (daemon.pending_oidc) |entry| {
+        if (entry != null) taken += 1;
+    }
+    try testing.expectEqual(max_pending_oidc_anonymous, taken);
+
+    const session_index = claimOidcSlot(&daemon, now, 999_999, true) orelse return error.NoSlotForASession;
+    try testing.expect(daemon.pending_oidc[session_index] == null);
+
+    var oldest: usize = 0;
+    var oldest_expires: i64 = std.math.maxInt(i64);
+    for (daemon.pending_oidc, 0..) |entry, index| {
+        const one = entry orelse continue;
+        if (one.expires < oldest_expires) {
+            oldest = index;
+            oldest_expires = one.expires;
+        }
+    }
+    const person_index = claimOidcSlot(&daemon, now, 888_888, false) orelse return error.PersonRefused;
+    try testing.expectEqual(oldest, person_index);
 }
