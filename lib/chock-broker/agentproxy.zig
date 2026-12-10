@@ -1,5 +1,7 @@
-//! An ssh agent proxy joined to the person's agent. No proxy can judge a
-//! signature by its bytes, so this one just moves them, only while one approved push runs.
+//! An ssh agent proxy joined to the person's agent, only while one approved push
+//! runs. It cannot judge a signature by its bytes. It reads the agent framing
+//! and passes only a key list request and a sign request, so a call cannot
+//! remove, lock or add a key.
 
 const std = @import("std");
 const chock_proto = @import("chock-proto");
@@ -19,6 +21,14 @@ pub const buffer_bytes: usize = 8192;
 
 pub const max_passes: usize = 64;
 
+/// The most bytes of one request, length prefix included. A longer request is
+/// refused and the link ends.
+pub const max_request_bytes: usize = 16 * 1024;
+
+const agent_failure = [_]u8{ 0, 0, 0, 1, 5 };
+const request_identities: u8 = 11;
+const sign_request: u8 = 13;
+
 /// `std.posix` has no `close` in Zig 0.16.
 fn closeHandle(handle: std.posix.fd_t) void {
     _ = std.posix.system.close(handle);
@@ -27,6 +37,8 @@ fn closeHandle(handle: std.posix.fd_t) void {
 const Link = struct {
     inside: ?std.posix.fd_t = null,
     host: ?std.posix.fd_t = null,
+    pending: [max_request_bytes]u8 = undefined,
+    have: usize = 0,
 
     fn free(self: Link) bool {
         return self.inside == null;
@@ -48,6 +60,7 @@ pub const Proxy = struct {
     accepted: usize = 0,
     refused: usize = 0,
     strangers: usize = 0,
+    denied: usize = 0,
     to_agent: usize = 0,
     to_sandbox: usize = 0,
     diagnostic: ?Diagnostic = null,
@@ -212,12 +225,36 @@ pub const Proxy = struct {
         const source = if (from_inside) link.inside.? else link.host.?;
         const target = if (from_inside) link.host.? else link.inside.?;
 
-        var buffer: [buffer_bytes]u8 = undefined;
-        const read = std.posix.read(source, &buffer) catch return false;
-        if (read == 0) return false;
-        if (!socket.writeAll(target, buffer[0..read])) return false;
+        if (!from_inside) {
+            var buffer: [buffer_bytes]u8 = undefined;
+            const read = std.posix.read(source, &buffer) catch return false;
+            if (read == 0) return false;
+            if (!socket.writeAll(target, buffer[0..read])) return false;
+            self.to_sandbox += read;
+            return true;
+        }
 
-        if (from_inside) self.to_agent += read else self.to_sandbox += read;
+        const read = std.posix.read(source, link.pending[link.have..]) catch return false;
+        if (read == 0) return false;
+        link.have += read;
+
+        while (link.have >= 4) {
+            const body = std.mem.readInt(u32, link.pending[0..4], .big);
+            if (body == 0 or body > max_request_bytes - 4) return false;
+            const total = 4 + @as(usize, body);
+            if (link.have < total) break;
+
+            const kind = link.pending[4];
+            if (kind == request_identities or kind == sign_request) {
+                if (!socket.writeAll(target, link.pending[0..total])) return false;
+                self.to_agent += total;
+            } else {
+                self.denied += 1;
+                if (!socket.writeAll(source, &agent_failure)) return false;
+            }
+            std.mem.copyForwards(u8, link.pending[0 .. link.have - total], link.pending[total..link.have]);
+            link.have -= total;
+        }
         return true;
     }
 };
@@ -233,4 +270,103 @@ comptime {
                 ". The proxy moves bytes and the key stays on the host.");
         }
     }
+}
+
+test "the proxy answers REMOVE_ALL_IDENTITIES with failure and sends nothing upstream" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPathFile(io, ".", &root_buffer);
+    const root = root_buffer[0..root_len];
+
+    var upstream_path_buffer: [128]u8 = undefined;
+    const upstream_path = try std.fmt.bufPrint(&upstream_path_buffer, "{s}/up", .{root});
+    var proxy_path_buffer: [128]u8 = undefined;
+    const proxy_path = try std.fmt.bufPrint(&proxy_path_buffer, "{s}/p/a", .{root});
+
+    const upstream_address = try chock_proto.control.unixAddress(upstream_path);
+    var upstream = try upstream_address.listen(io, .{});
+    defer upstream.deinit(io);
+
+    var proxy = try Proxy.open(io, proxy_path, upstream_path, null);
+    defer proxy.close(io);
+
+    const client_address = try chock_proto.control.unixAddress(proxy_path);
+    const client = try client_address.connect(io);
+    defer closeHandle(client.socket.handle);
+
+    proxy.step(io, 200);
+    const remove_all = [_]u8{ 0, 0, 0, 1, 19 };
+    try std.testing.expect(socket.writeAll(client.socket.handle, &remove_all));
+    proxy.step(io, 200);
+
+    const upstream_link = try upstream.accept(io);
+    defer closeHandle(upstream_link.socket.handle);
+    var upstream_seen: [16]u8 = undefined;
+    var upstream_len: usize = 0;
+    if (socket.readable(upstream_link.socket.handle, 200)) {
+        upstream_len = try std.posix.read(upstream_link.socket.handle, &upstream_seen);
+    }
+    try std.testing.expectEqual(@as(usize, 0), upstream_len);
+
+    const failure = [_]u8{ 0, 0, 0, 1, 5 };
+    var reply: [16]u8 = undefined;
+    var reply_len: usize = 0;
+    if (socket.readable(client.socket.handle, 200)) {
+        reply_len = try std.posix.read(client.socket.handle, &reply);
+    }
+    try std.testing.expectEqualSlices(u8, &failure, reply[0..reply_len]);
+}
+
+test "the proxy passes a key list request and refuses a LOCK split over two writes" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPathFile(io, ".", &root_buffer);
+    const root = root_buffer[0..root_len];
+
+    var upstream_path_buffer: [128]u8 = undefined;
+    const upstream_path = try std.fmt.bufPrint(&upstream_path_buffer, "{s}/up", .{root});
+    var proxy_path_buffer: [128]u8 = undefined;
+    const proxy_path = try std.fmt.bufPrint(&proxy_path_buffer, "{s}/p/a", .{root});
+
+    const upstream_address = try chock_proto.control.unixAddress(upstream_path);
+    var upstream = try upstream_address.listen(io, .{});
+    defer upstream.deinit(io);
+
+    var proxy = try Proxy.open(io, proxy_path, upstream_path, null);
+    defer proxy.close(io);
+
+    const client_address = try chock_proto.control.unixAddress(proxy_path);
+    const client = try client_address.connect(io);
+    defer closeHandle(client.socket.handle);
+
+    proxy.step(io, 200);
+    const upstream_link = try upstream.accept(io);
+    defer closeHandle(upstream_link.socket.handle);
+
+    const list = [_]u8{ 0, 0, 0, 1, 11 };
+    try std.testing.expect(socket.writeAll(client.socket.handle, &list));
+    proxy.step(io, 200);
+    var seen: [16]u8 = undefined;
+    try std.testing.expect(socket.readable(upstream_link.socket.handle, 200));
+    const got = try std.posix.read(upstream_link.socket.handle, &seen);
+    try std.testing.expectEqualSlices(u8, &list, seen[0..got]);
+
+    const lock = [_]u8{ 0, 0, 0, 3, 22, 'a', 'b' };
+    try std.testing.expect(socket.writeAll(client.socket.handle, lock[0..3]));
+    proxy.step(io, 50);
+    try std.testing.expect(socket.writeAll(client.socket.handle, lock[3..]));
+    proxy.step(io, 200);
+    try std.testing.expect(!socket.readable(upstream_link.socket.handle, 100));
+
+    const failure = [_]u8{ 0, 0, 0, 1, 5 };
+    var reply: [16]u8 = undefined;
+    try std.testing.expect(socket.readable(client.socket.handle, 200));
+    const reply_len = try std.posix.read(client.socket.handle, &reply);
+    try std.testing.expectEqualSlices(u8, &failure, reply[0..reply_len]);
 }

@@ -1670,6 +1670,7 @@ fn start(
     const search_credential = try loadSearchCredential(arena, io, store, search);
 
     const project_secrets = try resolveSecrets(arena, io, project_root);
+    try refuseProviderSecrets(arena, io, store, project_secrets);
     const project_style = try resolveStyle(arena, io, project_root);
 
     const redaction = try redactionFor(
@@ -2899,6 +2900,36 @@ fn resolveSecrets(
         }
         return error.Reported;
     };
+}
+
+fn refuseProviderSecrets(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    store: chock_auth.store.Store,
+    block: chock_policy.secrets.Block,
+) StartError!void {
+    for (block.entries) |entry| {
+        var diag: ?chock_auth.store.Diagnostic = null;
+        defer if (diag) |*d| d.deinit(gpa);
+        const refused = store.holdsProviderLogin(gpa, io, entry.name, &diag) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            if (diag) |*d| {
+                tty.print(.err, "chock run: the credential store could not be checked for the secret \"{s}\": {f}\n", .{ entry.name, d });
+            } else {
+                tty.print(.err, "chock run: the credential store could not be checked for the secret \"{s}\": {t}\n", .{ entry.name, err });
+            }
+            return error.Reported;
+        };
+        if (refused or chock_auth.store.nameIsReserved(entry.name)) {
+            tty.print(
+                .err,
+                "chock run: the secrets block names \"{s}\", which is a provider login. " ++
+                    "Store the secret under another name and name that one.\n",
+                .{entry.name},
+            );
+            return error.Reported;
+        }
+    }
 }
 
 fn resolveStyle(
@@ -7742,10 +7773,76 @@ const SecretAsker = struct {
     }
 };
 
+fn pathIsUnder(path: []const u8, dir: []const u8) bool {
+    if (dir.len == 0 or std.mem.eql(u8, dir, "/")) return false;
+    if (!std.mem.startsWith(u8, path, dir)) return false;
+    return path.len == dir.len or path[dir.len] == '/' or dir[dir.len - 1] == '/';
+}
+
+const SshResolution = union(enum) {
+    /// A shell-quoted absolute path, ready for `GIT_SSH_COMMAND`.
+    command: []u8,
+    refused: []u8,
+};
+
+/// Finds `program` in the absolute entries of `path_list` and answers its
+/// absolute path. A program inside a directory the agent can write is refused,
+/// and so is a missing one, because a relative name would be found through the
+/// call's own search path.
+fn resolveSshProgram(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    program: []const u8,
+    path_list: []const u8,
+    writable: []const []const u8,
+) std.mem.Allocator.Error!SshResolution {
+    var entries = std.mem.splitScalar(u8, path_list, ':');
+    while (entries.next()) |entry| {
+        if (entry.len == 0 or entry[0] != '/') continue;
+
+        const candidate = try std.fs.path.join(gpa, &.{ entry, program });
+        defer gpa.free(candidate);
+        std.Io.Dir.cwd().access(io, candidate, .{ .execute = true }) catch continue;
+
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const real = palisade.Sandbox.resolvedPath(io, candidate, &buffer);
+
+        for (writable) |dir| {
+            var dir_buffer: [std.fs.max_path_bytes]u8 = undefined;
+            const real_dir = palisade.Sandbox.resolvedPath(io, dir, &dir_buffer);
+            if (pathIsUnder(candidate, dir) or pathIsUnder(candidate, real_dir) or
+                pathIsUnder(real, dir) or pathIsUnder(real, real_dir))
+            {
+                return .{ .refused = try std.fmt.allocPrint(
+                    gpa,
+                    "the git command was not run: the first {s} on the tool PATH is {s}, which is " ++
+                        "inside a directory the agent can write. An armed credential is never " ++
+                        "given to a program the agent could have put there.",
+                    .{ program, candidate },
+                ) };
+            }
+        }
+
+        if (std.mem.indexOfScalar(u8, real, '\'') != null) break;
+        return .{ .command = try std.fmt.allocPrint(gpa, "'{s}'", .{real}) };
+    }
+    return .{ .refused = try std.fmt.allocPrint(
+        gpa,
+        "the git command was not run: no absolute directory on the tool PATH holds a usable {s}, " ++
+            "and an armed credential is never given to a program found by a relative name.",
+        .{program},
+    ) };
+}
+
 const GitCredentials = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     dir: []const u8,
+    /// The `PATH` of the tool environment, which picks the ssh program.
+    tool_path: []const u8 = "",
+    ssh_program: []const u8 = "ssh",
+    /// Directories the agent can write. An ssh program inside one is refused.
+    writable: []const []const u8 = &.{},
     helper: []const u8,
     secrets: SecretAsker,
     asker: chock_broker.askpass.Asker,
@@ -7982,6 +8079,12 @@ const GitCredentials = struct {
             return .{ .refused = try gpa.dupe(u8, no_agent_text) };
         }
 
+        const ssh = switch (try resolveSshProgram(gpa, io, self.ssh_program, self.tool_path, self.writable)) {
+            .command => |text| text,
+            .refused => |text| return .{ .refused = text },
+        };
+        defer gpa.free(ssh);
+
         self.agent_path = try std.fmt.allocPrint(
             gpa,
             "{s}/{s}",
@@ -8017,6 +8120,10 @@ const GitCredentials = struct {
             .{ chock_broker.agentproxy.env_socket, inside, chock_broker.agentproxy.socket_name },
         ));
         try entries.append(gpa, try gpa.dupe(u8, "GIT_TERMINAL_PROMPT=0"));
+        // This variable beats `core.sshCommand` from every config file, and it
+        // holds an absolute path, so neither a repository the agent wrote nor a
+        // program it put on the search path can choose what speaks to the agent socket.
+        try entries.append(gpa, try std.fmt.allocPrint(gpa, "GIT_SSH_COMMAND={s}", .{ssh}));
         self.env = try entries.toOwnedSlice(gpa);
 
         self.armed_call = try gpa.dupe(u8, call_id);
@@ -8103,6 +8210,11 @@ const no_helper_text = "the git command was not run: chock could not resolve its
 const credentials_not_wired_text = "the git command was not run: this session has no way to hold a " ++
     "credential, so nothing could authenticate. This is a fault in how the session was started " ++
     "and not a refusal. Report it, and work with what is already in the workspace.";
+
+const chosen_repository_text = "the git command was not run: it reaches a host and it names its own " ++
+    "repository, destination or remote program with -C, --git-dir, --work-tree, --namespace, " ++
+    "--repo, --receive-pack, --upload-pack, --exec or clone -u, so no approval could name where " ++
+    "the credential goes. Run it from the project directory without those options.";
 
 const nothing_typed_text = "the git command was not run: chock asked for the password and nobody " ++
     "typed one, so the push was declined. Nothing was sent anywhere. Ask the user whether they " ++
@@ -8193,6 +8305,8 @@ const GitToolRunner = struct {
         });
 
         if (!answer.permitted) return try chock_core.arbiter.refusalText(gpa, action, answer);
+
+        if (ask.network_option_refused) return try gpa.dupe(u8, chosen_repository_text);
 
         if (chock_broker.git_shim.needsNetwork(ask.subcommand)) {
             return try self.armRemoteGit(gpa, io, call, ask.subcommand, ask.rest);
@@ -8399,6 +8513,13 @@ const ToolSecrets = struct {
                     "give it. Put it there and run this again:\n  chock login --tool-secret {s}\n",
                 .{ action, entry.name, entry.name },
             ),
+            .old_key => return try std.fmt.allocPrint(
+                gpa,
+                "{s} was not run: the secret \"{s}\" is stored under an old key that this build " ++
+                    "does not read. Run this once to store it under the new key and remove the " ++
+                    "old entry:\n  chock login --tool-secret {s} --replace\n",
+                .{ action, entry.name, entry.name },
+            ),
             .failed => return try std.fmt.allocPrint(
                 gpa,
                 "{s} was not run: the secret \"{s}\" could not be read out of the credential " ++
@@ -8491,7 +8612,7 @@ const ToolSecrets = struct {
 
     const request_source = "a secret this project granted";
 
-    const Read = union(enum) { held: []u8, absent, failed };
+    const Read = union(enum) { held: []u8, absent, old_key, failed };
 
     fn read(
         self: *ToolSecrets,
@@ -8502,7 +8623,7 @@ const ToolSecrets = struct {
         var diag: ?chock_auth.store.Diagnostic = null;
         defer if (diag) |*d| d.deinit(gpa);
 
-        const held = self.store.secrets.get(self.gpa, io, entry.name, &diag) catch |err| {
+        const held = self.store.getToolSecret(self.gpa, io, entry.name, &diag) catch |err| {
             if (diag) |*d| {
                 tty.print(.err, "chock run: the secret \"{s}\" could not be read: {f}\n", .{ entry.name, d });
             } else {
@@ -8510,7 +8631,9 @@ const ToolSecrets = struct {
             }
             return .failed;
         };
-        return if (held) |one| .{ .held = one } else .absent;
+        if (held) |one| return .{ .held = one };
+        if (self.store.holdsOldToolSecret(self.gpa, io, entry.name)) return .old_key;
+        return .absent;
     }
 
     fn grantFn(
@@ -8689,7 +8812,7 @@ const ServerSecrets = struct {
         var diag: ?chock_auth.store.Diagnostic = null;
         defer if (diag) |*d| d.deinit(self.gpa);
 
-        return self.store.secrets.get(self.gpa, self.io, entry.name, &diag) catch |err| {
+        return self.store.getToolSecret(self.gpa, self.io, entry.name, &diag) catch |err| {
             if (diag) |*d| {
                 tty.print(.err, "chock: the secret {s} could not be read: {f}\n", .{ entry.name, d });
             } else {
@@ -8697,6 +8820,16 @@ const ServerSecrets = struct {
             }
             return null;
         } orelse {
+            if (self.store.holdsOldToolSecret(self.gpa, self.io, entry.name)) {
+                tty.print(
+                    .warn,
+                    "chock: the secret {s} is stored under an old key, so the MCP server {s} was " ++
+                        "not given it. Store it again with chock login --tool-secret {s} --replace, " ++
+                        "or chock login --mcp {s}=<https-url> --replace for an MCP login.\n",
+                    .{ entry.name, server, entry.name, entry.name },
+                );
+                return null;
+            }
             tty.print(
                 .warn,
                 "chock: the credential store holds nothing under {s}, so the MCP server {s} was " ++
@@ -8844,7 +8977,7 @@ const ServerSecrets = struct {
         }
         var diag: ?chock_auth.store.Diagnostic = null;
         defer if (diag) |*d| d.deinit(self.gpa);
-        self.store.secrets.put(self.gpa, self.io, name, serialized, &diag) catch |err| {
+        self.store.putToolSecret(self.gpa, self.io, name, serialized, &diag) catch |err| {
             if (diag) |*d| {
                 tty.print(.warn, "chock: the refreshed MCP OAuth credential could not be stored: {f}\n", .{d});
             } else {
@@ -12481,10 +12614,30 @@ fn runSession(
     const credential_chain = try policyChain(gpa, started, options);
     defer gpa.free(credential_chain);
 
+    var writable_dirs: std.ArrayList([]const u8) = .empty;
+    defer writable_dirs.deinit(gpa);
+    try writable_dirs.appendSlice(gpa, &.{
+        started.sandbox_config.root,
+        started.sandbox_config.cwd,
+        started.workspace.sandboxRoot(),
+        started.project_root,
+        started.state_dir,
+        credential_dir,
+        started.tool_env.get("TMPDIR") orelse "/tmp",
+    });
+    switch (started.workspace.kind) {
+        .worktree => |one| try writable_dirs.append(gpa, one.path),
+        else => {},
+    }
+    if (started.scratch_dir) |one| try writable_dirs.append(gpa, one);
+    if (started.cache_dir) |one| try writable_dirs.append(gpa, one);
+
     var git_credentials = GitCredentials{
         .gpa = gpa,
         .io = io,
         .dir = credential_dir,
+        .tool_path = started.tool_env.get("PATH") orelse "",
+        .writable = writable_dirs.items,
         .helper = credential_helper,
         .secrets = .{
             .io = io,
@@ -15699,6 +15852,11 @@ test "an approved networked git command that cannot identify or arm its remote i
         "{\"argv\":[\"git\",\"pull\"]}",
         "{\"argv\":[\"git\",\"clone\",\"https://example.invalid/x.git\"]}",
         "{\"argv\":[\"git\",\"-C\",\"sub\",\"fetch\"]}",
+        "{\"argv\":[\"git\",\"-C\",\"x\",\"push\"]}",
+        "{\"argv\":[\"git\",\"--git-dir=x/.git\",\"ls-remote\",\"origin\"]}",
+        "{\"argv\":[\"git\",\"push\",\"--repo=ssh://h/o.git\",\"origin\"]}",
+        "{\"argv\":[\"git\",\"push\",\"--receive-pack=cmd\",\"origin\"]}",
+        "{\"argv\":[\"git\",\"fetch\",\"--upload-pack=cmd\",\"origin\"]}",
     }) |arguments| {
         var arbitrator = CountingArbiter{ .permitted = true };
         var inner = CountingToolRunner{};
@@ -15712,6 +15870,90 @@ test "an approved networked git command that cannot identify or arm its remote i
         try testing.expect(std.mem.indexOf(u8, result.output, "not run") != null);
         try testing.expect(std.mem.indexOf(u8, result.output, "has no network") == null);
     }
+}
+
+test "an armed ssh call fixes GIT_SSH_COMMAND to an absolute path outside the agent's directories" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &dir_buffer);
+    const dir = dir_buffer[0..dir_len];
+
+    // `sh` stands in for the ssh program: any executable found on a PATH entry.
+    var credentials = GitCredentials{
+        .gpa = gpa,
+        .io = io,
+        .dir = dir,
+        .helper = "",
+        .secrets = .{ .io = io },
+        .asker = undefined,
+        .host_agent = "/chock-no-such-agent",
+        .tool_path = "relative/bin:/bin:/usr/bin",
+        .ssh_program = "sh",
+    };
+    defer credentials.disarm(gpa, io);
+
+    const outcome = try credentials.armAgent(gpa, io, "call-1", "ssh://git@example.invalid/x.git");
+    try testing.expect(outcome == .ready);
+
+    var found = false;
+    for (credentials.env) |entry| {
+        if (!std.mem.startsWith(u8, entry, "GIT_SSH_COMMAND=")) continue;
+        found = true;
+        const value = entry["GIT_SSH_COMMAND=".len..];
+        try testing.expect(value.len > 3 and value[0] == '\'' and value[1] == '/');
+    }
+    try testing.expect(found);
+}
+
+test "an armed ssh call is refused when the program is in a directory the agent writes, or is not found" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &dir_buffer);
+    const dir = dir_buffer[0..dir_len];
+
+    var inside = GitCredentials{
+        .gpa = gpa,
+        .io = io,
+        .dir = dir,
+        .helper = "",
+        .secrets = .{ .io = io },
+        .asker = undefined,
+        .host_agent = "/chock-no-such-agent",
+        .tool_path = "/bin:/usr/bin",
+        .ssh_program = "sh",
+        .writable = &.{ "/bin", "/usr/bin" },
+    };
+    defer inside.disarm(gpa, io);
+    const refused = try inside.armAgent(gpa, io, "call-1", "ssh://git@example.invalid/x.git");
+    defer if (refused == .refused) gpa.free(refused.refused);
+    try testing.expect(refused == .refused);
+    try testing.expect(inside.armed_call == null);
+    try testing.expect(std.mem.indexOf(u8, refused.refused, "inside a directory the agent can write") != null);
+
+    var missing = GitCredentials{
+        .gpa = gpa,
+        .io = io,
+        .dir = dir,
+        .helper = "",
+        .secrets = .{ .io = io },
+        .asker = undefined,
+        .host_agent = "/chock-no-such-agent",
+        .tool_path = "relative/bin",
+        .ssh_program = "sh",
+    };
+    defer missing.disarm(gpa, io);
+    const none = try missing.armAgent(gpa, io, "call-2", "ssh://git@example.invalid/x.git");
+    defer if (none == .refused) gpa.free(none.refused);
+    try testing.expect(none == .refused);
+    try testing.expect(std.mem.indexOf(u8, none.refused, "relative name") != null);
 }
 
 test "each approved networked git command reaches git when its remote needs no credential" {
@@ -21636,8 +21878,10 @@ const FakeSecretStore = struct {
         const self: *FakeSecretStore = @ptrCast(@alignCast(ptr));
         self.reads += 1;
         if (self.fail) return error.StoreUnreadable;
+        const prefix = chock_auth.store.Store.tool_secret_prefix;
+        const bare = if (std.mem.startsWith(u8, name, prefix)) name[prefix.len..] else name;
         for (self.held) |one| {
-            if (std.mem.eql(u8, one.name, name)) return try gpa.dupe(u8, one.value);
+            if (std.mem.eql(u8, one.name, bare)) return try gpa.dupe(u8, one.value);
         }
         return null;
     }
@@ -21804,6 +22048,96 @@ test "a granted secret reaches the call, and the log says it was used without th
     try testing.expect(std.mem.indexOf(u8, written, "GITHUB_TOKEN") != null);
     try testing.expect(std.mem.indexOf(u8, written, "exec.path.gh") != null);
     try testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, written, value));
+}
+
+const KeptSecret = struct {
+    name: []const u8 = "",
+    value: []const u8 = "",
+
+    fn secrets(self: *KeptSecret) chock_auth.store.Secrets {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    const vtable = chock_auth.store.Secrets.VTable{ .get = getFn, .put = putFn };
+
+    fn getFn(
+        ptr: *anyopaque,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        name: []const u8,
+        diag: ?*?chock_auth.store.Diagnostic,
+    ) chock_auth.store.Error!?[]u8 {
+        _ = io;
+        _ = diag;
+        const self: *KeptSecret = @ptrCast(@alignCast(ptr));
+        if (!std.mem.eql(u8, self.name, name)) return null;
+        return try gpa.dupe(u8, self.value);
+    }
+
+    fn putFn(
+        ptr: *anyopaque,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        name: []const u8,
+        value: []const u8,
+        diag: ?*?chock_auth.store.Diagnostic,
+    ) chock_auth.store.Error!void {
+        _ = gpa;
+        _ = io;
+        _ = diag;
+        const self: *KeptSecret = @ptrCast(@alignCast(ptr));
+        self.name = name;
+        self.value = value;
+    }
+};
+
+test "a project secret named like a provider login does not reach the call" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &dir_buffer);
+
+    const provider_key = "sk-provider-key-0123456789";
+    var kept = KeptSecret{};
+    const store: chock_auth.store.Store = .{ .data_dir = dir_buffer[0..dir_len], .secrets = kept.secrets() };
+    try store.put(gpa, io, .{ .name = "aiand", .kind = .aiand, .token = provider_key, .stored_ms = 1 }, null);
+
+    var block = try chock_policy.secrets.parse(
+        gpa,
+        ".{ .secrets = .{ .{ .name = \"aiand\", .to = \"exec.path.gh\" } } }",
+        null,
+    );
+    defer block.deinit(gpa);
+
+    var slots = @as([2]chock_core.redact.Secret, @splat(.{ .value = "", .source = .credential }));
+
+    var log = try PermittingLog.init(gpa);
+    defer log.deinit(io);
+    try log.arm(io);
+
+    var subject = ToolSecrets{
+        .inner = undefined,
+        .gpa = gpa,
+        .io = io,
+        .store = store,
+        .block = block,
+        .asker = log.asker(),
+        .slots = &slots,
+    };
+    defer subject.disarm();
+
+    var reader = GrantReadingRunner{ .seam = subject.seam(), .slots = &slots };
+    subject.inner = reader.runner();
+
+    const result = try subject.runner().dispatch(gpa, io, secret_call, "exec.path.gh");
+    defer gpa.free(result.call_id);
+    defer gpa.free(result.output);
+
+    try testing.expectEqual(@as(usize, 0), reader.granted);
+    try testing.expectEqual(@as(usize, 0), reader.saw_env_count);
 }
 
 test "an action the block does not name is given nothing, and the store is not read" {

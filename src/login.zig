@@ -535,7 +535,7 @@ fn secretLogin(
     const method = options.method orelse defaultMethod(io);
 
     if (!options.replace) {
-        const existing = store.secrets.get(gpa, io, name, &diag) catch |err| {
+        const existing = store.getToolSecret(gpa, io, name, &diag) catch |err| {
             reportStoreFault("the credential store could not be read", &diag, err);
             return Exit.usage.code();
         };
@@ -578,10 +578,15 @@ fn secretLogin(
         return Exit.usage.code();
     }
 
-    store.secrets.put(gpa, io, name, credential, &diag) catch |err| {
+    const had_old_key = store.holdsOldToolSecret(gpa, io, name);
+    store.putToolSecret(gpa, io, name, credential, &diag) catch |err| {
         reportStoreFault("the secret could not be stored", &diag, err);
         return Exit.usage.code();
     };
+    if (had_old_key) {
+        store.dropOldToolSecret(gpa, io, name);
+        tty.print(.plain, "chock login: the old entry for \"{s}\" was removed.\n", .{name});
+    }
 
     tty.print(
         .plain,
@@ -627,7 +632,7 @@ fn mcpLogin(
         return Exit.usage.code();
     }
     if (!options.replace) {
-        if (try store.secrets.get(gpa, io, name, &diag)) |value| {
+        if (try store.getToolSecret(gpa, io, name, &diag)) |value| {
             defer {
                 std.crypto.secureZero(u8, value);
                 gpa.free(value);
@@ -747,10 +752,15 @@ fn mcpLogin(
         std.crypto.secureZero(u8, serialized);
         gpa.free(serialized);
     }
-    store.secrets.put(gpa, io, name, serialized, &diag) catch |err| {
+    const had_old_key = store.holdsOldToolSecret(gpa, io, name);
+    store.putToolSecret(gpa, io, name, serialized, &diag) catch |err| {
         reportStoreFault("the MCP OAuth credential could not be stored", &diag, err);
         return Exit.usage.code();
     };
+    if (had_old_key) {
+        store.dropOldToolSecret(gpa, io, name);
+        tty.print(.plain, "chock login: the old entry for \"{s}\" was removed.\n", .{name});
+    }
     tty.print(.plain, "chock login: stored an OAuth credential for {s} under \"{s}\".\n", .{ resource, name });
     tty.print(.plain, "\nBind it to that remote server in chock.zon:\n\n  .secrets = .{{ .{{ .name = \"{s}\", .to = \"mcp.<server>.*\", .bind = \"header\" }} }}\n", .{name});
     return Exit.finished.code();
