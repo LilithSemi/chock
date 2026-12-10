@@ -53,6 +53,7 @@ pub const App = struct {
         auth_message: []const u8 = "",
         auth_username: phantom.TextFieldController = .{},
         auth_password: phantom.TextFieldController = .{},
+        setup_token: phantom.TextFieldController = .{},
         account_current_password: phantom.TextFieldController = .{},
         account_new_password: phantom.TextFieldController = .{},
         account_confirm_password: phantom.TextFieldController = .{},
@@ -629,6 +630,18 @@ pub const App = struct {
                     .insets = .{ .top = 8, .bottom = 8 },
                     .child = ctx.new(phantom.Text{ .text = "Create your administrator account", .size = 22, .color = colors.fg }).widget(),
                 }).widget()) catch {};
+                children.append(ctx.arena, ctx.new(phantom.Text{
+                    .text = "Setup token: copy it from the terminal where chock serve printed it at start.",
+                    .wrap = true,
+                    .color = colors.fg_muted,
+                }).widget()) catch {};
+                children.append(ctx.arena, ctx.new(phantom.TextField{
+                    .id = "chock-setup-token",
+                    .placeholder = "Setup token",
+                    .obscure = true,
+                    .controller = &self.setup_token,
+                    .ctx = self,
+                }).widget()) catch {};
                 children.append(ctx.arena, ctx.new(phantom.TextField{
                     .id = "chock-initial-admin-username",
                     .placeholder = "Administrator username",
@@ -661,6 +674,18 @@ pub const App = struct {
                     .text = "Supported providers: generic, Kanidm, Authentik, and Authelia. Configure the public service URL before enabling OIDC.",
                     .wrap = true,
                     .color = colors.fg_muted,
+                }).widget()) catch {};
+                children.append(ctx.arena, ctx.new(phantom.Text{
+                    .text = "Setup token: copy it from the terminal where chock serve printed it at start.",
+                    .wrap = true,
+                    .color = colors.fg_muted,
+                }).widget()) catch {};
+                children.append(ctx.arena, ctx.new(phantom.TextField{
+                    .id = "chock-setup-token",
+                    .placeholder = "Setup token",
+                    .obscure = true,
+                    .controller = &self.setup_token,
+                    .ctx = self,
                 }).widget()) catch {};
                 inline for (.{
                     .{ "chock-oidc-provider", "Provider (generic, kanidm, authentik, or authelia)", &self.oidc_provider },
@@ -856,7 +881,7 @@ pub const App = struct {
                 .password = self.auth_password.text(),
             };
             if (setup)
-                self.reaching.?.localSetup(room.allocator(), credentials) catch {
+                self.reaching.?.localSetup(room.allocator(), credentials, self.setup_token.text()) catch {
                     self.auth_failed = true;
                     self.auth_message = self.authFailureMessage("Administrator setup was refused.");
                     self.auth_password.setText("") catch {};
@@ -901,7 +926,7 @@ pub const App = struct {
                 .client_id = self.oidc_client_id.text(),
                 .client_secret = if (self.oidc_client_secret.text().len == 0) null else self.oidc_client_secret.text(),
                 .admin_subject = self.oidc_admin_subject.text(),
-            }) catch {
+            }, self.setup_token.text()) catch {
                 self.auth_failed = true;
                 self.auth_message = self.authFailureMessage("OpenID Connect configuration was refused.");
                 self.oidc_client_secret.setText("") catch {};

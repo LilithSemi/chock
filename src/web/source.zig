@@ -91,11 +91,12 @@ pub const Web = struct {
         return found;
     }
 
-    pub fn localSetup(self: *Web, arena: std.mem.Allocator, credentials: LocalCredentials) ui_source.Error!void {
+    pub fn localSetup(self: *Web, arena: std.mem.Allocator, credentials: LocalCredentials, setup_token: []const u8) ui_source.Error!void {
         const payload = std.json.Stringify.valueAlloc(arena, credentials, .{}) catch return error.OutOfMemory;
         const headers = [_]std.http.Header{
             .{ .name = "content-type", .value = "application/json" },
             .{ .name = "x-chock-phantom-auth", .value = "true" },
+            .{ .name = "x-chock-setup-token", .value = setup_token },
         };
         _ = try self.sendMethod(arena, "/api/setup/local", .POST, payload, &headers);
     }
@@ -114,9 +115,10 @@ pub const Web = struct {
         _ = try self.post(arena, "/api/auth/password", payload);
     }
 
-    pub fn oidcSetup(self: *Web, arena: std.mem.Allocator, configuration: OidcConfiguration) ui_source.Error!void {
+    pub fn oidcSetup(self: *Web, arena: std.mem.Allocator, configuration: OidcConfiguration, setup_token: []const u8) ui_source.Error!void {
         const payload = std.json.Stringify.valueAlloc(arena, configuration, .{}) catch return error.OutOfMemory;
-        _ = try self.post(arena, "/api/setup/oidc", payload);
+        const headers = [_]std.http.Header{.{ .name = "x-chock-setup-token", .value = setup_token }};
+        _ = try self.sendMethod(arena, "/api/setup/oidc", .POST, payload, &headers);
     }
 
     pub const WorkerCredential = struct {

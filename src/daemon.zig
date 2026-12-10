@@ -815,7 +815,7 @@ fn serve(daemon: *Daemon, arena: std.mem.Allocator, stream: *std.Io.net.Stream) 
         .review => |one| handleReview(daemon, arena, writer, one),
         .select => |one| handleSelect(daemon, arena, writer, one),
         .undo_selection => |one| handleUndoSelection(daemon, arena, writer, one),
-        .prompt => |one| handlePrompt(daemon, writer, one),
+        .prompt => |one| handlePrompt(daemon, arena, writer, one),
         .cancel => |one| handleCancel(daemon, writer, one),
         .read => |one| handleRead(daemon, arena, writer, one, false, max_events_per_read),
         .list => |one| handleList(daemon, arena, writer, one),
@@ -3375,9 +3375,13 @@ fn handleUndoSelection(daemon: *Daemon, arena: std.mem.Allocator, writer: *std.I
     say(writer, .{ .ok = "undone" });
 }
 
-fn handlePrompt(daemon: *Daemon, writer: *std.Io.Writer, one: control.Request.Prompt) void {
+fn handlePrompt(daemon: *Daemon, arena: std.mem.Allocator, writer: *std.Io.Writer, one: control.Request.Prompt) void {
     const id = checkedSession(writer, one.project, one.session) orelse return;
-    if (one.message.len == 0) {
+    const message = control.decodeMessage(arena, one.message) catch {
+        fail(writer, "the prompt message is malformed");
+        return;
+    };
+    if (message.len == 0) {
         fail(writer, "prompt needs a message, and it cannot be empty");
         return;
     }
@@ -3396,7 +3400,7 @@ fn handlePrompt(daemon: *Daemon, writer: *std.Io.Writer, one: control.Request.Pr
         .ready, .no_such_session, .nothing_to_carry_on, .unknown => {},
     }
 
-    beginSession(daemon, writer, one.project, id, .{ .say = one.message });
+    beginSession(daemon, writer, one.project, id, .{ .say = message });
 }
 
 fn handleAuthPrompt(daemon: *Daemon, arena: std.mem.Allocator, writer: *std.Io.Writer, one: control.Request.AuthPrompt) void {
@@ -5864,7 +5868,7 @@ fn probeRequest(
     switch (request) {
         .adopt => |one| handleAdopt(daemon, &writer, one),
         .fork => |one| handleFork(daemon, &writer, one),
-        .prompt => |one| handlePrompt(daemon, &writer, one),
+        .prompt => |one| handlePrompt(daemon, arena, &writer, one),
         .list => |one| handleList(daemon, arena, &writer, one),
         .answer => |one| handleAnswer(daemon, arena, &writer, one),
         .read => |one| handleRead(daemon, arena, &writer, one, false, max_events_per_read),

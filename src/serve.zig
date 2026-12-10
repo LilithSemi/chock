@@ -573,6 +573,10 @@ const Serve = struct {
     allow_http: bool = false,
     group_socket: bool = false,
     service_auth: std.atomic.Value(bool) = .init(false),
+    /// Required in `x-chock-setup-token` by both setup routes. Null refuses every setup request.
+    setup_token: ?[]const u8 = null,
+    /// True when the listener is TCP, so the `Host` header can name only the external URL.
+    check_host: bool = false,
     auth_asked_ms: std.atomic.Value(i64) = .init(0),
     live: std.atomic.Value(usize) = .init(0),
 };
@@ -582,6 +586,40 @@ fn authEnabled(serve: *const Serve) bool {
 }
 
 const auth_recheck_ms: i64 = 2000;
+const min_setup_token_bytes = 16;
+
+fn setupTokenAllowed(serve: *const Serve, request: *std.http.Server.Request) bool {
+    const want = serve.setup_token orelse return false;
+    const got = requestHeader(request, "x-chock-setup-token") orelse return false;
+    if (got.len != want.len) return false;
+    var difference: u8 = 0;
+    for (got, want) |one, other| difference |= one ^ other;
+    return difference == 0;
+}
+
+fn hostAllowed(serve: *const Serve, request: *std.http.Server.Request, arena: std.mem.Allocator) bool {
+    if (!serve.check_host) return true;
+    const external = serve.external_url orelse return false;
+    const host = requestHeader(request, "host") orelse return false;
+    const scheme_end = std.mem.indexOf(u8, external, "://") orelse return false;
+    const as_origin = std.fmt.allocPrint(arena, "{s}://{s}", .{ external[0..scheme_end], host }) catch return false;
+    return originMatchesExternal(external, as_origin, arena);
+}
+
+/// A name that reaches the daemon holds no control byte, and a session name is plain letters and digits.
+fn cleanField(value: []const u8) bool {
+    for (value) |byte| if (byte < 0x20 or byte == 0x7f) return false;
+    return true;
+}
+
+fn requestNamesClean(target: []const u8, arena: std.mem.Allocator) bool {
+    if (queryValue(target, "session")) |session| if (!isSessionName(session)) return false;
+    if (queryValue(target, "project")) |project| {
+        const copy = arena.dupe(u8, project) catch return false;
+        if (!cleanField(std.Uri.percentDecodeInPlace(copy))) return false;
+    }
+    return true;
+}
 
 /// True for one caller per interval while this gateway still believes the daemon is single-user.
 fn authRecheckDue(serve: *Serve, now_ms: i64) bool {
@@ -708,6 +746,23 @@ pub fn main(
     };
     serve_state.oidc_enabled.store(auth_mode.oidc, .release);
     serve_state.service_auth.store(auth_mode.service, .release);
+    serve_state.check_host = options.host != null;
+    if (env.get("CHOCK_SETUP_TOKEN")) |given| {
+        if (given.len < min_setup_token_bytes) {
+            tty.print(.err, "chock serve: CHOCK_SETUP_TOKEN must hold at least {d} bytes.\n", .{min_setup_token_bytes});
+            return Exit.usage.code();
+        }
+        serve_state.setup_token = given;
+    } else {
+        var raw: [32]u8 = undefined;
+        io.randomSecure(&raw) catch return Exit.faulted.code();
+        serve_state.setup_token = try arena.dupe(u8, &std.fmt.bytesToHex(raw, .lower));
+    }
+    if (!auth_mode.service) tty.print(
+        .plain,
+        "chock serve: first setup needs the setup token {s}\nSend it in the x-chock-setup-token header of the setup request.\n",
+        .{serve_state.setup_token.?},
+    );
     if (auth_mode.oidc and serve_state.callback_url == null) {
         tty.print(.err, "chock serve: configure CHOCK_EXTERNAL_URL (or --external-url) for the daemon's OIDC callback.\n", .{});
         return Exit.usage.code();
@@ -2131,6 +2186,15 @@ fn handle(serve: *Serve, arena: std.mem.Allocator, request: *std.http.Server.Req
     else
         false;
 
+    if (!hostAllowed(serve, request, arena)) {
+        try sendWhole(request, "that host is not served here\n", .{ .status = .misdirected_request });
+        return;
+    }
+    if (!requestNamesClean(request.head.target, arena)) {
+        try sendWhole(request, "a session or project name is invalid\n", .{ .status = .bad_request });
+        return;
+    }
+
     // OIDC browser sessions authenticate with ambient cookies. Check the
     // initiating origin before any state-changing route, including logout.
     // Bearer-only worker requests and native clients without browser metadata
@@ -2150,6 +2214,14 @@ fn handle(serve: *Serve, arena: std.mem.Allocator, request: *std.http.Server.Req
         return;
     }
 
+    if ((route == .local_setup or route == .oidc_setup) and !setupTokenAllowed(serve, request)) {
+        try sendWhole(request, "the setup token is missing or wrong\n", .{
+            .status = .unauthorized,
+            .extra_headers = &.{.{ .name = "cache-control", .value = "no-store" }},
+        });
+        return;
+    }
+
     if (route == .auth_logout) {
         try finishLogout(serve, arena, request);
         return;
@@ -2160,7 +2232,10 @@ fn handle(serve: *Serve, arena: std.mem.Allocator, request: *std.http.Server.Req
             try refuseUnauthenticated(serve, request, route, false);
             return;
         };
-        const access = accessForRoute(serve, arena, route, request.head.target);
+        const access = accessForRoute(serve, arena, route, request.head.target) catch {
+            try sendWhole(request, "a session or project name is invalid\n", .{ .status = .bad_request });
+            return;
+        };
         const decision = if (access) |target|
             daemonAuthorize(serve, token, target.resource_kind, target.resource_id, target.capability) catch .unavailable
         else
@@ -2331,7 +2406,7 @@ fn accessForRoute(
     arena: std.mem.Allocator,
     route: Route,
     target: []const u8,
-) ?AccessTarget {
+) error{BadName}!?AccessTarget {
     // The application shell holds no project data of its own, and everything it then
     // asks for is checked on its own. So a login is all it takes to see the page, and
     // a person with no project yet gets the interface instead of a refusal.
@@ -2347,11 +2422,16 @@ fn accessForRoute(
         return .{ .resource_kind = "project", .resource_id = projectOf(serve, arena, target), .capability = .project_manage };
 
     const path = target[0 .. std.mem.indexOfScalar(u8, target, '?') orelse target.len];
+    const session_route = switch (route) {
+        .answer, .agent_answer, .fork, .prompt, .cancel, .select, .undo_selection, .events, .lines, .export_session, .review, .session_presence, .page => true,
+        else => false,
+    };
+    if (!session_route) return null;
     const session = queryValue(target, "session") orelse if (std.mem.startsWith(u8, path, app_route))
         path[app_route.len..]
     else
-        return null;
-    if (!isSessionName(session)) return null;
+        return error.BadName;
+    if (!isSessionName(session)) return error.BadName;
     const capability: daemon_state.Capability = switch (route) {
         .answer => .session_approve,
         .agent_answer => .session_prompt,
@@ -4128,6 +4208,10 @@ fn askDaemonWithPlacement(
     good: ?[]const u8,
     placement: []const u8,
 ) !void {
+    asked.check() catch {
+        try sendWhole(request, "a field holds a character the daemon cannot take\n", .{ .status = .bad_request });
+        return;
+    };
     var forwarded = asked;
     if (asked == .create and authEnabled(serve)) {
         const cookie = cookieValue(request, "chock_session") orelse {
@@ -4248,7 +4332,7 @@ fn servePrompt(serve: *Serve, arena: std.mem.Allocator, request: *std.http.Serve
         try askDaemon(serve, arena, request, .{ .prompt = .{
             .project = project,
             .session = asked,
-            .message = message,
+            .message = try control.encodeMessage(arena, message),
         } }, "{\"sent\":true}");
     }
 }
@@ -4902,45 +4986,45 @@ test "browser routes ask the daemon for resource-specific capabilities" {
         .project = "/work/project",
         .owner_uid = 0,
     };
-    const view = accessForRoute(&serve, arena, .review, "/api/workspace/review?session=01JQ&project=%2Fwork%2Fproject").?;
+    const view = (try accessForRoute(&serve, arena, .review, "/api/workspace/review?session=01JQ&project=%2Fwork%2Fproject")).?;
     try testing.expectEqualStrings("session", view.resource_kind);
     try testing.expectEqualStrings("01JQ", view.resource_id);
     try testing.expectEqual(daemon_state.Capability.session_view, view.capability);
 
-    const presence = accessForRoute(&serve, arena, .session_presence, "/api/session-presence?session=01JQ").?;
+    const presence = (try accessForRoute(&serve, arena, .session_presence, "/api/session-presence?session=01JQ")).?;
     try testing.expectEqualStrings("session", presence.resource_kind);
     try testing.expectEqualStrings("01JQ", presence.resource_id);
     try testing.expectEqual(daemon_state.Capability.session_view, presence.capability);
 
-    const approval = accessForRoute(&serve, arena, .answer, "/api/answer?session=01JQ").?;
+    const approval = (try accessForRoute(&serve, arena, .answer, "/api/answer?session=01JQ")).?;
     try testing.expectEqualStrings("session", approval.resource_kind);
     try testing.expectEqualStrings("01JQ", approval.resource_id);
     try testing.expectEqual(daemon_state.Capability.session_approve, approval.capability);
-    const agent_answer = accessForRoute(&serve, arena, .agent_answer, "/api/agent-answer?session=01JQ&request=128").?;
+    const agent_answer = (try accessForRoute(&serve, arena, .agent_answer, "/api/agent-answer?session=01JQ&request=128")).?;
     try testing.expectEqualStrings("session", agent_answer.resource_kind);
     try testing.expectEqualStrings("01JQ", agent_answer.resource_id);
     try testing.expectEqual(daemon_state.Capability.session_prompt, agent_answer.capability);
-    const cancel = accessForRoute(&serve, arena, .cancel, "/api/cancel?session=01JQ").?;
+    const cancel = (try accessForRoute(&serve, arena, .cancel, "/api/cancel?session=01JQ")).?;
     try testing.expectEqual(daemon_state.Capability.session_prompt, cancel.capability);
-    const export_access = accessForRoute(&serve, arena, .export_session, "/api/export/session?session=01JQ").?;
+    const export_access = (try accessForRoute(&serve, arena, .export_session, "/api/export/session?session=01JQ")).?;
     try testing.expectEqualStrings("session", export_access.resource_kind);
     try testing.expectEqualStrings("01JQ", export_access.resource_id);
     try testing.expectEqual(daemon_state.Capability.session_view, export_access.capability);
-    const project = accessForRoute(&serve, arena, .create, "/api/create").?;
+    const project = (try accessForRoute(&serve, arena, .create, "/api/create")).?;
     try testing.expectEqualStrings("/work/project", project.resource_id);
     try testing.expectEqual(daemon_state.Capability.project_manage, project.capability);
-    const selected_project = accessForRoute(&serve, arena, .create, "/api/create?project=%2Fmanaged%2Fproject&placement=client").?;
+    const selected_project = (try accessForRoute(&serve, arena, .create, "/api/create?project=%2Fmanaged%2Fproject&placement=client")).?;
     try testing.expectEqualStrings("/managed/project", selected_project.resource_id);
     try testing.expectEqual(daemon_state.Capability.project_manage, selected_project.capability);
-    try testing.expect(accessForRoute(&serve, arena, .projects, "/api/projects") == null);
-    const sessions = accessForRoute(&serve, arena, .sessions, "/api/sessions?project=/other").?;
+    try testing.expect((try accessForRoute(&serve, arena, .projects, "/api/projects")) == null);
+    const sessions = (try accessForRoute(&serve, arena, .sessions, "/api/sessions?project=/other")).?;
     try testing.expectEqualStrings("/work/project", sessions.resource_id);
 
     // The shell is the same page whatever the person can reach, so a login is the
     // whole of its gate. A session page still names the session it opens.
-    try testing.expect(accessForRoute(&serve, arena, .page, "/") == null);
-    try testing.expect(accessForRoute(&serve, arena, .page, "/account") == null);
-    const session_page = accessForRoute(&serve, arena, .page, "/s/01JQ").?;
+    try testing.expect((try accessForRoute(&serve, arena, .page, "/")) == null);
+    try testing.expect((try accessForRoute(&serve, arena, .page, "/account")) == null);
+    const session_page = (try accessForRoute(&serve, arena, .page, "/s/01JQ")).?;
     try testing.expectEqualStrings("session", session_page.resource_kind);
     try testing.expectEqualStrings("01JQ", session_page.resource_id);
     try testing.expectEqual(daemon_state.Capability.session_view, session_page.capability);
@@ -5276,7 +5360,7 @@ test "login handoff accepts only a complete UUID and opaque bearer response" {
     try testing.expectError(error.MalformedLoginResult, parseLoginResult("not-a-uuid\tmember\t" ++ token ++ "\t1"));
 }
 
-test "serve sends only callback target and cookie state to daemon using protocol v1" {
+test "serve sends only callback target and cookie state to daemon using the control protocol" {
     const io = testing.io;
     const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
     var server = try address.listen(io, .{ .reuse_address = true });
@@ -5296,7 +5380,7 @@ test "serve sends only callback target and cookie state to daemon using protocol
             var writer = stream.writer(self.io, &write_buffer);
             const greeting_line = (reader.interface.takeDelimiter('\n') catch null) orelse return;
             const greeting = control.Greeting.parse(.ask, std.mem.trimEnd(u8, greeting_line, "\r")) catch return;
-            if (greeting.version != 1) return;
+            if (greeting.version != control.protocol_version) return;
             (control.Greeting{}).write(.answer, &writer.interface) catch return;
             writer.interface.flush() catch return;
             const request_line = (reader.interface.takeDelimiter('\n') catch null) orelse return;
@@ -5340,4 +5424,225 @@ test "serve sends only callback target and cookie state to daemon using protocol
     try testing.expect(fixture.accepted.load(.acquire));
     try testing.expectEqualStrings("123e4567-e89b-42d3-a456-426614174000", &result.identity_id);
     try testing.expectEqual(@as(i64, 1_800_000_000_000), result.expires_ms);
+}
+
+const token_43 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+/// A daemon that allows everything and keeps the bytes of each request it is sent.
+const RecordingDaemon = struct {
+    io: std.Io,
+    server: std.Io.net.Server,
+    stop: std.atomic.Value(bool) = .init(false),
+    seen: [8192]u8 = undefined,
+    seen_len: usize = 0,
+    auth_status: []const u8 = "configured",
+
+    fn start(self: *RecordingDaemon, io: std.Io) !std.Thread {
+        const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        self.* = .{ .io = io, .server = try address.listen(io, .{ .reuse_address = true }) };
+        return std.Thread.spawn(.{}, run, .{self});
+    }
+
+    fn port(self: *RecordingDaemon) u16 {
+        return self.server.socket.address.getPort();
+    }
+
+    fn finish(self: *RecordingDaemon, thread: std.Thread) void {
+        self.stop.store(true, .release);
+        const wake = self.server.socket.address.connect(self.io, .{ .mode = .stream }) catch null;
+        if (wake) |stream| stream.close(self.io);
+        thread.join();
+        self.server.deinit(self.io);
+    }
+
+    fn keep(self: *RecordingDaemon, bytes: []const u8) void {
+        const room = @min(bytes.len, self.seen.len - self.seen_len);
+        @memcpy(self.seen[self.seen_len..][0..room], bytes[0..room]);
+        self.seen_len += room;
+    }
+
+    fn run(self: *RecordingDaemon) void {
+        while (!self.stop.load(.acquire)) {
+            var stream = self.server.accept(self.io) catch return;
+            defer stream.close(self.io);
+            if (self.stop.load(.acquire)) return;
+            var read_buffer: [8 * 1024]u8 = undefined;
+            var reader = stream.reader(self.io, &read_buffer);
+            var write_buffer: [4 * 1024]u8 = undefined;
+            var writer = stream.writer(self.io, &write_buffer);
+            _ = (reader.interface.takeDelimiter('\n') catch null) orelse continue;
+            (control.Greeting{}).write(.answer, &writer.interface) catch continue;
+            writer.interface.flush() catch continue;
+            const line = (reader.interface.takeDelimiter('\n') catch null) orelse continue;
+            self.keep(line);
+            self.keep("\n");
+            self.keep(reader.interface.buffered());
+            self.keep("|\n");
+            const trimmed = std.mem.trimEnd(u8, line, "\r");
+            const answer: []const u8 = if (std.mem.startsWith(u8, trimmed, "auth_status"))
+                self.auth_status
+            else if (std.mem.startsWith(u8, trimmed, "auth_authorize"))
+                "allow"
+            else if (std.mem.startsWith(u8, trimmed, "auth_local_setup"))
+                "123e4567-e89b-42d3-a456-426614174000\tmember\t" ++ token_43 ++ "\t1800000000000"
+            else
+                "done";
+            writer.interface.print("ok {s}\n", .{answer}) catch continue;
+            writer.interface.flush() catch continue;
+        }
+    }
+
+    fn saw(self: *const RecordingDaemon, verb: []const u8) bool {
+        var lines = std.mem.splitScalar(u8, self.seen[0..self.seen_len], '|');
+        while (lines.next()) |one| {
+            if (std.mem.startsWith(u8, std.mem.trimStart(u8, one, "\n"), verb)) return true;
+        }
+        return false;
+    }
+};
+
+/// Sends the raw bytes through a gateway connection and returns the status code.
+fn gatewayStatus(serve: *Serve, raw: []const u8) !u16 {
+    const io = serve.io;
+    const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try address.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const Accept = struct {
+        fn run(gate: *Serve, from: *std.Io.net.Server) void {
+            const stream = from.accept(gate.io) catch return;
+            _ = gate.live.fetchAdd(1, .monotonic);
+            runConnection(.{ .serve = gate, .stream = stream });
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, Accept.run, .{ serve, &listener });
+    defer thread.join();
+
+    const client = try listener.socket.address.connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    var read_buffer: [4096]u8 = undefined;
+    var reader = client.reader(io, &read_buffer);
+    var write_buffer: [4096]u8 = undefined;
+    var writer = client.writer(io, &write_buffer);
+    try writer.interface.writeAll(raw);
+    try writer.interface.flush();
+    const status_line = (try reader.interface.takeDelimiter('\n')) orelse return error.NoResponse;
+    const space = std.mem.indexOfScalar(u8, status_line, ' ') orelse return error.NoResponse;
+    return std.fmt.parseInt(u16, status_line[space + 1 ..][0..3], 10);
+}
+
+fn gatewayFor(daemon: *RecordingDaemon, io: std.Io) Serve {
+    return .{
+        .gpa = testing.allocator,
+        .io = io,
+        .daemon = .{ .ip = .{ .host = "127.0.0.1", .port = daemon.port() } },
+        .project = "/project",
+        .owner_uid = 0,
+        .service_auth = .init(true),
+        .external_url = "http://127.0.0.1:7374",
+        .check_host = true,
+        .setup_token = "setup-token-for-the-test",
+    };
+}
+
+test "a session value with a trailing space is refused before the daemon is asked to read it" {
+    var daemon: RecordingDaemon = undefined;
+    const thread = try daemon.start(testing.io);
+    defer daemon.finish(thread);
+    var serve = gatewayFor(&daemon, testing.io);
+
+    // Two spaces before the version leave a space at the end of the target.
+    const status = try gatewayStatus(
+        &serve,
+        "GET /api/lines?session=01JQ  HTTP/1.1\r\nHost: 127.0.0.1:7374\r\nCookie: chock_session=junk\r\n\r\n",
+    );
+    try testing.expect(status == 400 or status == 401);
+    try testing.expect(!daemon.saw("read"));
+}
+
+test "a project value cannot carry a tab or a newline into the daemon request" {
+    var daemon: RecordingDaemon = undefined;
+    const thread = try daemon.start(testing.io);
+    defer daemon.finish(thread);
+    var serve = gatewayFor(&daemon, testing.io);
+
+    for ([_][]const u8{ "%09", "%0A" }) |escape| {
+        var raw: [256]u8 = undefined;
+        const request = try std.fmt.bufPrint(
+            &raw,
+            "POST /api/fork?session=01JQ&project=%2Fwork{s}injected HTTP/1.1\r\nHost: 127.0.0.1:7374\r\n" ++
+                "Cookie: chock_session=" ++ token_43 ++ "\r\nContent-Length: 0\r\n\r\n",
+            .{escape},
+        );
+        const status = try gatewayStatus(&serve, request);
+        try testing.expectEqual(@as(u16, 400), status);
+        try testing.expect(!daemon.saw("fork"));
+    }
+}
+
+test "the first local setup is refused without a setup token, with and without an Origin" {
+    var daemon: RecordingDaemon = undefined;
+    const thread = try daemon.start(testing.io);
+    defer daemon.finish(thread);
+    daemon.auth_status = "setup-required";
+    var serve = gatewayFor(&daemon, testing.io);
+    serve.service_auth = .init(false);
+
+    const body = "{\"username\":\"intruder\",\"password\":\"correct horse battery\"}";
+    const heads = [_][]const u8{
+        "POST /api/setup/local HTTP/1.1\r\nHost: 127.0.0.1:7374\r\nContent-Length: 58\r\n\r\n",
+        "POST /api/setup/local HTTP/1.1\r\nHost: 127.0.0.1:7374\r\nOrigin: http://127.0.0.1:7374\r\nContent-Length: 58\r\n\r\n",
+        "POST /api/setup/local HTTP/1.1\r\nHost: 127.0.0.1:7374\r\nX-Chock-Setup-Token: wrong\r\nContent-Length: 58\r\n\r\n",
+    };
+    comptime std.debug.assert(body.len == 58);
+    inline for (heads) |head| {
+        const status = try gatewayStatus(&serve, head ++ body);
+        try testing.expect(status == 401 or status == 403);
+        try testing.expect(!daemon.saw("auth_local_setup"));
+    }
+
+    const status = try gatewayStatus(
+        &serve,
+        "POST /api/setup/local HTTP/1.1\r\nHost: 127.0.0.1:7374\r\nX-Chock-Setup-Token: setup-token-for-the-test\r\n" ++
+            "Content-Length: 58\r\n\r\n" ++ body,
+    );
+    try testing.expectEqual(@as(u16, 303), status);
+    try testing.expect(daemon.saw("auth_local_setup"));
+}
+
+test "a Host header that is not the external URL is refused" {
+    var daemon: RecordingDaemon = undefined;
+    const thread = try daemon.start(testing.io);
+    defer daemon.finish(thread);
+    var serve = gatewayFor(&daemon, testing.io);
+
+    const status = try gatewayStatus(&serve, "GET /api/auth/status HTTP/1.1\r\nHost: attacker.example\r\n\r\n");
+    try testing.expectEqual(@as(u16, 421), status);
+    try testing.expect(!daemon.saw("auth_status"));
+}
+
+test "a two line prompt reaches the daemon as one line and decodes whole" {
+    var daemon: RecordingDaemon = undefined;
+    const thread = try daemon.start(testing.io);
+    defer daemon.finish(thread);
+    daemon.auth_status = "single-user";
+    var serve = gatewayFor(&daemon, testing.io);
+    serve.service_auth = .init(false);
+
+    const text = "first paragraph\n\nsecond paragraph\n";
+    const status = try gatewayStatus(
+        &serve,
+        "POST /api/prompt?session=01JQ&project=%2Fwork HTTP/1.1\r\nHost: 127.0.0.1:7374\r\nContent-Length: 34\r\n\r\n" ++ text,
+    );
+    try testing.expectEqual(@as(u16, 200), status);
+    try testing.expect(daemon.saw("prompt"));
+
+    var lines = std.mem.splitScalar(u8, daemon.seen[0..daemon.seen_len], '\n');
+    const line = while (lines.next()) |one| {
+        if (std.mem.startsWith(u8, one, "prompt ")) break one;
+    } else return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, line, "second") == null);
+    const parsed = try control.Request.parse(line);
+    var room = std.heap.ArenaAllocator.init(testing.allocator);
+    defer room.deinit();
+    try testing.expectEqualStrings(text, try control.decodeMessage(room.allocator(), parsed.prompt.message));
 }
