@@ -24,6 +24,7 @@ const chain = chock_proto.chain;
 const event = chock_proto.event;
 const state = chock_proto.state;
 const seal = pcsc.seal;
+const Sha256 = std.crypto.hash.sha2.Sha256;
 const sidecar = pcsc.sidecar;
 
 const log_suffix = ".jsonl";
@@ -228,7 +229,14 @@ pub fn main(
             );
             return Exit.usage.code();
         }
-        return verifySessions(arena, io, dir, project_root, options.session);
+        const pins = pinsPath(arena, &env) catch |err| switch (err) {
+            error.NoHomeDirectory => {
+                directory_help.report("sessions", .state);
+                return Exit.usage.code();
+            },
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        return verifySessions(arena, io, dir, pins, project_root, options.session);
     }
 
     if (options.action == .seal) {
@@ -516,6 +524,8 @@ pub fn readinessOf(
     };
 }
 
+const Fingerprint = [Sha256.digest_length]u8;
+
 pub const Session = struct {
     id: []const u8,
     started_ms: u64,
@@ -534,6 +544,7 @@ pub const Session = struct {
     complete: bool = true,
     chain: chain.Report = .{},
     seal: seal.Reading = .{},
+    seal_key: ?Fingerprint = null,
     header_digest: chain.Digest = @as([chain.digest_len]u8, @splat('?')),
     head_digest: chain.Digest = @as([chain.digest_len]u8, @splat('?')),
     has_work: bool = false,
@@ -656,7 +667,7 @@ pub fn fold(
 
     one.model_count = models.items.len;
     one.head_digest = reader.expected;
-    one.seal = readSeal(allocator, io, path, one);
+    one.seal = readSeal(allocator, io, path, one, &one.seal_key);
     return one;
 }
 
@@ -665,6 +676,7 @@ fn readSeal(
     io: std.Io,
     log_path: []const u8,
     one: Session,
+    key_out: *?Fingerprint,
 ) seal.Reading {
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const path = sidecar.pathFor(&path_buffer, log_path) catch return .{ .verdict = .absent };
@@ -674,16 +686,69 @@ fn readSeal(
     return switch (found) {
         .absent => .{ .verdict = .absent },
         .malformed => .{ .verdict = .malformed },
-        .seal => |written| seal.read(written, .{
-            .session = one.id,
-            .header = &one.header_digest,
-            .head = &one.head_digest,
-            .events = one.chain.events,
-        }, .{
-            .root = null,
-            .now_sec = 0,
-        }),
+        .seal => |written| read: {
+            key_out.* = fingerprintOf(written.key);
+            break :read seal.read(written, .{
+                .session = one.id,
+                .header = &one.header_digest,
+                .head = &one.head_digest,
+                .events = one.chain.events,
+            }, .{
+                .root = null,
+                .now_sec = 0,
+            });
+        },
     };
+}
+
+fn fingerprintOf(key: []const u8) Fingerprint {
+    var out: Fingerprint = undefined;
+    Sha256.hash(key, &out, .{});
+    return out;
+}
+
+/// Eight groups of eight hex digits, so two keys compare by eye group by group.
+fn fingerprintText(allocator: std.mem.Allocator, fingerprint: Fingerprint) std.mem.Allocator.Error![]u8 {
+    const hex = std.fmt.bytesToHex(fingerprint, .lower);
+    return std.fmt.allocPrint(allocator, "SHA-256 {s} {s} {s} {s} {s} {s} {s} {s}", .{
+        hex[0..8],   hex[8..16],  hex[16..24], hex[24..32],
+        hex[32..40], hex[40..48], hex[48..56], hex[56..64],
+    });
+}
+
+const max_pin_bytes = 1 << 20;
+
+fn isPinned(arena: std.mem.Allocator, io: std.Io, pins: []const u8, fingerprint: Fingerprint) bool {
+    const hex = std.fmt.bytesToHex(fingerprint, .lower);
+    const text = std.Io.Dir.cwd().readFileAlloc(io, pins, arena, .limited(max_pin_bytes)) catch return false;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.eql(u8, line, &hex)) return true;
+    }
+    return false;
+}
+
+fn pinKey(arena: std.mem.Allocator, io: std.Io, pins: []const u8, fingerprint: Fingerprint) !void {
+    if (isPinned(arena, io, pins, fingerprint)) return;
+    const hex = std.fmt.bytesToHex(fingerprint, .lower);
+    const before = std.Io.Dir.cwd().readFileAlloc(io, pins, arena, .limited(max_pin_bytes)) catch |err| switch (err) {
+        error.FileNotFound => "",
+        else => return err,
+    };
+    const joined = try std.fmt.allocPrint(arena, "{s}{s}{s}\n", .{
+        before,
+        if (before.len != 0 and before[before.len - 1] != '\n') "\n" else "",
+        hex,
+    });
+    var file = try std.Io.Dir.cwd().createFile(io, pins, .{ .truncate = true });
+    defer file.close(io);
+    try file.writeStreamingAll(io, joined);
+}
+
+/// The file of seal key fingerprints this person has signed with. It sits in the state directory and outside every project's log directory, so a rewrite of a log and its seal cannot reach it.
+fn pinsPath(arena: std.mem.Allocator, env: *const std.process.Environ.Map) ![]u8 {
+    const state_dir = try chock_auth.paths.stateDir(arena, env);
+    return std.fs.path.join(arena, &.{ state_dir, "seal-keys" });
 }
 
 fn contains(names: []const []const u8, name: []const u8) bool {
@@ -1035,6 +1100,7 @@ fn verifySessions(
     arena: std.mem.Allocator,
     io: std.Io,
     dir: []const u8,
+    pins: []const u8,
     project_root: []const u8,
     id: []const u8,
 ) !u8 {
@@ -1073,15 +1139,27 @@ fn verifySessions(
         };
         tty.out(rank, "{s}  {s}\n", .{ one.id, try chainText(arena, one.chain) });
 
-        if (one.seal.signed()) sealed_count += 1;
+        const known = one.seal_key != null and isPinned(arena, io, pins, one.seal_key.?);
+        const unknown = one.seal.signed() and !known;
+        if (one.seal.signed() and known) sealed_count += 1;
         const seal_rank: tty.Rank = switch (one.seal.verdict) {
-            .absent, .signed_software, .signed_card, .signed_card_attested => .plain,
+            .signed_software, .signed_card, .signed_card_attested => if (unknown) .err else .plain,
+            .absent => .plain,
             .malformed => .warn,
             .signature_bad, .head_mismatch, .claim_unsupported => .err,
         };
         var indent_buffer: [session_paths.id_length]u8 = @splat(' ');
         const indent = indent_buffer[0..@min(one.id.len, indent_buffer.len)];
-        tty.out(seal_rank, "{s}  {s}\n", .{ indent, try sealText(arena, one.seal) });
+        if (unknown) {
+            tty.out(seal_rank, "{s}  signed by an unknown key: no seal made on this machine used it, so the seal proves nothing about who rewrote this log\n", .{indent});
+        } else {
+            tty.out(seal_rank, "{s}  {s}\n", .{ indent, try sealText(arena, one.seal) });
+        }
+        if (one.seal_key) |key| tty.out(
+            if (unknown) .err else .plain,
+            "{s}  key {s}\n",
+            .{ indent, try fingerprintText(arena, key) },
+        );
 
         if (rank == .err or seal_rank == .err) damaged += 1;
     }
@@ -1126,6 +1204,7 @@ fn sealSessions(
     arena: std.mem.Allocator,
     io: std.Io,
     dir: []const u8,
+    pins: []const u8,
     project_root: []const u8,
     id: []const u8,
     choice: Choice,
@@ -1195,6 +1274,12 @@ fn sealSessions(
             );
             refused += left;
             break;
+        };
+
+        pinKey(arena, io, pins, fingerprintOf(written.key)) catch |err| {
+            tty.print(.err, "{s}  the key of this seal could not be recorded, so nothing was sealed: {s}\n", .{ one.id, @errorName(err) });
+            refused += 1;
+            continue;
         };
 
         var record_buffer = seal.Buffer{};
@@ -1310,6 +1395,13 @@ fn sealMain(
         },
         error.OutOfMemory => return error.OutOfMemory,
     };
+    const pins = pinsPath(arena, env) catch |err| switch (err) {
+        error.NoHomeDirectory => {
+            directory_help.report("sessions seal", .state);
+            return Exit.usage.code();
+        },
+        error.OutOfMemory => return error.OutOfMemory,
+    };
     const config_dir = chock_auth.paths.configDir(arena, env) catch |err| switch (err) {
         error.NoHomeDirectory => {
             directory_help.report("sessions seal", .config);
@@ -1344,7 +1436,7 @@ fn sealMain(
         },
     );
 
-    if (attempt.signer()) |card_signer| return sealSessions(arena, io, dir, project_root, id, .{
+    if (attempt.signer()) |card_signer| return sealSessions(arena, io, dir, pins, project_root, id, .{
         .signer = card_signer,
         .level = attempt.level().?,
         .card = found,
@@ -1364,7 +1456,7 @@ fn sealMain(
     }
 
     var key = signingKey(gpa, io, data_dir, driver.secrets()) orelse return Exit.faulted.code();
-    return sealSessions(arena, io, dir, project_root, id, .{
+    return sealSessions(arena, io, dir, pins, project_root, id, .{
         .signer = key.signer(),
         .level = .software,
         .card = found,
@@ -3657,11 +3749,15 @@ fn repairLog(
     try writeLog(arena, io, dir, id, bytes);
 }
 
+fn pinsFor(arena: std.mem.Allocator, dir: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(arena, "{s}.pins", .{dir});
+}
+
 const test_seal_seed = @as([32]u8, @splat(0x5e));
 
 fn sealForTest(arena: std.mem.Allocator, dir: []const u8, id: []const u8) !u8 {
     var key = try pcsc.software.Key.fromSeed(test_seal_seed);
-    return sealSessions(arena, testing.io, dir, "/home/somebody/work/parser", id, .{
+    return sealSessions(arena, testing.io, dir, try pinsFor(arena, dir), "/home/somebody/work/parser", id, .{
         .signer = key.signer(),
         .level = .software,
         .card = .no_reader,
@@ -3822,7 +3918,7 @@ test "verify names the two events an edit sits between, and never exits zero" {
     said.start(testing.io, testing.allocator);
     defer said.stop(testing.io);
 
-    const code = try verifySessions(arena, testing.io, dir, "/home/somebody/work/parser", id);
+    const code = try verifySessions(arena, testing.io, dir, try pinsFor(arena, dir), "/home/somebody/work/parser", id);
     try testing.expect(code != Exit.finished.code());
 
     try testing.expect(std.mem.indexOf(u8, said.out(), "changed after it was written") != null);
@@ -3854,7 +3950,7 @@ test "verify says a chain is not a signature, on a clean run as well as a bad on
 
     try testing.expectEqual(
         Exit.finished.code(),
-        try verifySessions(arena, testing.io, dir, "/home/somebody/work/parser", id),
+        try verifySessions(arena, testing.io, dir, try pinsFor(arena, dir), "/home/somebody/work/parser", id),
     );
     try testing.expect(std.mem.indexOf(u8, said.out(), "the chain holds over all 3 events") != null);
     try testing.expect(std.mem.indexOf(u8, said.out(), chain.not_a_signature) != null);
@@ -3862,7 +3958,7 @@ test "verify says a chain is not a signature, on a clean run as well as a bad on
     said.clear();
 
     try editLog(arena, testing.io, dir, id, "event number 0", "event number 5");
-    _ = try verifySessions(arena, testing.io, dir, "/home/somebody/work/parser", id);
+    _ = try verifySessions(arena, testing.io, dir, try pinsFor(arena, dir), "/home/somebody/work/parser", id);
     try testing.expect(std.mem.indexOf(u8, said.out(), chain.not_a_signature) != null);
 }
 
@@ -3882,7 +3978,7 @@ test "a log this command sealed verifies with only the key in the seal, and the 
     said.start(testing.io, testing.allocator);
     defer said.stop(testing.io);
 
-    _ = try verifySessions(arena, testing.io, dir, "/home/somebody/work/parser", id);
+    _ = try verifySessions(arena, testing.io, dir, try pinsFor(arena, dir), "/home/somebody/work/parser", id);
     try testing.expect(std.mem.indexOf(u8, said.out(), "no seal") != null);
     try testing.expect(std.mem.indexOf(u8, said.out(), chain.not_a_signature) != null);
     try testing.expect(std.mem.indexOf(u8, said.out(), seal.defeats_a_rewrite) == null);
@@ -3899,7 +3995,7 @@ test "a log this command sealed verifies with only the key in the seal, and the 
 
     try testing.expectEqual(
         Exit.finished.code(),
-        try verifySessions(arena, testing.io, dir, "/home/somebody/work/parser", id),
+        try verifySessions(arena, testing.io, dir, try pinsFor(arena, dir), "/home/somebody/work/parser", id),
     );
     try testing.expect(std.mem.indexOf(u8, said.out(), "level 3 of 3") != null);
     try testing.expect(std.mem.indexOf(u8, said.out(), "a software key") != null);
@@ -3941,7 +4037,7 @@ test "a log whose chain was repaired by hand passes the chain and fails the seal
     try testing.expectEqual(@as(?seal.Field, .head), one.seal.mismatched);
     try testing.expect(!one.seal.signed());
 
-    const code = try verifySessions(arena, testing.io, dir, "/home/somebody/work/parser", id);
+    const code = try verifySessions(arena, testing.io, dir, try pinsFor(arena, dir), "/home/somebody/work/parser", id);
     try testing.expect(code != Exit.finished.code());
     try testing.expect(std.mem.indexOf(u8, said.out(), "the chain holds over all 4 events") != null);
     try testing.expect(std.mem.indexOf(u8, said.out(), "about a different log") != null);
@@ -3953,7 +4049,7 @@ test "a log whose chain was repaired by hand passes the chain and fails the seal
     const both = (try fold(arena, testing.io, dir, id)).?;
     try testing.expectEqual(chain.Verdict.broken, both.chain.verdict);
     try testing.expectEqual(seal.Verdict.head_mismatch, both.seal.verdict);
-    _ = try verifySessions(arena, testing.io, dir, "/home/somebody/work/parser", id);
+    _ = try verifySessions(arena, testing.io, dir, try pinsFor(arena, dir), "/home/somebody/work/parser", id);
     try testing.expect(std.mem.indexOf(u8, said.err(), "1 of 1 log did not check out") != null);
 }
 
@@ -3980,7 +4076,7 @@ test "an absent seal is printed as absent and never as a pass, and deleting one 
 
     try testing.expectEqual(
         Exit.finished.code(),
-        try verifySessions(arena, testing.io, dir, "/home/somebody/work/parser", id),
+        try verifySessions(arena, testing.io, dir, try pinsFor(arena, dir), "/home/somebody/work/parser", id),
     );
     try testing.expect(std.mem.indexOf(u8, said.out(), "no seal") != null);
     try testing.expect(std.mem.indexOf(u8, said.out(), "sealed, level") == null);
@@ -4001,7 +4097,7 @@ test "an absent seal is printed as absent and never as a pass, and deleting one 
 
     try testing.expectEqual(
         Exit.finished.code(),
-        try verifySessions(arena, testing.io, dir, "/home/somebody/work/parser", id),
+        try verifySessions(arena, testing.io, dir, try pinsFor(arena, dir), "/home/somebody/work/parser", id),
     );
     try testing.expect(std.mem.indexOf(u8, said.out(), "no seal") != null);
     try testing.expect(std.mem.indexOf(u8, said.out(), chain.not_a_signature) != null);
@@ -4228,7 +4324,7 @@ test "a refused card attempt writes no seal file at all, so the next run is a cl
     defer said.stop(testing.io);
 
     var key = try pcsc.software.Key.fromSeed(test_seal_seed);
-    const code = try sealSessions(arena, testing.io, dir, "/home/somebody/work/parser", id, .{
+    const code = try sealSessions(arena, testing.io, dir, try pinsFor(arena, dir), "/home/somebody/work/parser", id, .{
         .signer = key.signer(),
         .level = .software,
         .card = .pin_too_long_for_card,
@@ -4303,7 +4399,7 @@ test "a card seal names the card on the row, and the fallback line is not printe
     defer said.stop(testing.io);
 
     var key = try pcsc.software.Key.fromSeed(test_seal_seed);
-    _ = try sealSessions(arena, testing.io, dir, "/home/somebody/work/parser", id, .{
+    _ = try sealSessions(arena, testing.io, dir, try pinsFor(arena, dir), "/home/somebody/work/parser", id, .{
         .signer = key.signer(),
         .level = .card,
         .card = .ready,
@@ -4386,7 +4482,7 @@ test "a signer that refuses part way through says why, and the run stops asking"
         .good = 1,
         .why = sentence,
     };
-    const code = try sealSessions(arena, testing.io, dir, "/home/somebody/work/parser", "", .{
+    const code = try sealSessions(arena, testing.io, dir, try pinsFor(arena, dir), "/home/somebody/work/parser", "", .{
         .signer = refusing.signer(),
         .level = .card,
         .card = .ready,
@@ -4450,7 +4546,7 @@ test "the level a seal recorded cannot be raised by editing the record" {
         try testing.expect(!one.seal.hardwareProved());
         try testing.expectEqual(@as(?seal.Level, null), one.seal.claimed);
 
-        const code = try verifySessions(arena, testing.io, dir, "/home/somebody/work/parser", id);
+        const code = try verifySessions(arena, testing.io, dir, try pinsFor(arena, dir), "/home/somebody/work/parser", id);
         try testing.expect(code != Exit.finished.code());
         try testing.expect(std.mem.indexOf(u8, said.out(), "does not check out") != null);
         try testing.expect(std.mem.indexOf(u8, said.out(), "level 1 of 3") == null);
@@ -4489,7 +4585,7 @@ test "a seal file somebody truncated is reported, and never read as a seal or as
     try testing.expectEqual(seal.Verdict.malformed, one.seal.verdict);
     try testing.expect(!one.seal.signed());
 
-    _ = try verifySessions(arena, testing.io, dir, "/home/somebody/work/parser", id);
+    _ = try verifySessions(arena, testing.io, dir, try pinsFor(arena, dir), "/home/somebody/work/parser", id);
     try testing.expect(std.mem.indexOf(u8, said.out(), "could not be read at all") != null);
     try testing.expect(std.mem.indexOf(u8, said.out(), "no seal:") == null);
     try testing.expect(std.mem.indexOf(u8, said.out(), seal.defeats_a_rewrite) == null);
@@ -4627,6 +4723,75 @@ test "two logs sealed by one key carry that one public key, and are still two do
     );
 }
 
+test "a log rewritten and sealed again with a second key does not verify as sealed" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try scratchDir(arena, &tmp, "sessions");
+
+    const id = "01JQ" ++ @as([22]u8, @splat('A'));
+    try makeCountedLog(arena, testing.io, dir, id, 3);
+
+    var said: tty.Capture = undefined;
+    said.start(testing.io, testing.allocator);
+    defer said.stop(testing.io);
+    _ = try sealForTest(arena, dir, id);
+
+    try repairLog(arena, testing.io, dir, id, "event number 1", "event number 9");
+    try std.Io.Dir.cwd().deleteFile(testing.io, try sealPathIn(arena, dir, id));
+    var other = try pcsc.software.Key.fromSeed(@as([32]u8, @splat(0x77)));
+    const attacker_pins = try std.fmt.allocPrint(arena, "{s}.attacker", .{try pinsFor(arena, dir)});
+    _ = try sealSessions(arena, testing.io, dir, attacker_pins, "/home/somebody/work/parser", id, .{
+        .signer = other.signer(),
+        .level = .software,
+        .card = .no_reader,
+    });
+    said.clear();
+
+    const one = (try fold(arena, testing.io, dir, id)).?;
+    try testing.expect(one.seal.signed());
+    try testing.expect(!isPinned(arena, testing.io, try pinsFor(arena, dir), one.seal_key.?));
+    const code = try verifySessions(arena, testing.io, dir, try pinsFor(arena, dir), "/home/somebody/work/parser", id);
+    try testing.expect(code != Exit.finished.code());
+}
+
+test "a log sealed by the key this person pinned verifies, and prints the key" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try scratchDir(arena, &tmp, "sessions");
+
+    const id = "01JQ" ++ @as([22]u8, @splat('A'));
+    try makeCountedLog(arena, testing.io, dir, id, 3);
+
+    var said: tty.Capture = undefined;
+    said.start(testing.io, testing.allocator);
+    defer said.stop(testing.io);
+    _ = try sealForTest(arena, dir, id);
+    said.clear();
+
+    const code = try verifySessions(arena, testing.io, dir, try pinsFor(arena, dir), "/home/somebody/work/parser", id);
+    try testing.expectEqual(Exit.finished.code(), code);
+
+    var key = try pcsc.software.Key.fromSeed(test_seal_seed);
+    var held = seal.Held{};
+    const written = try seal.sign(.{
+        .session = id,
+        .header = @as([chain.digest_len]u8, @splat('a')),
+        .head = @as([chain.digest_len]u8, @splat('b')),
+        .events = 1,
+        .level = .software,
+    }, key.signer(), &held);
+    const text = try fingerprintText(arena, fingerprintOf(written.key));
+    try testing.expect(std.mem.indexOf(u8, said.out(), text) != null);
+}
+
 test "a log from before the chain verifies as unchained, and is still listed and still read" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -4666,7 +4831,7 @@ test "a log from before the chain verifies as unchained, and is still listed and
 
     try testing.expectEqual(
         Exit.finished.code(),
-        try verifySessions(arena, testing.io, dir, "/home/somebody/work/parser", id),
+        try verifySessions(arena, testing.io, dir, try pinsFor(arena, dir), "/home/somebody/work/parser", id),
     );
     try testing.expect(std.mem.indexOf(u8, said.out(), "no chain at all") != null);
     try testing.expect(std.mem.indexOf(u8, said.out(), "whether this log was edited") != null);
@@ -4691,7 +4856,7 @@ test "verify with no session reads every log of the project" {
     said.start(testing.io, testing.allocator);
     defer said.stop(testing.io);
 
-    const code = try verifySessions(arena, testing.io, dir, "/home/somebody/work/parser", "");
+    const code = try verifySessions(arena, testing.io, dir, try pinsFor(arena, dir), "/home/somebody/work/parser", "");
     try testing.expect(code != Exit.finished.code());
     try testing.expect(std.mem.indexOf(u8, said.out(), good) != null);
     try testing.expect(std.mem.indexOf(u8, said.out(), bad) != null);
@@ -4713,7 +4878,7 @@ test "verify refuses a name that is not a session identifier, and one this proje
     defer said.stop(testing.io);
 
     const missing = "01JQ" ++ @as([22]u8, @splat('Z'));
-    const code = try verifySessions(arena, testing.io, dir, "/home/somebody/work/parser", missing);
+    const code = try verifySessions(arena, testing.io, dir, try pinsFor(arena, dir), "/home/somebody/work/parser", missing);
     try testing.expect(code != Exit.finished.code());
     try testing.expect(std.mem.indexOf(u8, said.err(), "has no session") != null);
     const path = try std.fmt.allocPrintSentinel(arena, "{s}/{s}" ++ log_suffix, .{ dir, missing }, 0);
