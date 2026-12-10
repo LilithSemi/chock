@@ -8,6 +8,7 @@ const chock_auth = @import("chock-auth");
 const chock_broker = @import("chock-broker");
 const chock_container = @import("chock-container");
 const chock_core = @import("chock-core");
+const chock_net = @import("chock-net");
 const chock_policy = @import("chock-policy");
 const vmm = @import("chock-vmm");
 const chock_proto = @import("chock-proto");
@@ -132,6 +133,13 @@ const Guest = struct {
     running: *Running,
     socket: [:0]u8,
     turns: u64 = 0,
+    /// Unique for the life of the daemon, so a timer made for one guest never acts on a later one.
+    instance: u64 = 0,
+};
+
+const GuestTurn = struct {
+    instance: u64,
+    count: u64,
 };
 
 const ForkSnapshot = union(enum) {
@@ -150,6 +158,9 @@ const Running = struct {
     snapshot_saved: std.atomic.Value(bool) = .init(false),
     snapshot_allowed: std.atomic.Value(bool) = .init(false),
     ended: std.atomic.Value(bool) = .init(false),
+    /// Set when a call found the guest unresponsive and its process was killed.
+    dead: std.atomic.Value(bool) = .init(false),
+    instance: u64 = 0,
 };
 
 const guest_idle_ms: u64 = 5 * std.time.ms_per_min;
@@ -317,25 +328,25 @@ const Daemon = struct {
         return null;
     }
 
-    fn noteTurn(self: *Daemon, id: []const u8) ?u64 {
+    fn noteTurn(self: *Daemon, id: []const u8) ?GuestTurn {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         for (self.sessions.items) |*entry| {
             if (!std.mem.eql(u8, &entry.id, id)) continue;
             const one = &(entry.guest orelse return null);
             one.turns += 1;
-            return one.turns;
+            return .{ .instance = one.instance, .count = one.turns };
         }
         return null;
     }
 
-    fn takeGuest(self: *Daemon, id: []const u8, turns: u64) ?Guest {
+    fn takeGuest(self: *Daemon, id: []const u8, turn: GuestTurn) ?Guest {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         for (self.sessions.items) |*entry| {
             if (!std.mem.eql(u8, &entry.id, id)) continue;
             const one = entry.guest orelse return null;
-            if (one.turns != turns) return null;
+            if (one.instance != turn.instance or one.turns != turn.count) return null;
             entry.guest = null;
             entry.snapshotting = true;
             return one;
@@ -4427,7 +4438,10 @@ fn startGuest(
 ) ?[:0]const u8 {
     if (daemon.sandbox.chosen() != .microvm) return null;
     while (true) switch (daemon.guestState(id)) {
-        .ready => |had| return had.socket,
+        .ready => |had| {
+            if (!had.running.dead.load(.acquire)) return had.socket;
+            retireDeadGuest(daemon, id, had);
+        },
         .snapshotting => std.Io.sleep(
             daemon.io,
             .fromNanoseconds(guest_look_ms * std.time.ns_per_ms),
@@ -4465,7 +4479,7 @@ fn startGuest(
     const running = daemon.gpa.create(Running) catch return null;
     var running_owned = true;
     defer if (running_owned) daemon.gpa.destroy(running);
-    running.* = .{ .thread = undefined };
+    running.* = .{ .thread = undefined, .instance = chock_net.vm_stop.newInstance() };
 
     const guest_machine = chock_policy.sandbox.Machine.now();
 
@@ -4519,7 +4533,7 @@ fn startGuest(
     // tool-side state on its next start.
     if (restore != null) std.Io.Dir.deleteFileAbsolute(daemon.io, snapshot_path) catch {};
 
-    if (!daemon.rememberGuest(id, .{ .running = running, .socket = socket })) {
+    if (!daemon.rememberGuest(id, .{ .running = running, .socket = socket, .instance = running.instance })) {
         running.stopping.store(true, .release);
         running.thread.join();
         return daemon.guestFor(id).?.socket;
@@ -4529,6 +4543,28 @@ fn startGuest(
     tty.detail("chock daemon: session {s} has a guest at {s}, console at {s}\n", .{ id, socket, console });
     return socket;
 }
+
+/// A guest that missed its cancel grace is gone, so it is let go and the next turn boots a new one.
+fn retireDeadGuest(daemon: *Daemon, id: *const [session_paths.id_length]u8, had: Guest) void {
+    const one = daemon.takeGuest(id, .{ .instance = had.instance, .count = had.turns }) orelse return;
+    defer daemon.gpa.free(one.socket);
+    defer daemon.gpa.destroy(one.running);
+    one.running.stopping.store(true, .release);
+    one.running.thread.join();
+    daemon.noteSnapshot(id, false);
+    tty.print(.warn, "chock daemon: the guest of session {s} did not end a cancelled call and was stopped\n", .{id});
+}
+
+const KillTarget = struct {
+    child: *vmm.Child,
+    running: *Running,
+
+    fn run(ptr: *anyopaque) void {
+        const self: *KillTarget = @ptrCast(@alignCast(ptr));
+        self.running.dead.store(true, .release);
+        self.child.kill();
+    }
+};
 
 const GuestWork = struct {
     daemon: *Daemon,
@@ -4568,6 +4604,10 @@ fn runGuest(work: GuestWork) void {
         return;
     };
     releaseShares(daemon, work.shares);
+
+    var target: KillTarget = .{ .child = &child, .running = running };
+    const listed = chock_net.vm_stop.add(daemon.io, work.options.session, running.instance, .{ .ptr = &target, .run = KillTarget.run });
+    defer if (listed) chock_net.vm_stop.remove(daemon.io, work.options.session);
 
     defer {
         child.stop();
@@ -4896,7 +4936,7 @@ fn copyForkSnapshot(
     return true;
 }
 
-fn releaseGuestLater(daemon: *Daemon, id: [session_paths.id_length]u8, turn: u64) void {
+fn releaseGuestLater(daemon: *Daemon, id: [session_paths.id_length]u8, turn: GuestTurn) void {
     std.Io.sleep(
         daemon.io,
         .fromNanoseconds(guest_idle_ms * std.time.ns_per_ms),

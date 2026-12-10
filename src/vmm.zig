@@ -307,6 +307,11 @@ pub const Child = struct {
         };
     }
 
+    /// Ends the guest process at once, for a guest that will not end a cancelled call.
+    pub fn kill(self: *Child) void {
+        sys.killNow(self.pid);
+    }
+
     pub fn stop(self: *Child) void {
         if (self.control >= 0) {
             sys.close(self.control);

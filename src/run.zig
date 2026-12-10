@@ -12280,6 +12280,7 @@ fn runSession(
         if (started.own_guest != null) try readyOwnGuest(room, io, started, shares);
         guest_link = try attachGuest(room, io, socket_path, shares);
         // The pointer has to name the copy that lives on, not the temporary.
+        if (started.own_guest) |own| guest_link.?.guest.stop_vmm = .{ .ptr = own, .run = OwnGuest.killNow };
         chock_core.tools.useDriver(.{ .guest = &guest_link.?.guest });
         tty.print(.plain, "chock: tool calls run in a microVM guest\n", .{});
     }
@@ -13827,6 +13828,11 @@ const OwnGuest = struct {
     snapshot_allowed: bool = false,
     restoring: bool = false,
 
+    fn killNow(ptr: *anyopaque) void {
+        const self: *OwnGuest = @ptrCast(@alignCast(ptr));
+        self.child.kill();
+    }
+
     fn stop(self: *OwnGuest, io: std.Io, checkpoint: bool) void {
         var saving = checkpoint and self.snapshot_allowed;
         if (saving) self.child.snapshotStop() catch |err| {
@@ -14155,6 +14161,18 @@ fn sandboxChoice(
 
 const guest_share_root = "/mnt/shares";
 
+/// Asks whichever process started a guest to end it, by the guest's socket.
+const StopTarget = struct {
+    io: std.Io,
+    path: []const u8,
+    instance: u64,
+
+    fn run(ptr: *anyopaque) void {
+        const self: *StopTarget = @ptrCast(@alignCast(ptr));
+        _ = chock_net.vm_stop.end(self.io, self.path, self.instance);
+    }
+};
+
 const GuestLink = struct {
     control: std.posix.fd_t,
     stream: std.posix.fd_t,
@@ -14162,6 +14180,7 @@ const GuestLink = struct {
 
     reaching: ?std.Thread = null,
     stopping: std.atomic.Value(bool) = .init(false),
+    stop_target: StopTarget = undefined,
 
     fn decide(ptr: *anyopaque, text: []const u8, port: u16) vmm.Reached {
         const self: *GuestLink = @ptrCast(@alignCast(ptr));
@@ -14240,6 +14259,11 @@ fn attachGuest(
             .write_buffer = try arena.alloc(u8, 64 * 1024),
         },
     };
+    // Taken now, at attach, so a guest that replaces this one on the same path is not the one this call stops.
+    if (chock_net.vm_stop.instanceOf(io, socket_path)) |instance| {
+        link.stop_target = .{ .io = io, .path = try arena.dupe(u8, socket_path), .instance = instance };
+        link.guest.stop_vmm = .{ .ptr = &link.stop_target, .run = StopTarget.run };
+    }
     link.reaching = std.Thread.spawn(
         .{},
         vmm.serveReaching,

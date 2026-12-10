@@ -12,6 +12,11 @@ pub const driver_name = "microvm";
 
 pub const max_refusal_bytes: usize = 256;
 
+/// A guest ends a killed call at once, so this is for a slow stop and not for work: ten seconds covers a TERM handler that cleans up.
+pub const default_cancel_grace_ms: u32 = 10_000;
+
+const watch_step_ms: u32 = 10;
+
 /// Written out, not read from `../linux/driver.zig`: importing it here would pull Linux-only signal code into another platform's build.
 pub const guarantees: iface.Guarantees = iface.Guarantees.initMany(&.{
     .network_isolated,
@@ -49,6 +54,19 @@ pub const Guest = struct {
     router_lock: std.Io.Mutex = .init,
     net_router: ?links.NetRouter = null,
     refusal_buffer: [max_refusal_bytes]u8 = undefined,
+    /// Set by `signal`, which may run in a signal handler, so this is an atomic and nothing else.
+    cancel_sent: std.atomic.Value(bool) = .init(false),
+    /// A guest that missed the grace is not given another call.
+    dead: std.atomic.Value(bool) = .init(false),
+    /// How long a guest has to end a call after the first cancel line.
+    cancel_grace_ms: u32 = default_cancel_grace_ms,
+    /// Runs once when a guest is declared dead, to end the process that holds it.
+    stop_vmm: ?StopVmm = null,
+
+    pub const StopVmm = struct {
+        ptr: *anyopaque,
+        run: *const fn (ptr: *anyopaque) void,
+    };
 
     pub const Fault = union(enum) {
         share: shares_mod.Fault,
@@ -151,7 +169,6 @@ pub const Guest = struct {
 
     /// One write of a constant, because a caller may be inside a signal handler.
     fn signalThunk(ptr: *anyopaque, handle: *const iface.Handle, sig: u32) iface.SignalError!void {
-        _ = ptr;
         const fd = handle.fd() orelse return error.NoHandle;
         const line = switch (sig) {
             @backingInt(std.posix.SIG.KILL) => wire.cancel_kill,
@@ -161,6 +178,23 @@ pub const Guest = struct {
         // May run inside a signal handler, so this is the raw syscall with no allocation.
         const wrote = std.posix.system.write(fd, line.ptr, line.len);
         if (@as(isize, @bitCast(wrote)) < 0) return error.Gone;
+        const self: *Guest = @ptrCast(@alignCast(ptr));
+        self.cancel_sent.store(true, .release);
+    }
+
+    /// Runs beside a call. Once a cancel line is sent and the grace passes, the guest is dead: its stream is shut so the read ends.
+    fn watchCancel(self: *Guest, finished: *const std.atomic.Value(bool)) void {
+        var waited_ms: u32 = 0;
+        while (!finished.load(.acquire)) {
+            std.Io.sleep(self.io, .fromMilliseconds(watch_step_ms), .awake) catch {};
+            if (!self.cancel_sent.load(.acquire)) continue;
+            waited_ms += watch_step_ms;
+            if (waited_ms < self.cancel_grace_ms) continue;
+            self.dead.store(true, .release);
+            if (self.stop_vmm) |stop| stop.run(stop.ptr);
+            _ = std.posix.system.shutdown(self.stream.handle, 2);
+            return;
+        }
     }
 
     /// Closes nothing: the descriptor is the stream itself, which outlives every call on it.
@@ -290,6 +324,11 @@ pub const Guest = struct {
         defer self.lock.unlock(self.io);
 
         self.fault = null;
+        if (self.dead.load(.acquire)) {
+            self.fault = .{ .gone = "starting: an earlier call did not end when it was cancelled, so the guest was stopped" };
+            return error.RemoteGone;
+        }
+        self.cancel_sent.store(false, .release);
 
         self.holdRouter(set.net_router);
         defer self.holdRouter(null);
@@ -344,6 +383,16 @@ pub const Guest = struct {
 
         var reader = self.stream.readerStreaming(self.io, self.read_buffer);
         var frames: usize = 0;
+
+        var finished: std.atomic.Value(bool) = .init(false);
+        const watcher = std.Thread.spawn(.{}, watchCancel, .{ self, &finished }) catch {
+            self.fault = .{ .gone = "starting a watch on the call" };
+            return error.RemoteGone;
+        };
+        defer {
+            finished.store(true, .release);
+            watcher.join();
+        }
         const parsed = self.readBack(
             arena,
             &reader.interface,
@@ -351,25 +400,31 @@ pub const Guest = struct {
             out_fd,
             err_fd,
             &frames,
-        ) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Ended => {
-                self.fault = .{ .gone = "reading what the guest sent back: it closed the stream" };
+        ) catch |err| {
+            if (self.dead.load(.acquire)) {
+                self.fault = .{ .gone = "waiting for the guest to end a cancelled call: it did not, so the guest was stopped" };
                 return error.RemoteGone;
-            },
-            error.Broke => {
-                const named = if (reader.err) |one| @errorName(one) else "no reason kept";
-                self.fault = .{ .gone = std.fmt.bufPrint(
-                    &self.gone_buffer,
-                    "reading what the guest sent back: the read failed with {s}",
-                    .{named},
-                ) catch "reading what the guest sent back: the read itself failed" };
-                return error.RemoteGone;
-            },
-            error.TooLong, error.Unreadable => {
-                self.fault = .{ .refused = "the guest said something this build cannot read" };
-                return error.RemoteRefused;
-            },
+            }
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Ended => {
+                    self.fault = .{ .gone = "reading what the guest sent back: it closed the stream" };
+                    return error.RemoteGone;
+                },
+                error.Broke => {
+                    const named = if (reader.err) |one| @errorName(one) else "no reason kept";
+                    self.fault = .{ .gone = std.fmt.bufPrint(
+                        &self.gone_buffer,
+                        "reading what the guest sent back: the read failed with {s}",
+                        .{named},
+                    ) catch "reading what the guest sent back: the read itself failed" };
+                    return error.RemoteGone;
+                },
+                error.TooLong, error.Unreadable => {
+                    self.fault = .{ .refused = "the guest said something this build cannot read" };
+                    return error.RemoteRefused;
+                },
+            }
         };
         if (parsed.value.landlock) |said| {
             if (landlock_report) |slot| slot.abi = @intCast(said.abi);
@@ -653,4 +708,137 @@ test "a guest that ran the call and sent nothing back is named as an older build
         guest.spawn(testing.allocator, plain, &.{"/bin/true"}, .{}),
     );
     try testing.expect(std.mem.indexOf(u8, guest.why().?, "Rebuild the initrd") != null);
+}
+
+const StuckCall = struct {
+    guest: *Guest,
+    handle: *iface.Handle,
+    config: iface.Config = plain,
+    done: std.atomic.Value(bool) = .init(false),
+    answered: bool = false,
+
+    fn run(self: *StuckCall) void {
+        if (self.guest.spawn(testing.allocator, self.config, &.{"/bin/sleep"}, .{ .handle = self.handle })) |_| {
+            self.answered = true;
+        } else |_| {}
+        self.done.store(true, .release);
+    }
+};
+
+test "a call whose guest ignores the cancel line comes back within a grace time" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+
+    var pair: [2]std.posix.fd_t = undefined;
+    const made = std.os.linux.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &pair);
+    if (std.os.linux.errno(made) != .SUCCESS) return error.SkipZigTest;
+    defer closeOne(pair[0]);
+    defer closeOne(pair[1]);
+
+    var read_buffer: [4096]u8 = undefined;
+    var write_buffer: [4096]u8 = undefined;
+    var guest = Guest{
+        .stream = .{ .handle = pair[0], .flags = .{ .nonblocking = false } },
+        .io = testing.io,
+        .shares = one_share,
+        .read_buffer = &read_buffer,
+        .write_buffer = &write_buffer,
+    };
+    var handle: iface.Handle = .{ .driver = guest.driver() };
+    guest.cancel_grace_ms = 200;
+    var call: StuckCall = .{ .guest = &guest, .handle = &handle };
+    const thread = try std.Thread.spawn(.{}, StuckCall.run, .{&call});
+
+    // The fake guest takes the request and then says nothing, whatever it is sent.
+    var request: [4096]u8 = undefined;
+    _ = try std.posix.read(pair[1], &request);
+    try handle.signal(@backingInt(std.posix.SIG.KILL));
+
+    // The wait is the bound of this test. The fault is that the host sets no deadline of its own.
+    var waited_ms: usize = 0;
+    while (waited_ms < 1000 and !call.done.load(.acquire)) : (waited_ms += 10) {
+        std.Io.sleep(testing.io, .fromMilliseconds(10), .awake) catch {};
+    }
+    const returned = call.done.load(.acquire);
+
+    // Closing the fake guest's end lets the stuck call out, so the suite does not hang.
+    _ = std.posix.system.shutdown(pair[1], 2);
+    thread.join();
+
+    try testing.expect(returned);
+    try testing.expect(guest.dead.load(.acquire));
+    try testing.expect(guest.why() != null);
+}
+
+test "a guest that has missed the grace is given no next call" {
+    var read_buffer: [64]u8 = undefined;
+    var write_buffer: [64]u8 = undefined;
+    var guest = Guest{
+        .stream = .{ .handle = -1, .flags = .{ .nonblocking = false } },
+        .io = testing.io,
+        .shares = one_share,
+        .read_buffer = &read_buffer,
+        .write_buffer = &write_buffer,
+    };
+    guest.dead.store(true, .release);
+    var handle: iface.Handle = .{ .driver = guest.driver() };
+    const result = guest.spawn(testing.allocator, plain, &.{"/bin/true"}, .{ .handle = &handle });
+    try testing.expectError(error.RemoteGone, result);
+}
+
+test "a guest that answers the cancel line in time is left alone" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+
+    var pair: [2]std.posix.fd_t = undefined;
+    const made = std.os.linux.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &pair);
+    if (std.os.linux.errno(made) != .SUCCESS) return error.SkipZigTest;
+    defer closeOne(pair[0]);
+    defer closeOne(pair[1]);
+
+    var read_buffer: [4096]u8 = undefined;
+    var write_buffer: [4096]u8 = undefined;
+    var guest = Guest{
+        .stream = .{ .handle = pair[0], .flags = .{ .nonblocking = false } },
+        .io = testing.io,
+        .shares = one_share,
+        .read_buffer = &read_buffer,
+        .write_buffer = &write_buffer,
+        .cancel_grace_ms = 300,
+    };
+    var handle: iface.Handle = .{ .driver = guest.driver() };
+
+    // The output of this call goes to a descriptor the test holds. Left on the
+    // inherited one, the two bytes land in the build runner's own stream.
+    var sink: [2]std.posix.fd_t = undefined;
+    const opened = std.os.linux.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sink);
+    if (std.os.linux.errno(opened) != .SUCCESS) return error.SkipZigTest;
+    defer closeOne(sink[0]);
+    defer closeOne(sink[1]);
+
+    var said = plain;
+    said.stdout_fd = sink[0];
+    var call: StuckCall = .{ .guest = &guest, .handle = &handle, .config = said };
+    const thread = try std.Thread.spawn(.{}, StuckCall.run, .{&call});
+
+    var request: [4096]u8 = undefined;
+    _ = try std.posix.read(pair[1], &request);
+    try handle.signal(@backingInt(std.posix.SIG.KILL));
+
+    var cancel: [64]u8 = undefined;
+    _ = try std.posix.read(pair[1], &cancel);
+    var reply: std.ArrayList(u8) = .empty;
+    defer reply.deinit(testing.allocator);
+    var into = std.Io.Writer.Allocating.fromArrayList(testing.allocator, &reply);
+    try wire.write(&into.writer, wire.Output{ .output = 2, .err = false });
+    try into.writer.writeAll("ok");
+    try wire.write(&into.writer, wire.Answer{ .ended = .{ .signalled = 9 } });
+    reply = into.toArrayList();
+    _ = std.posix.system.write(pair[1], reply.items.ptr, reply.items.len);
+
+    thread.join();
+    try testing.expect(call.answered);
+    try testing.expect(!guest.dead.load(.acquire));
+
+    var got: [2]u8 = undefined;
+    _ = try std.posix.read(sink[1], &got);
+    try testing.expectEqualStrings("ok", &got);
 }
