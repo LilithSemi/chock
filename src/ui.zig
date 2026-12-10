@@ -5268,3 +5268,45 @@ fn repeated(comptime piece: []const u8, comptime times: usize) [piece.len * time
     for (0..times) |i| @memcpy(out[i * piece.len ..][0..piece.len], piece);
     return out;
 }
+
+test "an approval detail cut for the screen says that it was cut" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const h = try Headless.open(gpa);
+    defer h.close();
+
+    var backing = try chock_proto.storage.Memory.init(gpa, "01DISPLAYCUT");
+    const store = backing.storage();
+    defer store.close(io);
+    var locked = try store.lock(io);
+    defer locked.unlock(io) catch {};
+
+    const detail = try gpa.alloc(u8, approval.max_detail_bytes + 4096);
+    defer gpa.free(detail);
+    @memset(detail, 'x');
+
+    _ = try locked.append(gpa, io, .{ .approval_request = .{
+        .action = "workspace.apply",
+        .summary = "a very large change",
+        .detail = detail,
+        .reason = "",
+        .agent_kind = "main",
+        .spawn_chain = &.{},
+        .timeout_at_ms = std.math.maxInt(i64),
+        .tool_call_id = "call1",
+    } }, 0);
+
+    var display = approval.Display{
+        .gpa = gpa,
+        .storage = store,
+        .locked = &locked,
+        .screen = h.screen,
+        .stop = Typist.neverStopped,
+        .owner = std.Thread.getCurrentId(),
+    };
+    _ = display.step(io, 1);
+    defer h.screen.clearApproval();
+
+    const shown = h.screen.approval.?.detail;
+    try testing.expect(shown.len == detail.len or std.mem.indexOf(u8, shown, "4096 more bytes") != null);
+}

@@ -605,8 +605,9 @@ pub const Action = union(Kind) {
                     \\ref: {s}
                     \\that ref is at: {s}
                     \\that ref moves to: {s}
+                    \\{s}what the ref move changes:
+                    \\{s}
                     \\{s}objects that land, {d} of them:
-                    \\{s}{s}what the ref move changes:
                     \\{s}
                 , .{
                     a.repository,
@@ -616,10 +617,10 @@ pub const Action = union(Kind) {
                     if (a.old_id.len > 0) a.old_id else "nothing, the ref is not there yet",
                     a.new_id,
                     branch,
+                    a.diff,
+                    copies,
                     a.objects.len,
                     objects,
-                    copies,
-                    a.diff,
                 });
             },
             .model_select => |a| std.fmt.allocPrint(gpa,
@@ -3486,4 +3487,30 @@ test "the user agent names the build, and opens with the token a robots.txt grou
 
     try testing.expect(chock_version.text.len != 0);
     try testing.expectEqualStrings(product_token ++ "/" ++ chock_version.text, user_agent);
+}
+
+test "the diff of an apply comes before a long object list, so a cut of the detail keeps it" {
+    const gpa = testing.allocator;
+
+    const ids = try gpa.alloc([]const u8, 300);
+    defer gpa.free(ids);
+    @memset(ids, "0123456789abcdef0123456789abcdef01234567");
+
+    const text = try (Action{ .workspace_apply = .{
+        .repository = "/home/ross/project",
+        .scratch_object_store = "/scratch/objects",
+        .project_object_store = "/project/.git/objects",
+        .ref = "refs/chock/01TEST",
+        .old_id = "",
+        .new_id = "2222222222222222222222222222222222222222",
+        .objects = ids,
+        .diff = "+the change the person must read",
+        .integration = .{ .park = .{ .wanted = null, .why = .nobody_answered } },
+    } }).detail(gpa);
+    defer gpa.free(text);
+
+    const cut = 8 * 1024;
+    try testing.expect(text.len > cut);
+    const at = std.mem.indexOf(u8, text, "the change the person must read") orelse return error.DiffMissing;
+    try testing.expect(at < cut);
 }
