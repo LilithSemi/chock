@@ -4927,7 +4927,8 @@ fn fetchFlakeInputs(
         .model = model,
     };
     var diag: ?chock_nix.Diagnostic = null;
-    var host = chock_nix.provision.Host{ .nix_program = nix_program, .env = env, .diag = &diag };
+    var fetch_env = try chock_nix.inputs.fetchEnv(arena, env);
+    var host = chock_nix.provision.Host{ .nix_program = nix_program, .env = &fetch_env, .diag = &diag };
 
     const answer = chock_nix.inputs.fetchAll(
         arena,
@@ -11282,7 +11283,7 @@ const NixBuildToolRunner = struct {
             .text = try chock_nix.build.requestRefusal(gpa, err),
             .refused = true,
         };
-        if (!isWorkspaceFlake(settings.workspace_root, flake_ref)) return .{
+        if (!isWorkspaceFlake(io, settings.workspace_root, flake_ref)) return .{
             .text = try foreignFlakeRefusal(gpa, flake_ref),
             .refused = true,
         };
@@ -11440,9 +11441,10 @@ const NixBuildToolRunner = struct {
 
         var diag: ?chock_nix.Diagnostic = null;
         defer if (diag) |*one| one.deinit(self.arena);
+        var fetch_env = try chock_nix.inputs.fetchEnv(self.arena, self.host_env);
         var host = chock_nix.provision.Host{
             .nix_program = settings.nix_program,
-            .env = self.host_env,
+            .env = &fetch_env,
             .diag = &diag,
         };
 
@@ -11582,10 +11584,11 @@ const NixBuildToolRunner = struct {
     }
 };
 
-fn isWorkspaceFlake(workspace_root: []const u8, flake_ref: []const u8) bool {
+fn isWorkspaceFlake(io: std.Io, workspace_root: []const u8, flake_ref: []const u8) bool {
     if (!std.mem.startsWith(u8, flake_ref, workspace_root)) return false;
     const rest = flake_ref[workspace_root.len..];
-    return rest.len == 0 or rest[0] == '/';
+    if (rest.len != 0 and rest[0] != '/') return false;
+    return chock_nix.inputs.resolvesWithin(io, workspace_root, flake_ref);
 }
 
 fn foreignFlakeRefusal(
@@ -17291,10 +17294,26 @@ const NowhereWriter = struct {
 test "nix_build builds this project and refuses a flake reference that is not it" {
     const gpa = std.testing.allocator;
 
-    try std.testing.expect(isWorkspaceFlake("/work", "/work"));
-    try std.testing.expect(isWorkspaceFlake("/work", "/work/sub"));
-    try std.testing.expect(!isWorkspaceFlake("/work", "/workspace"));
-    try std.testing.expect(!isWorkspaceFlake("/work", "github:NixOS/nixpkgs"));
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "work/sub");
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buffer[0..try tmp.dir.realPath(std.testing.io, &buffer)];
+    const work = try std.fs.path.join(gpa, &.{ base, "work" });
+    defer gpa.free(work);
+    const sub = try std.fs.path.join(gpa, &.{ base, "work", "sub" });
+    defer gpa.free(sub);
+    const sibling = try std.fs.path.join(gpa, &.{ base, "workspace" });
+    defer gpa.free(sibling);
+    const climbs = try std.fs.path.join(gpa, &.{ base, "work", "..", "workspace" });
+    defer gpa.free(climbs);
+
+    try std.testing.expect(isWorkspaceFlake(std.testing.io, work, work));
+    try std.testing.expect(isWorkspaceFlake(std.testing.io, work, sub));
+    try std.testing.expect(!isWorkspaceFlake(std.testing.io, work, sibling));
+    try std.testing.expect(!isWorkspaceFlake(std.testing.io, work, climbs));
+    try std.testing.expect(!isWorkspaceFlake(std.testing.io, work, "github:NixOS/nixpkgs"));
 
     const said = try foreignFlakeRefusal(gpa, "github:NixOS/nixpkgs");
     defer gpa.free(said);
