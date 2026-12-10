@@ -2543,6 +2543,7 @@ fn probeCgroup() CgroupSupport {
         chock_net.cgroup_name_prefix,
         limits.memory_bytes orelse probe_tmpfs_bytes,
         limits.processes orelse 1,
+        null,
         0,
     );
     defer made.destroy();
@@ -2777,10 +2778,12 @@ fn mountAnswer(err: palisade.linux.namespace.MountError) Answer {
         error.OverlayNotSupported, error.KernelTooOld => .absent,
         error.NotPermitted,
         error.SourceMissing,
+        error.OverlayPathNotPlain,
         error.OutOfMemory,
         error.DenyTargetIsDirectory,
         error.DenyTargetIsSymlink,
         error.BindSourceIsSymlink,
+        error.BindSourceOutsideRoot,
         error.BindTargetIsSymlink,
         error.Unexpected,
         => .refused,

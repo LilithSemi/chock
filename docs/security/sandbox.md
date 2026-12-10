@@ -117,11 +117,15 @@ The filter is a denylist. It reads the audit architecture first and kills a
 foreign one before it reads a system call number, and on x86_64 it kills an x32
 call as well.
 
-31 calls are blocked, and a blocked call kills the process. Not an errno: a
+30 calls are blocked, and a blocked call kills the process. Not an errno: a
 program that meant to escape does not get to handle the failure. The groups
 are:
 
-- namespace escape: `unshare`, `setns`
+- namespace escape: `setns`, and `unshare` by its flags. `CLONE_FS` and
+  `CLONE_FILES` pass, because they share nothing outside the process and Nix
+  asks for `CLONE_FS` in every thread of its pool. Every other flag kills the
+  process, so a namespace flag is refused and a flag a later kernel adds is
+  refused until somebody reads what it does.
 - the whole mount family, `mount` through `open_tree_attr`, and `pivot_root`
   and `chroot`
 - modules and kexec: `init_module`, `finit_module`, `delete_module`,
