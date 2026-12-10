@@ -3,6 +3,7 @@
 //! comes from the project, never from the `name` field the plugin author wrote.
 
 const std = @import("std");
+const project_file = @import("project_file.zig");
 
 const chock_policy = @import("chock-policy");
 const chock_proto = @import("chock-proto");
@@ -747,10 +748,7 @@ pub const Diagnostic = union(enum) {
                 "{s}: the file is larger than {d} bytes, so it was not read",
                 .{ file_name, limit },
             ),
-            .read_failed => |err| try writer.print(
-                "{s}: the file could not be read: {t}",
-                .{ file_name, err },
-            ),
+            .read_failed => |err| try project_file.printReadFailure(writer, file_name, err),
         }
     }
 };
@@ -864,14 +862,7 @@ pub fn load(
     const path = try std.fs.path.join(gpa, &.{ project_root, file_name });
     defer gpa.free(path);
 
-    const source = std.Io.Dir.cwd().readFileAllocOptions(
-        io,
-        path,
-        gpa,
-        .limited(max_file_bytes),
-        .of(u8),
-        0,
-    ) catch |err| switch (err) {
+    const source = project_file.readAllocSentinel(gpa, io, path, .limited(max_file_bytes), 0) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.FileNotFound, error.NotDir => return null,
         error.StreamTooLong => {

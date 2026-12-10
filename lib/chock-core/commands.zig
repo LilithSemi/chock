@@ -10,6 +10,7 @@
 const std = @import("std");
 const frontmatter = @import("frontmatter.zig");
 const index = @import("index.zig");
+const project_file = @import("project_file.zig");
 
 pub const file_suffix = ".md";
 
@@ -95,6 +96,7 @@ pub const Fault = enum {
     hint_too_long,
     body_empty,
     file_too_long,
+    not_a_regular_file,
     name_already_taken,
     directory_unreadable,
 
@@ -112,6 +114,8 @@ pub const Fault = enum {
             .hint_too_long => "its `argument-hint` is longer than 200 characters",
             .body_empty => "it has no text under the frontmatter, so running it would say nothing",
             .file_too_long => "the file is larger than this build reads",
+            .not_a_regular_file => "a project file is read in place only, so a link is not followed. " ++
+                "Copy the file into the project to use it",
             .name_already_taken => "a command of a layer the person trusts more already has this name",
             .directory_unreadable => "reading the directory stopped partway, so what was found " ++
                 "under it is not all of it",
@@ -147,16 +151,18 @@ pub fn read(
     layer: Layer,
     path: []const u8,
 ) Error!?Read {
-    const bytes = std.Io.Dir.cwd().readFileAlloc(
-        io,
-        path,
-        allocator,
-        .limited(max_file_bytes + 1),
-    ) catch |err| switch (err) {
+    const bytes = (if (layer == .project)
+        project_file.readAlloc(allocator, io, path, .limited(max_file_bytes + 1))
+    else
+        std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(max_file_bytes + 1))) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.StreamTooLong => return .{ .refused = .{
             .path = try allocator.dupe(u8, path),
             .fault = .file_too_long,
+        } },
+        error.IsLink, error.NotRegular => return .{ .refused = .{
+            .path = try allocator.dupe(u8, path),
+            .fault = .not_a_regular_file,
         } },
         else => return null,
     };

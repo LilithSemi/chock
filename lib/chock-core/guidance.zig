@@ -4,6 +4,7 @@
 const std = @import("std");
 const frontmatter = @import("frontmatter.zig");
 const index = @import("index.zig");
+const project_file = @import("project_file.zig");
 
 pub const project_file_name = "GUIDANCE.md";
 pub const max_file_bytes: usize = 64 * 1024;
@@ -177,6 +178,7 @@ pub const Fault = enum {
     description_missing,
     description_not_one_line,
     file_too_long,
+    not_a_regular_file,
     name_already_taken,
     directory_unreadable,
 
@@ -190,6 +192,8 @@ pub const Fault = enum {
             .description_missing => "its frontmatter has no description",
             .description_not_one_line => "its description is not one line",
             .file_too_long => "GUIDANCE.md is larger than 64 KiB",
+            .not_a_regular_file => "a project file is read in place only, so a link is not followed. " ++
+                "Copy the file into the project to use it",
             .name_already_taken => "guidance with that name already exists",
             .directory_unreadable => "the guidance directory could not be read completely",
         };
@@ -222,9 +226,10 @@ const Read = union(enum) { piece: Piece, refused: Refused };
 fn readProject(allocator: std.mem.Allocator, io: std.Io, dir: []const u8) std.mem.Allocator.Error!?Read {
     const path = try std.fs.path.join(allocator, &.{ dir, project_file_name });
     defer allocator.free(path);
-    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(max_file_bytes + 1)) catch |err| switch (err) {
+    const bytes = project_file.readAlloc(allocator, io, path, .limited(max_file_bytes + 1)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.StreamTooLong => return .{ .refused = .{ .path = try allocator.dupe(u8, dir), .fault = .file_too_long } },
+        error.IsLink, error.NotRegular => return .{ .refused = .{ .path = try allocator.dupe(u8, dir), .fault = .not_a_regular_file } },
         else => return null,
     };
     defer allocator.free(bytes);

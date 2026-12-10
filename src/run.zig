@@ -2213,7 +2213,7 @@ fn start(
                 .err,
                 "chock run: the instruction {s} named in chock.zon could not be read. A file " ++
                     "the project's own instructions block names is one this session was asked " ++
-                    "for, so it does not start without it.\n",
+                    "for, so it does not start without it. A link is not followed.\n",
                 .{project_named_diag.path},
             );
             return error.Reported;
@@ -5662,6 +5662,14 @@ fn reportInstructions(loaded: chock_core.instructions.Loaded) void {
     }
     for (loaded.files) |file| {
         tty.detail("chock: instructions {s} ({t}, {d} bytes)\n", .{ file.path, file.layer, file.bytes });
+    }
+    for (loaded.refused) |one| {
+        tty.print(
+            .warn,
+            "chock: {s} is a link or not a regular file, so it is not read. A project file is " ++
+                "read in place only. Copy the file into the project to use it\n",
+            .{one.name},
+        );
     }
     if (loaded.subtrees_left_out != 0) {
         tty.print(
