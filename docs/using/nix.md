@@ -86,6 +86,10 @@ A Nix attribute name may itself hold a dot, so one string would leave the tool
 guessing where a level ends. `flake` is optional: left out, the build is of the
 workspace the agent is already working in.
 
+The rules for a flake reference live under `nix.build.flake`. An attribute
+whose first name is `flake` is therefore asked as `nix.build.%flake`, so a rule
+for one never answers for the other. Write `nix.build.%flake.*` to cover it.
+
 A `flake` that is not your project is refused. The agent may write any
 reference, and fetching one means fetching its whole input graph. What that
 graph reaches is written in a lock file inside the flake, which nobody can read
