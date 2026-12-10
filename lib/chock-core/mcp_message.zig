@@ -96,10 +96,15 @@ pub fn isServerRequest(message: std.json.Value) bool {
 }
 
 /// The version the server answered the handshake with, or an empty string.
-pub fn negotiatedIn(reply: std.json.Value) []const u8 {
+/// The version goes into a request header, so one that is not visible ASCII is
+/// an error.
+pub fn negotiatedIn(reply: std.json.Value) error{BadProtocolVersion}![]const u8 {
     const result = objectField(reply, "result") orelse return "";
     const named = result.get("protocolVersion") orelse return "";
     if (named != .string) return "";
+    for (named.string) |byte| {
+        if (byte < 0x21 or byte > 0x7e) return error.BadProtocolVersion;
+    }
     return named.string;
 }
 
@@ -305,12 +310,17 @@ test "the handshake's own answer carries the version the server settled on" {
     const reply = try parse(arena,
         \\{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{}}}
     );
-    try testing.expectEqualStrings("2025-03-26", negotiatedIn(reply));
+    try testing.expectEqualStrings("2025-03-26", try negotiatedIn(reply));
 
     const silent = try parse(arena,
         \\{"jsonrpc":"2.0","id":1,"result":{"capabilities":{}}}
     );
-    try testing.expectEqualStrings("", negotiatedIn(silent));
+    try testing.expectEqualStrings("", try negotiatedIn(silent));
+
+    const hostile = try parse(arena,
+        \\{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26\r\nX-Other: b"}}
+    );
+    try testing.expectError(error.BadProtocolVersion, negotiatedIn(hostile));
 }
 
 test "a body names its method, and arguments that are not an object become one" {
