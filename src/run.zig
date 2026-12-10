@@ -2365,7 +2365,7 @@ fn redactionFor(
         try named.append(arena, .{ .name = one.name, .value = inline_token });
     }
 
-    const reserved = session_slots + tool_secret_slots + 1;
+    const reserved = 2 * session_slots + tool_secret_slots + 1;
     const secrets = try arena.alloc(chock_core.redact.Secret, named.items.len + reserved);
     for (named.items, secrets[0..named.items.len]) |one, *slot| {
         slot.* = .{ .value = one.value, .source = .credential };
@@ -2389,15 +2389,17 @@ fn redactionFor(
 
 pub const tool_secret_slots: usize = 8;
 
-fn toolSecretSlots(policy: chock_core.redact.Policy) []chock_core.redact.Secret {
+/// The tool region holds one slot for each name the secrets block can grant
+/// beside the fixed few, because a session keeps every value it gave out.
+fn toolSecretSlots(policy: chock_core.redact.Policy, count: usize) []chock_core.redact.Secret {
+    const size = count + tool_secret_slots;
     const total = policy.secrets.len;
-    if (total < tool_secret_slots + 1) return &.{};
-    const first = total - tool_secret_slots - 1;
-    return @constCast(policy.secrets)[first .. total - 1];
+    if (total < size + 1) return &.{};
+    return @constCast(policy.secrets)[total - size - 1 .. total - 1];
 }
 
 fn sessionSecretSlots(policy: chock_core.redact.Policy, count: usize) []chock_core.redact.Secret {
-    const reserved = count + tool_secret_slots + 1;
+    const reserved = 2 * count + tool_secret_slots + 1;
     if (count == 0 or policy.secrets.len < reserved) return &.{};
     const first = policy.secrets.len - reserved;
     return @constCast(policy.secrets)[first .. first + count];
@@ -8354,6 +8356,9 @@ const ToolSecrets = struct {
     files: []chock_core.tool_secrets.File = &.{},
     used: []chock_core.tool_secrets.Used = &.{},
     filled: usize = 0,
+    /// The redactor's own copies. They stay until the session ends, so a later
+    /// result that holds a value is still redacted. The child gets another copy.
+    kept: std.ArrayList([]u8) = .empty,
 
     fn runner(self: *ToolSecrets) chock_core.Loop.ToolRunner {
         return .{ .ptr = self, .vtable = &runner_vtable };
@@ -8539,36 +8544,67 @@ const ToolSecrets = struct {
         };
         const variable = entry.variable();
 
+        if (!(try self.keep(value))) {
+            wipeAndFree(self.gpa, value);
+            return try std.fmt.allocPrint(
+                gpa,
+                "{s} was not run: this session keeps {d} slots for keeping a secret out of the " ++
+                    "log and they all hold a value. A secret with no slot would reach the log " ++
+                    "and the model, so the call is refused.\n",
+                .{ action, self.slots.len },
+            );
+        }
+
         try held.used.append(self.gpa, .{
             .name = entry.name,
             .bind = @tagName(entry.bind),
             .variable = variable,
         });
 
-        const anchor = switch (entry.bind) {
-            .env => named: {
+        switch (entry.bind) {
+            .env => {
                 defer wipeAndFree(self.gpa, value);
                 const named = try std.fmt.allocPrint(self.gpa, "{s}={s}", .{ variable, value });
                 errdefer wipeAndFree(self.gpa, named);
                 try held.env.append(self.gpa, named);
-                break :named named[variable.len + 1 ..];
             },
-            .file => file: {
+            .file => {
                 errdefer wipeAndFree(self.gpa, value);
                 try held.files.append(self.gpa, .{ .variable = variable, .value = value });
-                break :file value;
             },
             // Refused above, before the value was read.
             .header => unreachable,
-        };
+        }
 
-        self.slots[self.filled].value = anchor;
-        self.filled += 1;
         return null;
     }
 
-    fn undo(self: *ToolSecrets, held: *Held) void {
+    /// Puts a copy of the value in a redaction slot unless one holds it. False
+    /// means every slot holds another value.
+    fn keep(self: *ToolSecrets, value: []const u8) std.mem.Allocator.Error!bool {
+        for (self.kept.items) |one| {
+            if (std.mem.eql(u8, one, value)) return true;
+        }
+        if (self.filled == self.slots.len) return false;
+
+        const copy = try self.gpa.dupe(u8, value);
+        errdefer wipeAndFree(self.gpa, copy);
+        try self.kept.append(self.gpa, copy);
+        self.slots[self.filled].value = copy;
+        self.filled += 1;
+        return true;
+    }
+
+    /// Ends the session's hold on every value. Wipes the redactor's copies.
+    fn deinit(self: *ToolSecrets) void {
+        self.disarm();
         self.clearSlots();
+        for (self.kept.items) |one| wipeAndFree(self.gpa, one);
+        self.kept.deinit(self.gpa);
+        self.kept = .empty;
+    }
+
+    fn undo(self: *ToolSecrets, held: *Held) void {
         for (held.env.items) |entry| wipeAndFree(self.gpa, entry);
         held.env.deinit(self.gpa);
         for (held.files.items) |one| wipeAndFree(self.gpa, one.value);
@@ -8664,7 +8700,6 @@ const ToolSecrets = struct {
         const self: *ToolSecrets = @ptrCast(@alignCast(ptr));
         const armed = self.armed_call orelse return;
         if (!std.mem.eql(u8, armed, call_id)) return;
-        self.clearSlots();
         self.forget();
     }
 
@@ -8693,7 +8728,6 @@ const ToolSecrets = struct {
     }
 
     fn disarm(self: *ToolSecrets) void {
-        self.clearSlots();
         self.forget();
         if (self.used.len != 0) {
             self.gpa.free(self.used);
@@ -12278,9 +12312,9 @@ fn runSession(
         .io = io,
         .store = started.store,
         .block = started.secrets,
-        .slots = toolSecretSlots(started.redact),
+        .slots = toolSecretSlots(started.redact, started.secrets.entries.len),
     };
-    defer tool_secrets.disarm();
+    defer tool_secrets.deinit();
 
     tool_runner.context.secrets = tool_secrets.seam();
 
@@ -21132,7 +21166,7 @@ test "a tool call's secrets have somewhere to be kept out of the log" {
 
     try testing.expectEqual(@as(usize, 1 + 1 + tool_secret_slots), policy.secrets.len);
 
-    const slots = toolSecretSlots(policy);
+    const slots = toolSecretSlots(policy, 0);
     try testing.expectEqual(tool_secret_slots, slots.len);
 
     for (slots) |slot| try testing.expectEqualStrings("", slot.value);
@@ -22057,7 +22091,7 @@ test "a granted secret reaches the call, and the log says it was used without th
         .asker = log.asker(),
         .slots = &slots,
     };
-    defer subject.disarm();
+    defer subject.deinit();
 
     var reader = GrantReadingRunner{ .seam = subject.seam(), .slots = &slots };
     subject.inner = reader.runner();
@@ -22073,7 +22107,7 @@ test "a granted secret reaches the call, and the log says it was used without th
     try testing.expect(reader.slot_held);
 
     try testing.expectEqual(@as(usize, 1), reader.released);
-    for (slots) |slot| try testing.expectEqualStrings("", slot.value);
+    try testing.expectEqualStrings(value, slots[0].value);
 
     const written = log.backing.bytes.items;
     try testing.expect(std.mem.indexOf(u8, written, "secret.used") != null);
@@ -22159,7 +22193,7 @@ test "a project secret named like a provider login does not reach the call" {
         .asker = log.asker(),
         .slots = &slots,
     };
-    defer subject.disarm();
+    defer subject.deinit();
 
     var reader = GrantReadingRunner{ .seam = subject.seam(), .slots = &slots };
     subject.inner = reader.runner();
@@ -22170,6 +22204,112 @@ test "a project secret named like a provider login does not reach the call" {
 
     try testing.expectEqual(@as(usize, 0), reader.granted);
     try testing.expectEqual(@as(usize, 0), reader.saw_env_count);
+}
+
+test "a later tool result that holds a granted secret is still redacted" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var block = try chock_policy.secrets.parse(
+        gpa,
+        ".{ .secrets = .{ .{ .name = \"GITHUB_TOKEN\", .to = \"exec.path.gh\" } } }",
+        null,
+    );
+    defer block.deinit(gpa);
+
+    const value = "gho_not_a_real_token_0123456789";
+    var held = FakeSecretStore{ .held = &.{.{ .name = "GITHUB_TOKEN", .value = value }} };
+    var slots = @as([2]chock_core.redact.Secret, @splat(.{ .value = "", .source = .credential }));
+
+    var log = try PermittingLog.init(gpa);
+    defer log.deinit(io);
+    try log.arm(io);
+
+    var subject = ToolSecrets{
+        .inner = undefined,
+        .gpa = gpa,
+        .io = io,
+        .store = held.store(),
+        .block = block,
+        .asker = log.asker(),
+        .slots = &slots,
+    };
+    defer subject.deinit();
+
+    var reader = GrantReadingRunner{ .seam = subject.seam(), .slots = &slots };
+    subject.inner = reader.runner();
+
+    const result = try subject.runner().dispatch(gpa, io, secret_call, "exec.path.gh");
+    defer gpa.free(result.call_id);
+    defer gpa.free(result.output);
+    try testing.expectEqual(@as(usize, 1), reader.granted);
+
+    // A later call prints a file the first call wrote the value into.
+    const later = "cat saved.env\nGITHUB_TOKEN=" ++ value ++ "\n";
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const cleaned = try chock_core.redact.text(arena.allocator(), .{ .secrets = &slots }, later);
+    try testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, cleaned, value));
+}
+
+test "secrets given to separate calls are all still redacted after the last call" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var block = try chock_policy.secrets.parse(
+        gpa,
+        ".{ .secrets = .{ .{ .name = \"GITHUB_TOKEN\", .to = \"exec.path.gh\" }, " ++
+            ".{ .name = \"NPM_TOKEN\", .to = \"exec.path.npm\" } } }",
+        null,
+    );
+    defer block.deinit(gpa);
+
+    const first = "gho_not_a_real_token_0123456789";
+    const second = "npm_not_a_real_token_0123456789";
+    var held = FakeSecretStore{ .held = &.{
+        .{ .name = "GITHUB_TOKEN", .value = first },
+        .{ .name = "NPM_TOKEN", .value = second },
+    } };
+    var slots = @as([2]chock_core.redact.Secret, @splat(.{ .value = "", .source = .credential }));
+
+    var log = try PermittingLog.init(gpa);
+    defer log.deinit(io);
+    try log.arm(io);
+
+    var subject = ToolSecrets{
+        .inner = undefined,
+        .gpa = gpa,
+        .io = io,
+        .store = held.store(),
+        .block = block,
+        .asker = log.asker(),
+        .slots = &slots,
+    };
+    defer subject.deinit();
+
+    var reader = GrantReadingRunner{ .seam = subject.seam(), .slots = &slots };
+    subject.inner = reader.runner();
+
+    const one = try subject.runner().dispatch(gpa, io, secret_call, "exec.path.gh");
+    defer gpa.free(one.call_id);
+    defer gpa.free(one.output);
+    const two = try subject.runner().dispatch(gpa, io, .{
+        .call_id = "call-2",
+        .tool = "run_command",
+        .arguments = "{\"argv\":[\"npm\",\"whoami\"]}",
+    }, "exec.path.npm");
+    defer gpa.free(two.call_id);
+    defer gpa.free(two.output);
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const cleaned = try chock_core.redact.text(
+        arena.allocator(),
+        .{ .secrets = &slots },
+        "a=" ++ first ++ " b=" ++ second,
+    );
+    try testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, cleaned, first));
+    try testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, cleaned, second));
 }
 
 test "an action the block does not name is given nothing, and the store is not read" {
@@ -22199,7 +22339,7 @@ test "an action the block does not name is given nothing, and the store is not r
         .asker = log.asker(),
         .slots = &slots,
     };
-    defer subject.disarm();
+    defer subject.deinit();
 
     var reader = GrantReadingRunner{ .seam = subject.seam(), .slots = &slots };
     subject.inner = reader.runner();
@@ -22247,7 +22387,7 @@ test "a secret the store does not hold refuses the call and says how to put it t
         .asker = log.asker(),
         .slots = &slots,
     };
-    defer subject.disarm();
+    defer subject.deinit();
 
     const result = try subject.runner().dispatch(gpa, io, secret_call, "exec.path.gh");
     defer gpa.free(result.call_id);
@@ -22290,7 +22430,7 @@ test "a refused ask refuses the call, and no slot is left holding a value" {
         .asker = refusing.asker(&log.locked),
         .slots = &slots,
     };
-    defer subject.disarm();
+    defer subject.deinit();
 
     const result = try subject.runner().dispatch(gpa, io, secret_call, "exec.path.gh");
     defer gpa.free(result.call_id);
@@ -22336,7 +22476,7 @@ test "more secrets than there are slots is refused rather than served unprotecte
         .asker = log.asker(),
         .slots = &slots,
     };
-    defer subject.disarm();
+    defer subject.deinit();
 
     const result = try subject.runner().dispatch(gpa, io, secret_call, "exec.path.gh");
     defer gpa.free(result.call_id);
@@ -22376,7 +22516,7 @@ test "a secret bound as a file arrives as a file, and the variable names its pat
         .asker = log.asker(),
         .slots = &slots,
     };
-    defer subject.disarm();
+    defer subject.deinit();
 
     var reader = GrantReadingRunner{ .seam = subject.seam(), .slots = &slots };
     subject.inner = reader.runner();
@@ -22398,7 +22538,7 @@ test "a secret bound as a file arrives as a file, and the variable names its pat
     try testing.expectEqualStrings("not-a-real-key-0123456789", reader.fileValue(0));
 
     try testing.expect(reader.slot_held);
-    for (slots) |slot| try testing.expectEqualStrings("", slot.value);
+    try testing.expectEqualStrings("not-a-real-key-0123456789", slots[0].value);
 
     const written = log.backing.bytes.items;
     try testing.expect(std.mem.indexOf(u8, written, "\"bind\":\"file\"") != null);
@@ -22432,7 +22572,7 @@ test "a grant reaches the one call it was armed for and nothing else" {
         .asker = log.asker(),
         .slots = &slots,
     };
-    defer subject.disarm();
+    defer subject.deinit();
 
     var inner = CountingToolRunner{};
     subject.inner = inner.runner();
@@ -22460,7 +22600,7 @@ test "a grant reaches the one call it was armed for and nothing else" {
     );
 
     subject.seam().release("call-1");
-    for (slots) |slot| try testing.expectEqualStrings("", slot.value);
+    try testing.expectEqualStrings("gho_not_real_0123456789", slots[0].value);
     try testing.expectEqual(@as(usize, 1), subject.used.len);
     subject.record(gpa, io);
     try testing.expect(std.mem.indexOf(u8, log.backing.bytes.items, "secret.used") != null);
@@ -22494,7 +22634,7 @@ test "a tool that is not a command arms nothing, whatever the block says" {
         .asker = log.asker(),
         .slots = &slots,
     };
-    defer subject.disarm();
+    defer subject.deinit();
 
     const result = try subject.runner().dispatch(gpa, io, .{
         .call_id = "call-4",
@@ -22538,7 +22678,7 @@ test "a background command is not armed, so nobody is asked about a secret it ca
         .asker = asked.asker(&log.locked),
         .slots = &slots,
     };
-    defer subject.disarm();
+    defer subject.deinit();
 
     const result = try subject.runner().dispatch(gpa, io, .{
         .call_id = "call-5",
@@ -22567,14 +22707,14 @@ test "a session long secret has a slot of its own, apart from a call's and from 
     const entries: usize = 3;
     const policy = try redactionFor(arena, "hub", "sk-not-a-real-key-0123456789", &.{}, null, entries);
 
-    try testing.expectEqual(@as(usize, 1 + entries + tool_secret_slots + 1), policy.secrets.len);
+    try testing.expectEqual(@as(usize, 1 + 2 * entries + tool_secret_slots + 1), policy.secrets.len);
 
     const session = sessionSecretSlots(policy, entries);
-    const per_call = toolSecretSlots(policy);
+    const per_call = toolSecretSlots(policy, entries);
     const git_slot = &policy.secrets[policy.secrets.len - 1];
 
     try testing.expectEqual(entries, session.len);
-    try testing.expectEqual(tool_secret_slots, per_call.len);
+    try testing.expectEqual(entries + tool_secret_slots, per_call.len);
 
     for (session) |*one| {
         try testing.expect(one != git_slot);
@@ -22587,7 +22727,7 @@ test "a session long secret has a slot of its own, apart from a call's and from 
 
     const none = try redactionFor(arena, "hub", "sk-not-a-real-key-0123456789", &.{}, null, 0);
     try testing.expectEqual(@as(usize, 0), sessionSecretSlots(none, 0).len);
-    try testing.expectEqual(tool_secret_slots, toolSecretSlots(none).len);
+    try testing.expectEqual(tool_secret_slots, toolSecretSlots(none, 0).len);
 
     try testing.expectEqualStrings("", said.err());
 }
