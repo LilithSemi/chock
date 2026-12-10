@@ -167,22 +167,20 @@ pub fn changedFiles(
         return error.OutOfMemory;
     };
 
+    var clone_root = try openIterable(io, self.upper, diag);
+    defer clone_root.close(io);
+    var project_root = try openIterable(io, self.project, diag);
+    defer project_root.close(io);
+
     while (pending.pop()) |dir| {
         defer allocator.free(dir.relative);
 
-        const clone_path = try joinAbsolute(allocator, self.upper, dir.relative);
-        defer allocator.free(clone_path);
-
-        var clone_dir = try openIterable(io, clone_path, diag);
+        var clone_dir = try openBelow(io, clone_root, dir.relative, diag);
         defer clone_dir.close(io);
 
         var project_dir: ?std.Io.Dir = null;
         defer if (project_dir) |d| d.close(io);
-        if (dir.in_project) {
-            const project_path = try joinAbsolute(allocator, self.project, dir.relative);
-            defer allocator.free(project_path);
-            project_dir = try openIterable(io, project_path, diag);
-        }
+        if (dir.in_project) project_dir = try openBelow(io, project_root, dir.relative, diag);
 
         var clone_names: std.StringHashMapUnmanaged(void) = .empty;
         defer {
@@ -337,14 +335,22 @@ fn sameContent(
     right: []u8,
     diag: ?*?Diagnostic,
 ) Error!bool {
-    var left_file = left_dir.openFile(io, name, .{}) catch |err| {
-        diagnostic.noteErr(diag, .clone_file_open, err);
-        return error.Unexpected;
+    // An entry that became a link after the stat is not read through. It no
+    // longer matches what was classified, so it counts as changed.
+    var left_file = left_dir.openFile(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.SymLinkLoop => return false,
+        else => {
+            diagnostic.noteErr(diag, .clone_file_open, err);
+            return error.Unexpected;
+        },
     };
     defer left_file.close(io);
-    var right_file = right_dir.openFile(io, name, .{}) catch |err| {
-        diagnostic.noteErr(diag, .project_file_open, err);
-        return error.Unexpected;
+    var right_file = right_dir.openFile(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.SymLinkLoop => return false,
+        else => {
+            diagnostic.noteErr(diag, .project_file_open, err);
+            return error.Unexpected;
+        },
     };
     defer right_file.close(io);
 
@@ -390,6 +396,35 @@ fn statNoFollow(
 
 fn openIterable(io: std.Io, absolute_path: []const u8, diag: ?*?Diagnostic) Error!std.Io.Dir {
     return std.Io.Dir.cwd().openDir(io, absolute_path, .{ .iterate = true }) catch |err| {
+        diagnostic.noteErr(diag, .directory_open, err);
+        return error.Unexpected;
+    };
+}
+
+/// Open a directory below `root` one component at a time, so a link swapped
+/// into any component is refused and never followed.
+fn openBelow(
+    io: std.Io,
+    root: std.Io.Dir,
+    relative: []const u8,
+    diag: ?*?Diagnostic,
+) Error!std.Io.Dir {
+    var current = root;
+    var owned = false;
+    var parts = std.mem.splitScalar(u8, relative, '/');
+    while (parts.next()) |part| {
+        if (part.len == 0) continue;
+        const next = current.openDir(io, part, .{ .iterate = true, .follow_symlinks = false }) catch |err| {
+            if (owned) current.close(io);
+            diagnostic.noteErr(diag, .directory_open, err);
+            return error.Unexpected;
+        };
+        if (owned) current.close(io);
+        current = next;
+        owned = true;
+    }
+    if (owned) return current;
+    return root.openDir(io, ".", .{ .iterate = true, .follow_symlinks = false }) catch |err| {
         diagnostic.noteErr(diag, .directory_open, err);
         return error.Unexpected;
     };
@@ -893,4 +928,58 @@ test "nestedMounts finds nothing under a project with no mounts of its own" {
     const mounts = try nestedMounts(allocator, std.testing.io, project.root_path, null);
     defer iface.freeNestedMounts(allocator, mounts);
     try std.testing.expectEqual(@as(usize, 0), mounts.len);
+}
+
+fn swapFileAndLink(
+    io: std.Io,
+    upper: []const u8,
+    target: []const u8,
+    stop: *std.atomic.Value(bool),
+) void {
+    var staged: [std.fs.max_path_bytes]u8 = undefined;
+    var final: [std.fs.max_path_bytes]u8 = undefined;
+    const staged_path = std.fmt.bufPrint(&staged, "{s}/staged", .{upper}) catch return;
+    const final_path = std.fmt.bufPrint(&final, "{s}/f", .{upper}) catch return;
+
+    while (!stop.load(.acquire)) {
+        std.Io.Dir.symLinkAbsolute(io, target, staged_path, .{}) catch return;
+        std.Io.Dir.renameAbsolute(staged_path, final_path, io) catch return;
+
+        var file = std.Io.Dir.createFileAbsolute(io, staged_path, .{}) catch return;
+        file.writeStreamingAll(io, "aaaa") catch {};
+        file.close(io);
+        std.Io.Dir.renameAbsolute(staged_path, final_path, io) catch return;
+    }
+}
+
+test "an entry that is a symbolic link when it is opened is not read through" {
+    if (builtin.os.tag != .macos) return;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var project = try TestProject.init(allocator, tmp);
+    defer project.deinit();
+    try project.writeFile("f", "bbbb");
+
+    var ov = try create(allocator, std.testing.io, project.root_path, project.scratch_path, null);
+    defer ov.deinit(allocator);
+    try writeUnder(allocator, ov.upper, "f", "aaaa");
+
+    const target = try std.fs.path.join(allocator, &.{ project.root_path, "f" });
+    defer allocator.free(target);
+
+    // The file in the clone always differs from the project, whether it is a
+    // plain file or a link. A report of "unchanged" means a link was read
+    // through to the project's own bytes.
+    var stop: std.atomic.Value(bool) = .init(false);
+    const swapper = try std.Thread.spawn(.{}, swapFileAndLink, .{ std.testing.io, ov.upper, target, &stop });
+    defer swapper.join();
+    defer stop.store(true, .release);
+
+    var round: usize = 0;
+    while (round < 20000) : (round += 1) {
+        var report = ov.changedFiles(allocator, std.testing.io, null) catch continue;
+        defer report.deinit(allocator);
+        try std.testing.expectEqual(ChangeKind.modified, changeFor(report, "f").?);
+    }
 }
