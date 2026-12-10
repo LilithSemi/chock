@@ -55,7 +55,7 @@ fn evaluateFetchDerivation(
 
     const expression = try std.fmt.allocPrint(
         allocator,
-        "derivation {{ name = \"{s}\"; builder = \"/bin/sh\"; system = \"{s}\"; " ++
+        "derivation {{ name = \"{s}\"; builder = \"builtin:fetchurl\"; system = \"{s}\"; " ++
             "outputHashMode = \"flat\"; outputHashAlgo = \"sha256\"; " ++
             "outputHash = \"{s}\"; url = \"{s}\"; }}",
         .{ name, no_such_system, @as([64]u8, @splat('0')), probe_url },
@@ -383,7 +383,7 @@ fn evaluateMirrorDerivation(
 
     const expression = try std.fmt.allocPrint(
         allocator,
-        "derivation {{ name = \"chock-mirror-probe\"; builder = \"/bin/sh\"; " ++
+        "derivation {{ name = \"chock-mirror-probe\"; builder = \"builtin:fetchurl\"; " ++
             "system = \"{s}\"; outputHashMode = \"flat\"; outputHashAlgo = \"sha256\"; " ++
             "outputHash = \"{s}\"; url = \"mirror://gnu/hello/hello-2.12.3.tar.gz\"; " ++
             "mirrorsFile = \"{s}\"; }}",

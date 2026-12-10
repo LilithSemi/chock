@@ -275,8 +275,13 @@ If you want the question back, write it in your own `chock.zon`:
 .{ .action = "nix.net.build.opaque", .decision = .ask },
 ```
 
-`.deny` refuses such a build outright. Every derivation that does name a URL is
-unaffected either way and still goes to `nix.net` per host.
+`.deny` refuses such a build outright.
+
+A derivation that names a URL goes to `nix.net` per host only when its builder
+is one of the two fetchers nixpkgs uses, `builtin:fetchurl` or the stdenv shell
+script. A build with any other builder can fetch what it likes whatever its URL
+says, so the URL buys it nothing and the build is asked as
+`nix.net.build.opaque` instead.
 
 The rule is all of it, and there is no backstop underneath. Nix has no flag
 that keeps a fixed output builder off the network. `--offline` turns your

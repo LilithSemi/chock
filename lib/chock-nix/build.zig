@@ -234,6 +234,7 @@ pub const Host = struct {
     refusal: []const u8 = "",
     out_paths: []const []const u8 = &.{},
     pins: []const provision.Variable = &.{},
+    store_dir: ?[]const u8 = null,
 
     pub fn seam(self: *Host) backend.Seam {
         return .{ .context = self, .vtable = &vtable };
@@ -242,11 +243,12 @@ pub const Host = struct {
     const vtable: backend.Seam.VTable = .{ .build_paths = buildPaths };
 
     fn askAboutFetches(self: *Host, derivation_path: []const u8) anyerror!void {
-        const reached = switch (try fetch.fetchesOf(
+        const reached = switch (try fetch.fetchesIn(
             self.allocator,
             self.io,
             self.runner,
             derivation_path,
+            self.store_dir,
         )) {
             .reached => |one| one,
             .unreadable => |one| {
@@ -402,6 +404,7 @@ fn fetchOfMirror(
 pub const Request = struct {
     derivation_path: []const u8,
     installable: []const u8,
+    store_dir: ?[]const u8 = null,
 };
 
 pub const Built = struct {
@@ -427,6 +430,7 @@ pub fn realise(
         .io = io,
         .runner = runner,
         .gate = gate,
+        .store_dir = request.store_dir,
         .derivation_outputs = try std.fmt.allocPrint(
             allocator,
             "{s}^*",
@@ -687,7 +691,7 @@ const AnsweringGate = struct {
 
 const closure_that_fetches =
     \\{"derivations":{"b-src.drv":{"env":{"url":"https://files.example.com/src.tar.gz"},
-    \\ "outputs":{"out":{"hash":"sha256-A","method":"flat"}}}}}
+    \\ "builder":"builtin:fetchurl","outputs":{"out":{"hash":"sha256-A","method":"flat"}}}}}
 ;
 const closure_that_fetches_nothing =
     \\{"derivations":{"a-top.drv":{"env":{"name":"top"},
@@ -1159,7 +1163,7 @@ test "a fixed output derivation with a scheme nothing can name refuses the build
         .{
             .stdout =
             \\{"derivations":{"b-src.drv":{"env":{"url":"s3://files.example.com/src.tar.gz"},
-            \\ "outputs":{"out":{"hash":"sha256-A"}}}}}
+            \\ "builder":"builtin:fetchurl","outputs":{"out":{"hash":"sha256-A"}}}}}
             ,
         },
         .{ .stdout = example_out ++ "\n" },
@@ -1191,7 +1195,7 @@ fn closureFetchingAMirror(allocator: std.mem.Allocator, mirrors_path: []const u8
     return std.fmt.allocPrint(
         allocator,
         \\{{"derivations":{{"b-src.drv":{{"env":{{"out":"/nix/store/x-src"}},
-        \\ "outputs":{{"out":{{"hash":"sha256-A","method":"flat"}}}},
+        \\ "builder":"builtin:fetchurl","outputs":{{"out":{{"hash":"sha256-A","method":"flat"}}}},
         \\ "structuredAttrs":{{"urls":["mirror://gnu/hello/hello-2.12.3.tar.gz"],
         \\ "mirrorsFile":"{s}"}}}}}}}}
     ,
@@ -1206,6 +1210,7 @@ const MirrorCase = struct {
     driver: backend.Driver = undefined,
     tmp: std.testing.TmpDir,
     drv: []const u8 = "",
+    store: []const u8 = "",
     closure: []u8 = "",
 
     fn start(gpa: std.mem.Allocator, arena: std.mem.Allocator) !*MirrorCase {
@@ -1215,7 +1220,9 @@ const MirrorCase = struct {
         self.driver = backend.Driver.init(gpa, self.writing.seam());
         try evaluateDerivation(gpa, &self.driver);
         self.drv = drvPathOf(&self.driver).?;
-        self.closure = try closureFetchingAMirror(arena, try writeMirrorsList(arena, &self.tmp));
+        const mirrors_path = try writeMirrorsList(arena, &self.tmp);
+        self.store = std.fs.path.dirname(mirrors_path).?;
+        self.closure = try closureFetchingAMirror(arena, mirrors_path);
         return self;
     }
 
@@ -1250,6 +1257,7 @@ test "the mirror a rule already permits is the one taken, and nobody is asked ab
 
     const answer = try realise(arena, testing.io, fake.runner(), &case.driver, gate.gate(), .{
         .derivation_path = case.drv,
+        .store_dir = case.store,
         .installable = "/work#packages.x86_64-linux.default",
     });
 
@@ -1282,6 +1290,7 @@ test "with no rule the first mirror that can be named is asked about, and a no n
 
     const answer = try realise(arena, testing.io, fake.runner(), &case.driver, gate.gate(), .{
         .derivation_path = case.drv,
+        .store_dir = case.store,
         .installable = "/work#packages.x86_64-linux.default",
     });
 
@@ -1314,6 +1323,7 @@ test "the environment nix is given pins the site to the allowed mirror and nothi
 
     const answer = try realise(arena, testing.io, fake.runner(), &case.driver, gate.gate(), .{
         .derivation_path = case.drv,
+        .store_dir = case.store,
         .installable = "/work#packages.x86_64-linux.default",
     });
 
@@ -1347,6 +1357,7 @@ test "the hashed mirrors are turned off unless a rule allows their own host" {
 
         const answer = try realise(arena, testing.io, fake.runner(), &case.driver, gate.gate(), .{
             .derivation_path = case.drv,
+            .store_dir = case.store,
             .installable = "/work#a",
         });
         try testing.expect(answer == .built);
@@ -1377,6 +1388,7 @@ test "the hashed mirrors are turned off unless a rule allows their own host" {
 
         const answer = try realise(arena, testing.io, fake.runner(), &case.driver, gate.gate(), .{
             .derivation_path = case.drv,
+            .store_dir = case.store,
             .installable = "/work#a",
         });
         try testing.expect(answer == .built);
