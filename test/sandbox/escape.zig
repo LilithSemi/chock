@@ -604,6 +604,22 @@ test "a program that knows nothing about chock resolves a permitted host and rea
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
 }
 
+test "a routed program holds no router channel on descriptors 3, 4 or 5" {
+    var scratch = try scratchRoot();
+    defer scratch.cleanup();
+    const term = try runProbeWithRoot("spawn-routed-held-channels", scratch.path());
+    try skipIfNothingMeasured(term);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
+}
+
+test "a routed program cannot drive the router itself and aim a host socket elsewhere" {
+    var scratch = try scratchRoot();
+    defer scratch.cleanup();
+    const term = try runProbeWithRoot("spawn-routed-drive-router", scratch.path());
+    try skipIfNothingMeasured(term);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
+}
+
 test "a name the policy refuses is refused by the resolver and never looked up" {
     // A DNS query is a message to whoever runs that zone, so a resolver that looked a
     // name up and refused afterwards would hand out a channel for any name.

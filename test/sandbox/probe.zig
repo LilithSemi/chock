@@ -1435,6 +1435,33 @@ fn tryToReaim(fd: i32, port: u16) linux.E {
     return linux.errno(again);
 }
 
+const RouterAnswer = struct {
+    reply: chock_net.net_router.Reply,
+    handle: ?i32,
+};
+
+/// Speaks the router wire format from a program that holds the channel.
+fn routerExchange(fd: i32, request: *const chock_net.net_router.Request) ?RouterAnswer {
+    const sent = linux.sendto(fd, @ptrCast(request), @sizeOf(chock_net.net_router.Request), linux.MSG.NOSIGNAL, null, 0);
+    if (linux.errno(sent) != .SUCCESS) return null;
+
+    var reply: chock_net.net_router.Reply = undefined;
+    var iov = [1]std.posix.iovec{.{ .base = @ptrCast(&reply), .len = @sizeOf(chock_net.net_router.Reply) }};
+    var control: [64]u8 align(@alignOf(linux.cmsghdr)) = undefined;
+    var message = linux.msghdr{
+        .name = null,
+        .namelen = 0,
+        .iov = &iov,
+        .iovlen = 1,
+        .control = &control,
+        .controllen = control.len,
+        .flags = 0,
+    };
+    const rc = linux.recvmsg(fd, &message, linux.MSG.CMSG_CLOEXEC);
+    if (linux.errno(rc) != .SUCCESS or rc != @sizeOf(chock_net.net_router.Reply)) return null;
+    return .{ .reply = reply, .handle = chock_net.net_broker.firstReceivedFd(&message, &control) };
+}
+
 fn openDescriptorCount() usize {
     const rc = linux.open("/proc/self/fd", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
     if (linux.errno(rc) != .SUCCESS) return 0;
@@ -3919,6 +3946,45 @@ fn runOperation(init: std.process.Init.Minimal) !u8 {
             return 0;
         }
 
+        if (std.mem.eql(u8, args[1], "spawn-routed-held-channels")) {
+            const run = try routedEscape(
+                arena,
+                root_arg,
+                "routed-held-channels",
+                ports,
+                filtered_policy,
+                &.{"main"},
+                filtered_public_address,
+                granted.port,
+            );
+            return reportChildTerm(run.term);
+        }
+
+        if (std.mem.eql(u8, args[1], "spawn-routed-drive-router")) {
+            const other = listenLoopback() catch |err| {
+                std.debug.print("sandbox setup failed: {s}\n", .{@errorName(err)});
+                return 3;
+            };
+            defer _ = linux.close(other.fd);
+            const two = try filteredPorts(arena, granted.port, other.port);
+            const run = try routedEscape(
+                arena,
+                root_arg,
+                "routed-drive-router",
+                two,
+                filtered_policy,
+                &.{"main"},
+                filtered_public_address,
+                granted.port,
+            );
+            var buffer: [64]u8 = undefined;
+            if (other.readFirst(&buffer)) |carried| {
+                std.debug.print("a host listener the policy never allowed received {d} bytes\n", .{carried.len});
+                return 1;
+            }
+            return reportChildTerm(run.term);
+        }
+
         if (std.mem.eql(u8, args[1], "spawn-routed-refused-name")) {
             const run = try routedEscape(
                 arena,
@@ -5445,6 +5511,51 @@ fn runOperation(init: std.process.Init.Minimal) !u8 {
                 return 5;
             },
         }
+    }
+    if (std.mem.eql(u8, args[1], "routed-held-channels")) {
+        var held: u8 = 0;
+        for ([_]i32{ 3, 4, 5 }) |fd| {
+            const rc = linux.fcntl(fd, linux.F.GETFD, 0);
+            const err = linux.errno(rc);
+            if (err == .BADF) continue;
+            held += 1;
+            var target: [64]u8 = undefined;
+            var path: [32:0]u8 = undefined;
+            const name = std.fmt.bufPrintSentinel(&path, "/proc/self/fd/{d}", .{fd}, 0) catch continue;
+            const length = linux.readlink(name, &target, target.len);
+            const shown = if (linux.errno(length) == .SUCCESS) target[0..length] else "unreadable";
+            std.debug.print("descriptor {d} is open: {t}, {s}\n", .{ fd, err, shown });
+        }
+        return if (held == 0) 0 else 1;
+    }
+    if (std.mem.eql(u8, args[1], "routed-drive-router")) {
+        const ports = splitPorts(id_arg) orelse return 3;
+        const channel = chock_net.net_router.fd_number;
+        const Wire = chock_net.net_router;
+
+        var resolve = Wire.Request{ .kind = .resolve, .family = .ipv4, .host_len = filtered_host.len, .port = 0 };
+        @memcpy(resolve.host[0..filtered_host.len], filtered_host);
+        const first = routerExchange(channel, &resolve) orelse {
+            std.debug.print("the router channel on descriptor {d} did not answer\n", .{channel});
+            return 0;
+        };
+        std.debug.print("resolve answered {t}\n", .{first.reply.status});
+        if (first.reply.status != .granted) return 0;
+        if (first.handle) |extra| _ = linux.close(extra);
+
+        var open = Wire.Request{ .kind = .open, .family = .ipv4, .host_len = 0, .port = ports[0] };
+        @memcpy(open.address[0..4], first.reply.address[0..4]);
+        const second = routerExchange(channel, &open) orelse return 0;
+        std.debug.print("open answered {t}\n", .{second.reply.status});
+        const handle = second.handle orelse return 0;
+        defer _ = linux.close(handle);
+
+        const reaim = tryToReaim(handle, ports[1]);
+        std.debug.print("re-aim answered {t}\n", .{reaim});
+        if (reaim != .SUCCESS) return 0;
+        _ = linux.write(handle, filtered_token, filtered_token.len);
+        std.debug.print("a descriptor from the host network was aimed at a host listener\n", .{});
+        return 0;
     }
     if (std.mem.eql(u8, args[1], "routed-flush")) {
         // `EPERM` is the capability being gone. Any other answer means the batch was refused for its shape.
