@@ -8993,6 +8993,37 @@ const ServerSecrets = struct {
             tty.print(.warn, "chock: the OAuth credential {s} for MCP server {s} has expired and holds no refresh token; run `chock login --mcp {s}={s} --replace`.\n", .{ name, server, name, resource });
             return null;
         }
+        // A refresh token is spent once. The lock is held from the read to the
+        // write, and the credential is read again inside it because another
+        // session may have renewed while this one waited.
+        chock_auth.store.ensureDir(self.io, self.store.data_dir, null) catch |err| {
+            tty.print(.warn, "chock: the MCP renewal lock could not be prepared ({t}), so the server {s} was not given its login.\n", .{ err, server });
+            return null;
+        };
+        var renewal = switch (chock_auth.lock.take(self.io, self.store.data_dir, "mcp-refresh.lock", .{
+            .wait_ns = 30 * std.time.ns_per_s,
+        })) {
+            .held => |held| held,
+            .busy => {
+                tty.print(.warn, "chock: another session is renewing an MCP login, so the server {s} was not given its login.\n", .{server});
+                return null;
+            },
+            .unusable => |err| {
+                tty.print(.warn, "chock: the MCP renewal lock could not be used ({t}), so the server {s} was not given its login.\n", .{ err, server });
+                return null;
+            },
+        };
+        defer renewal.release(self.io);
+
+        const latest = (self.store.getToolSecret(self.gpa, self.io, name, null) catch return null) orelse return null;
+        defer wipeAndFree(self.gpa, latest);
+        var current = chock_auth.mcp_oauth.Credential.parse(self.gpa, latest) catch return null;
+        defer current.deinit();
+        credential = current.value;
+        if (!std.mem.eql(u8, credential.resource, resource)) return null;
+        if (credential.expires_at > now + 300) return try self.gpa.dupe(u8, credential.access_token);
+        if (credential.refresh_token.len == 0) return null;
+
         var zurl_transport: oauth.ZurlTransport = .init(self.io);
         zurl_transport.ca = self.ca;
         var refreshed = oauth.refresh(self.gpa, .{
@@ -23765,4 +23796,160 @@ test "a style row reaches the log under the session's own lock" {
     try testing.expect(std.mem.indexOf(u8, written, "style.check") != null);
     try testing.expect(std.mem.indexOf(u8, written, "comment-block") != null);
     try testing.expect(std.mem.indexOf(u8, written, "src/main.zig") != null);
+}
+
+const RenewalCall = struct {
+    subject: *ServerSecrets,
+    stored: []u8,
+    done: *std.atomic.Value(usize),
+
+    fn run(self: *RenewalCall) void {
+        const got = self.subject.mcpAccessToken("docs", "https://mcp.example/mcp", "DOCS_TOKEN", self.stored) catch null;
+        if (got) |bytes| testing.allocator.free(bytes);
+        _ = self.done.fetchAdd(1, .release);
+    }
+};
+
+test "two renewals of one MCP login send one request" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var said: tty.Capture = undefined;
+    said.start(io, gpa);
+    defer said.stop(io);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = path_buffer[0..try tmp.dir.realPath(io, &path_buffer)];
+
+    const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try address.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const endpoint = try std.fmt.allocPrint(gpa, "https://127.0.0.1:{d}/token", .{listener.socket.address.getPort()});
+    defer gpa.free(endpoint);
+
+    const expired: chock_auth.mcp_oauth.Credential = .{
+        .resource = "https://mcp.example/mcp",
+        .issuer = "https://auth.example",
+        .client_id = "client",
+        .token_endpoint = endpoint,
+        .access_token = "old-access",
+        .refresh_token = "refresh-1",
+        .token_type = "Bearer",
+        .expires_at = 0,
+    };
+    const bytes = try expired.serialize(gpa);
+    defer gpa.free(bytes);
+
+    var block = try chock_policy.secrets.parse(
+        gpa,
+        ".{ .secrets = .{ .{ .name = \"DOCS_TOKEN\", .to = \"mcp.docs.*\" } } }",
+        null,
+    );
+    defer block.deinit(gpa);
+    var held = FakeSecretStore{ .held = &.{.{ .name = "DOCS_TOKEN", .value = bytes }} };
+    var subject = ServerSecrets{
+        .gpa = gpa,
+        .io = io,
+        .store = .{ .data_dir = dir, .secrets = held.store().secrets },
+        .block = block,
+    };
+
+    const first_stored = try gpa.dupe(u8, bytes);
+    defer gpa.free(first_stored);
+    const second_stored = try gpa.dupe(u8, bytes);
+    defer gpa.free(second_stored);
+    var done: std.atomic.Value(usize) = .init(0);
+    var first: RenewalCall = .{ .subject = &subject, .stored = first_stored, .done = &done };
+    var second: RenewalCall = .{ .subject = &subject, .stored = second_stored, .done = &done };
+    const first_thread = try std.Thread.spawn(.{}, RenewalCall.run, .{&first});
+    const second_thread = try std.Thread.spawn(.{}, RenewalCall.run, .{&second});
+
+    // A held connection keeps a renewal inside its request, so a second
+    // renewal that is not serialized shows up as a second connection.
+    var open: [4]std.Io.net.Stream = undefined;
+    var opened: usize = 0;
+    var fds = [_]std.posix.pollfd{.{ .fd = listener.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    var polls: usize = 0;
+    while (polls < 15) : (polls += 1) {
+        if (try std.posix.poll(&fds, 100) == 0 or opened == open.len) continue;
+        open[opened] = try listener.accept(io);
+        opened += 1;
+    }
+    const seen = opened;
+
+    // Close each held connection so the renewals end, then keep closing the
+    // ones that arrive late, so the suite cannot wait on a renewal for good.
+    var drained: usize = 0;
+    while (drained < opened) : (drained += 1) open[drained].close(io);
+    var waits: usize = 0;
+    while (done.load(.acquire) < 2 and waits < 100) : (waits += 1) {
+        if (try std.posix.poll(&fds, 100) == 0) continue;
+        const late = try listener.accept(io);
+        late.close(io);
+    }
+    try testing.expectEqual(@as(usize, 2), done.load(.acquire));
+    first_thread.join();
+    second_thread.join();
+
+    try testing.expectEqual(@as(usize, 1), seen);
+}
+
+test "a renewal that finds a fresh login in the store sends no request" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var said: tty.Capture = undefined;
+    said.start(io, gpa);
+    defer said.stop(io);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = path_buffer[0..try tmp.dir.realPath(io, &path_buffer)];
+
+    const now = @divTrunc(std.Io.Timestamp.now(io, .real).toMilliseconds(), 1000);
+    const expired: chock_auth.mcp_oauth.Credential = .{
+        .resource = "https://mcp.example/mcp",
+        .issuer = "https://auth.example",
+        .client_id = "client",
+        .token_endpoint = "https://127.0.0.1:1/token",
+        .access_token = "old-access",
+        .refresh_token = "refresh-1",
+        .token_type = "Bearer",
+        .expires_at = 0,
+    };
+    const fresh = expired.renewed(.{
+        .access_token = "new-access",
+        .token_type = "Bearer",
+        .expires_at = now + 3600,
+        .refresh_token = "refresh-2",
+        .scope = null,
+    });
+    const old_bytes = try expired.serialize(gpa);
+    defer gpa.free(old_bytes);
+    const new_bytes = try fresh.serialize(gpa);
+    defer gpa.free(new_bytes);
+
+    var block = try chock_policy.secrets.parse(
+        gpa,
+        ".{ .secrets = .{ .{ .name = \"DOCS_TOKEN\", .to = \"mcp.docs.*\" } } }",
+        null,
+    );
+    defer block.deinit(gpa);
+    var held = FakeSecretStore{ .held = &.{.{ .name = "DOCS_TOKEN", .value = new_bytes }} };
+    var subject = ServerSecrets{
+        .gpa = gpa,
+        .io = io,
+        .store = .{ .data_dir = dir, .secrets = held.store().secrets },
+        .block = block,
+    };
+
+    const stored = try gpa.dupe(u8, old_bytes);
+    defer gpa.free(stored);
+    const got = (try subject.mcpAccessToken("docs", "https://mcp.example/mcp", "DOCS_TOKEN", stored)) orelse
+        return error.TestUnexpectedResult;
+    defer gpa.free(got);
+    try testing.expectEqualStrings("new-access", got);
 }
