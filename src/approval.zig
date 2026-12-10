@@ -602,7 +602,7 @@ pub fn writeFiltered(console: Console, io: std.Io, text: []const u8) void {
     console.write(io, text[start..]);
 }
 
-fn drivesTheTerminal(byte: u8) bool {
+pub fn drivesTheTerminal(byte: u8) bool {
     if (byte == '\n' or byte == '\t') return false;
     return byte < 0x20 or byte == 0x7f;
 }

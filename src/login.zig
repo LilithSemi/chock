@@ -11,6 +11,7 @@ const oauth_openai = @import("oauth-openai");
 
 const Exit = @import("exit.zig").Exit;
 const directory_help = @import("directory_help.zig");
+const approval = @import("approval.zig");
 const trust = @import("trust.zig");
 const platform_api = @import("platform.zig");
 const tty = @import("tty.zig");
@@ -448,6 +449,9 @@ fn respond(io: std.Io, stream: std.Io.net.Stream, status: []const u8, body: []co
 }
 
 fn openBrowser(io: std.Io, env: *const std.process.Environ.Map, url: []const u8) !void {
+    // The desktop handler picks a program by scheme, so only an https address may reach it.
+    oauth.checkUrl(url) catch return error.BrowserDidNotOpen;
+    for (url) |byte| if (byte <= 0x20 or byte == 0x7f) return error.BrowserDidNotOpen;
     const command = switch (builtin.os.tag) {
         .macos => "open",
         else => "xdg-open",
@@ -465,8 +469,20 @@ fn openBrowser(io: std.Io, env: *const std.process.Environ.Map, url: []const u8)
     }
 }
 
+/// Prints text from a remote party with each byte that drives a terminal shown as a question mark.
+const Filtered = struct {
+    text: []const u8,
+
+    pub fn format(self: Filtered, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        for (self.text) |byte| {
+            const shown: u8 = if (approval.drivesTheTerminal(byte) or byte == '\n' or byte == '\t') '?' else byte;
+            try writer.writeByte(shown);
+        }
+    }
+};
+
 fn reportBrowserFailure(url: []const u8) void {
-    tty.print(.err, "chock login: the browser did not open. Continue at:\n{s}\n", .{url});
+    tty.print(.err, "chock login: the browser did not open. Continue at:\n{f}\n", .{Filtered{ .text = url }});
 }
 
 fn searchLogin(
@@ -984,8 +1000,8 @@ fn approveInBrowser(
     tty.print(
         .plain,
         "chock login: approve this login as \"{s}\", and check the page shows this code.\n\n" ++
-            "  {s}\n  code: {s}\n\n",
-        .{ label, answer.verification_uri, answer.user_code },
+            "  {f}\n  code: {f}\n\n",
+        .{ label, Filtered{ .text = answer.verification_uri }, Filtered{ .text = answer.user_code } },
     );
     const target = answer.verification_uri_complete orelse answer.verification_uri;
     openBrowser(io, env, target) catch reportBrowserFailure(target);
@@ -2218,4 +2234,75 @@ test "a wait for the callback ends at its deadline" {
 
     try testing.expect(finished);
     try testing.expectEqual(@as(?anyerror, error.CallbackTimedOut), run.failure);
+}
+
+const DeviceRun = struct { printed: []const u8, opened: []const u8 };
+
+fn runDeviceLogin(
+    arena: std.mem.Allocator,
+    user_code: []const u8,
+    uri: []const u8,
+    complete: []const u8,
+) !DeviceRun {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buffer[0..try tmp.dir.realPath(io, &buffer)];
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "xdg-open",
+        .data = "#!/bin/sh\nprintf '%s' \"$1\" > \"$(dirname \"$0\")/opened\"\n",
+        .flags = .{ .permissions = .fromMode(0o755) },
+    });
+
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("PATH", root);
+
+    const device_body = try std.fmt.allocPrint(
+        arena,
+        "{{\"device_code\":\"dc\",\"user_code\":\"{s}\",\"verification_uri\":\"{s}\"," ++
+            "\"verification_uri_complete\":\"{s}\",\"expires_in\":900,\"interval\":1}}",
+        .{ user_code, uri, complete },
+    );
+    var fake = oauth.testing.FakeTransport.init(gpa, &.{
+        .{ .body = device_body },
+        .{ .status = 400, .body = "{\"error\":\"access_denied\"}" },
+    });
+    defer fake.deinit();
+
+    const endpoints = try platform_api.endpointsFor(arena, "https://platform.example");
+    var code: oauth.ErrorCode = .other;
+    var said: tty.Capture = undefined;
+    said.start(io, gpa);
+    defer said.stop(io);
+
+    // A library that refuses the address ends the flow as Reported, and an older one as Refused.
+    if (approveInBrowser(arena, gpa, io, &env, fake.transport(), endpoints, &code)) |_| {
+        return error.TestUnexpectedResult;
+    } else |err| try testing.expect(err == error.Refused or err == error.Reported);
+    const opened = tmp.dir.readFileAlloc(io, "opened", arena, .limited(4096)) catch "";
+    return .{ .printed = try arena.dupe(u8, said.err()), .opened = opened };
+}
+
+test "the browser is opened only on an https address from the platform" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const run = try runDeviceLogin(arena_state.allocator(), "AAAA-BBBB", "https://platform.example/device", "file:///etc/passwd");
+    try testing.expect(!std.mem.startsWith(u8, run.opened, "file:"));
+}
+
+test "a code from the platform is printed without terminal control bytes" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const run = try runDeviceLogin(
+        arena_state.allocator(),
+        "AAAA\\u001b]0;pwned\\u0007BBBB",
+        "https://platform.example/ok",
+        "https://platform.example/ok",
+    );
+    try testing.expect(std.mem.indexOf(u8, run.printed, "AAAA") != null);
+    try testing.expect(std.mem.indexOfScalar(u8, run.printed, 0x1b) == null);
 }
