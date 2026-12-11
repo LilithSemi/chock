@@ -1719,7 +1719,9 @@ pub fn build(b: *std.Build) void {
         else => "mirage-arm64",
     }) else null;
 
-    const vmm_module = b.createModule(.{
+    // Published, not private: a program that composes Chock rather than running it
+    // boots its own guests through this, with the confinement Chock chose.
+    const vmm_module = b.addModule("chock-vmm", .{
         .root_source_file = b.path(if (can_run_a_guest) "src/vmm.zig" else "src/vmm_absent.zig"),
         .target = target,
         .optimize = optimize,
