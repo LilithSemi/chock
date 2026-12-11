@@ -4439,8 +4439,8 @@ fn startGuest(
     if (daemon.sandbox.chosen() != .microvm) return null;
     while (true) switch (daemon.guestState(id)) {
         .ready => |had| {
-            if (!had.running.dead.load(.acquire)) return had.socket;
-            retireDeadGuest(daemon, id, had);
+            const why = retirementFor(had.running) orelse return had.socket;
+            retireDeadGuest(daemon, id, had, why);
         },
         .snapshotting => std.Io.sleep(
             daemon.io,
@@ -4545,14 +4545,46 @@ fn startGuest(
 }
 
 /// A guest that missed its cancel grace is gone, so it is let go and the next turn boots a new one.
-fn retireDeadGuest(daemon: *Daemon, id: *const [session_paths.id_length]u8, had: Guest) void {
+/// Why a remembered guest cannot take another turn.
+const Retire = enum {
+    /// It did not end a cancelled call, so its process was killed.
+    unresponsive,
+    /// The machine is gone. It exited on its own, or something outside stopped it.
+    gone,
+};
+
+/// Null while the guest can still take a turn. A machine that ended is kept
+/// in the session until a turn asks for it, so this is where it is noticed.
+fn retirementFor(running: *const Running) ?Retire {
+    if (running.dead.load(.acquire)) return .unresponsive;
+    if (running.ended.load(.acquire)) return .gone;
+    return null;
+}
+
+fn retireDeadGuest(
+    daemon: *Daemon,
+    id: *const [session_paths.id_length]u8,
+    had: Guest,
+    why: Retire,
+) void {
     const one = daemon.takeGuest(id, .{ .instance = had.instance, .count = had.turns }) orelse return;
     defer daemon.gpa.free(one.socket);
     defer daemon.gpa.destroy(one.running);
     one.running.stopping.store(true, .release);
     one.running.thread.join();
     daemon.noteSnapshot(id, false);
-    tty.print(.warn, "chock daemon: the guest of session {s} did not end a cancelled call and was stopped\n", .{id});
+    switch (why) {
+        .unresponsive => tty.print(
+            .warn,
+            "chock daemon: the guest of session {s} did not end a cancelled call and was stopped\n",
+            .{id},
+        ),
+        .gone => tty.print(
+            .warn,
+            "chock daemon: the guest of session {s} is gone, so the next turn starts a new machine\n",
+            .{id},
+        ),
+    }
 }
 
 const KillTarget = struct {
@@ -7036,4 +7068,18 @@ test "a flood from many addresses cannot keep out a new sign-in, with or without
     }
     const person_index = claimOidcSlot(&daemon, now, 888_888, false) orelse return error.PersonRefused;
     try testing.expectEqual(oldest, person_index);
+}
+
+test "a guest that ended is retired at the next turn, and a running one is not" {
+    var thread_placeholder: Running = .{ .thread = undefined };
+    try testing.expectEqual(@as(?Retire, null), retirementFor(&thread_placeholder));
+
+    // The machine exited on its own, which every end of the VMM thread records.
+    thread_placeholder.ended.store(true, .release);
+    try testing.expectEqual(Retire.gone, retirementFor(&thread_placeholder));
+
+    // A call that found it unresponsive killed it, which is the older case and
+    // says so differently, so one is never read as the other.
+    thread_placeholder.dead.store(true, .release);
+    try testing.expectEqual(Retire.unresponsive, retirementFor(&thread_placeholder));
 }
