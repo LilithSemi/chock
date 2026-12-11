@@ -181,6 +181,7 @@ pub fn build(b: *std.Build) void {
     const run_proto_tests = b.addRunArtifact(proto_tests);
     run_proto_tests.skip_foreign_checks = true;
     test_step.dependOn(&run_proto_tests.step);
+    module_test_steps.add(b, "test-proto", "Run the event, log and shipping library tests only", &run_proto_tests.step);
 
     // A real second process for the log lock test: flock locks an open file
     // description, not a path, so proving a second process cannot take a lock the
@@ -463,6 +464,7 @@ pub fn build(b: *std.Build) void {
     // Same reasoning as run_net_tests above.
     run_policy_tests.skip_foreign_checks = true;
     test_step.dependOn(&run_policy_tests.step);
+    module_test_steps.add(b, "test-policy", "Run the policy table and org bundle tests only", &run_policy_tests.step);
 
     // The udev client, for the device identity and hotplug events a later
     // milestone wires into `lib/chock-policy/devices.zig`. That file is pure
