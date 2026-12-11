@@ -69,11 +69,27 @@ const spawned_programs = [_][]const u8{
     "test/proto/lock_helper.zig",
 };
 
+/// Each of these owns descriptor 1, for a protocol it speaks or for a terminal
+/// this process holds. Every other place writes through `tty`, which gives a
+/// test nothing, because under `zig build` descriptor 1 is the runner's pipe.
+const own_stdout_programs = [_][]const u8{
+    "src/main.zig",
+    "src/tty.zig",
+    "src/ui.zig",
+    "src/login.zig",
+    "src/askpass.zig",
+    "src/acp.zig",
+    "test/redteam/main.zig",
+    "test/proto/lock_helper.zig",
+};
+
 /// Each string is built from pieces so this file does not hold the text it looks for.
 const banned_calls = [_][]const u8{
     "std.debug." ++ "print(",
     "stderr" ++ "()",
 };
+
+const own_stdout_call = "stdout" ++ "()";
 
 /// `\\` matters because `test/core/tools.zig` holds the source of a program that does print.
 fn isCommentOrStringLine(line: []const u8) bool {
@@ -81,20 +97,21 @@ fn isCommentOrStringLine(line: []const u8) bool {
     return std.mem.startsWith(u8, text, "//") or std.mem.startsWith(u8, text, "\\\\");
 }
 
-fn isSpawnedProgram(path: []const u8) bool {
-    for (spawned_programs) |name| {
+fn isListed(path: []const u8, list: []const []const u8) bool {
+    for (list) |name| {
         if (std.mem.eql(u8, name, path)) return true;
     }
     return false;
 }
 
-test "no source line outside main names standard error, which is the spelling half of the rule" {
-    const allocator = std.testing.allocator;
-    const io = std.testing.io;
-
-    var found: std.ArrayList(u8) = .empty;
-    defer found.deinit(allocator);
-
+fn scan(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    calls: []const []const u8,
+    allowed: []const []const u8,
+    names: []const u8,
+    found: *std.ArrayList(u8),
+) !void {
     for (scanned_roots) |root| {
         var dir = std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true }) catch
             return error.TheSourceTreeIsNotWhereThisTestWasStarted;
@@ -109,7 +126,7 @@ test "no source line outside main names standard error, which is the spelling ha
 
             const path = try std.fs.path.join(allocator, &.{ root, entry.path });
             defer allocator.free(path);
-            if (isSpawnedProgram(path)) continue;
+            if (isListed(path, allowed)) continue;
 
             const text = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(4 * 1024 * 1024));
             defer allocator.free(text);
@@ -119,13 +136,38 @@ test "no source line outside main names standard error, which is the spelling ha
             while (lines.next()) |line| {
                 number += 1;
                 if (isCommentOrStringLine(line)) continue;
-                for (banned_calls) |call| {
+                for (calls) |call| {
                     if (std.mem.indexOf(u8, line, call) == null) continue;
-                    try found.print(allocator, "{s}:{d} names standard error\n", .{ path, number });
+                    try found.print(allocator, "{s}:{d} names {s}\n", .{ path, number, names });
                 }
             }
         }
     }
+}
 
+test "no source line outside main names standard error, which is the spelling half of the rule" {
+    const allocator = std.testing.allocator;
+
+    var found: std.ArrayList(u8) = .empty;
+    defer found.deinit(allocator);
+
+    try scan(allocator, std.testing.io, &banned_calls, &spawned_programs, "standard error", &found);
+    try std.testing.expectEqualStrings("", found.items);
+}
+
+test "no source line outside the few that own descriptor 1 names standard output" {
+    const allocator = std.testing.allocator;
+
+    var found: std.ArrayList(u8) = .empty;
+    defer found.deinit(allocator);
+
+    try scan(
+        allocator,
+        std.testing.io,
+        &.{own_stdout_call},
+        &own_stdout_programs,
+        "standard output",
+        &found,
+    );
     try std.testing.expectEqualStrings("", found.items);
 }

@@ -97,11 +97,7 @@ pub const Stdin = struct {
             file.writeStreamingAll(io, bytes) catch {};
             return;
         }
-        if (!tty.writeOut(bytes)) {
-            std.Io.File.stdout().writeStreamingAll(io, bytes) catch {};
-            return;
-        }
-        tty.flushOut();
+        if (tty.writeOutOrOwn(io, bytes)) tty.flushOut();
     }
 
     fn readFn(ptr: *anyopaque, io: std.Io, buffer: []u8, budget_ms: u64) Console.Read {

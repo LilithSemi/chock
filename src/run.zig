@@ -13676,9 +13676,7 @@ const Printer = struct {
 
     fn write(self: *Printer, bytes: []const u8) void {
         switch (self.out) {
-            .stdout => if (!tty.writeOut(bytes)) {
-                std.Io.File.stdout().writeStreamingAll(self.io, bytes) catch {};
-            },
+            .stdout => _ = tty.writeOutOrOwn(self.io, bytes),
             .buffer => |buffer| buffer.bytes.appendSlice(buffer.gpa, bytes) catch {},
         }
     }

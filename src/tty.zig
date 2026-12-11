@@ -1,6 +1,7 @@
 //! Colour, and how much a command says. One helper for every subcommand.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const interrupt = @import("interrupt.zig");
 
 pub const Choice = enum {
@@ -225,6 +226,20 @@ pub fn writeOut(bytes: []const u8) bool {
     const stream = streams.out orelse return false;
     stream.writeAll(bytes) catch {};
     return true;
+}
+
+/// Where a line goes when no stream is set up. A test gets nothing: under
+/// `zig build` descriptor 1 is the build runner's protocol pipe, and one stray
+/// byte in it stops the runner with no failure and no log.
+const own_out: ?std.Io.File = if (builtin.is_test) null else std.Io.File.stdout();
+
+/// For a caller that must print before `main` points the streams anywhere.
+/// True means a stream took the bytes, which is when a flush is due.
+pub fn writeOutOrOwn(io: std.Io, bytes: []const u8) bool {
+    if (writeOut(bytes)) return true;
+    const file = own_out orelse return false;
+    file.writeStreamingAll(io, bytes) catch {};
+    return false;
 }
 
 /// Writes the one machine record even while ordinary stdout is suppressed.
@@ -754,6 +769,20 @@ test "a stream nobody set says so rather than swallowing the bytes" {
     var tap = sink.tap(&.{});
     useStreams(testing.io, &tap.writer, null);
     try testing.expect(writeOut("bytes with somewhere to go"));
+    try testing.expectEqualStrings("bytes with somewhere to go", sink.bytes.items);
+}
+
+test "a line written before a stream exists reaches no descriptor in a test" {
+    defer useStreams(testing.io, null, null);
+    useStreams(testing.io, null, null);
+    try testing.expect(own_out == null);
+    try testing.expect(!writeOutOrOwn(testing.io, "bytes the protocol stream must not see"));
+
+    var sink: TerminalSink = .{ .gpa = testing.allocator };
+    defer sink.deinit();
+    var tap = sink.tap(&.{});
+    useStreams(testing.io, &tap.writer, null);
+    try testing.expect(writeOutOrOwn(testing.io, "bytes with somewhere to go"));
     try testing.expectEqualStrings("bytes with somewhere to go", sink.bytes.items);
 }
 
