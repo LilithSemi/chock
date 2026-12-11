@@ -33,6 +33,9 @@ pub const RequiredSink = struct {
     pub const Kind = enum {
         directory,
         syslog,
+        /// The platform that issued this bundle. It names no path,
+        /// because a bundle holds no address and no secret.
+        issuer,
     };
 };
 
@@ -113,6 +116,7 @@ pub const Diagnostic = union(enum) {
     sink_path_empty: usize,
     sink_path_relative: usize,
     sink_path_too_long: usize,
+    sink_path_on_issuer: usize,
     budget_max_cost_not_positive: f64,
     subagent_ceiling_names_nothing,
     limits_ceiling_names_nothing,
@@ -197,6 +201,12 @@ pub const Diagnostic = union(enum) {
                     "A relative path resolves against whatever directory a session started in, " ++
                     "which is the project the session works on, so the audit trail would land " ++
                     "inside the tree the person under audit owns. Name the path from the root.",
+                .{which},
+            ),
+            .sink_path_on_issuer => |which| try writer.print(
+                "audit sink {d} of the org policy bundle names a path and ships to the " ++
+                    "platform that issued the bundle, which is one or the other. The " ++
+                    "platform is named by the login this machine already holds.",
                 .{which},
             ),
             .sink_path_too_long => |which| try writer.print(
@@ -360,6 +370,13 @@ fn validate(bundle: Bundle, diag: ?*?Diagnostic) ParseError!void {
         return error.TooManySinks;
     }
     for (bundle.sinks, 1..) |sink, which| {
+        if (sink.kind == .issuer) {
+            if (sink.path.len != 0) {
+                _ = note(diag, .{ .sink_path_on_issuer = which });
+                return error.InvalidSinkPath;
+            }
+            continue;
+        }
         if (sink.path.len == 0) {
             _ = note(diag, .{ .sink_path_empty = which });
             return error.InvalidSinkPath;
@@ -1149,4 +1166,39 @@ test "a stored key that is not 32 bytes is reported as the key, not the signatur
     try testing.expectError(error.MalformedKey, verifySignature(signature, "AAAA", body));
     try testing.expectError(error.MalformedKey, verifySignature(signature, "not base64 at all", body));
     try testing.expectError(error.MalformedKey, verifySignature(signature, "", body));
+}
+
+test "an issuer sink names no path, and a path on one is refused" {
+    const gpa = testing.allocator;
+
+    const bundle = try parse(
+        gpa,
+        ".{ .sinks = .{ .{ .kind = .issuer, .path = \"\" } }, .rules = .{} }",
+        null,
+    );
+    defer destroy(gpa, bundle);
+    try testing.expectEqual(@as(usize, 1), bundle.sinks.len);
+    try testing.expectEqual(RequiredSink.Kind.issuer, bundle.sinks[0].kind);
+    try testing.expectEqualStrings("", bundle.sinks[0].path);
+
+    var diag: ?Diagnostic = null;
+    defer if (diag) |*d| d.deinit(gpa);
+    try testing.expectError(error.InvalidSinkPath, parse(
+        gpa,
+        ".{ .sinks = .{ .{ .kind = .issuer, .path = \"/var/audit/chock\" } }, .rules = .{} }",
+        &diag,
+    ));
+    try testing.expectEqual(@as(usize, 1), diag.?.sink_path_on_issuer);
+}
+
+test "a bundle naming a sink kind this build does not know is refused whole" {
+    const gpa = testing.allocator;
+
+    var diag: ?Diagnostic = null;
+    defer if (diag) |*d| d.deinit(gpa);
+    try testing.expectError(error.InvalidBundle, parse(
+        gpa,
+        ".{ .sinks = .{ .{ .kind = .carrier_pigeon, .path = \"\" } }, .rules = .{} }",
+        &diag,
+    ));
 }

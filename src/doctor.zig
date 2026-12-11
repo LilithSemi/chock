@@ -720,6 +720,16 @@ fn requiredSinkRow(arena: std.mem.Allocator, one: SinkProbe) std.mem.Allocator.E
     const what = switch (one.kind) {
         .directory => "directory",
         .syslog => "syslog socket",
+        .issuer => "platform",
+    };
+    if (one.kind == .issuer) return .{
+        .name = required_sink_name,
+        .state = .unsupported,
+        .means = "this installation ships every session log to the platform that issued " ++
+            "its org policy, with the login this machine holds there. Reaching it needs " ++
+            "that login and the network, so it is not tested here",
+        .fix = "Log in again on that platform if a session reports a gap at the end.",
+        .blocks = false,
     };
     if (one.reached == .ok) return .{
         .name = required_sink_name,
@@ -1874,6 +1884,7 @@ fn reachSink(
     required: chock_policy.org.RequiredSink,
 ) Probe {
     switch (required.kind) {
+        .issuer => return .{ .absent = "the platform is reached by a session and not by this check" },
         .syslog => {
             var syslog = chock_proto.ship.Syslog{ .path = required.path };
             defer syslog.close();

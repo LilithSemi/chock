@@ -11,6 +11,9 @@ const chock_proto = @import("chock-proto");
 const chock_workspace = @import("chock-workspace");
 
 const approval = @import("approval.zig");
+const audit_sink = @import("audit_sink.zig");
+const oauth = @import("oauth-core");
+const trust = @import("trust.zig");
 const session_paths = @import("session.zig");
 const show_cmd = @import("session_show.zig");
 const tree_cmd = @import("session_tree.zig");
@@ -1200,6 +1203,144 @@ const Choice = struct {
     }
 };
 
+/// What a sealed log needs to reach a platform that already holds it.
+const SealShipping = struct {
+    gpa: std.mem.Allocator,
+    data_dir: []const u8,
+    secrets: chock_auth.store.Secrets,
+    env: *const std.process.Environ.Map,
+    where: audit_sink.Where,
+    /// Holds the slices `where` points into.
+    index: chock_auth.platform.Logins,
+
+    fn deinit(self: *SealShipping) void {
+        self.index.deinit();
+    }
+};
+
+/// Where this installation ships its logs, so a seal lands beside the copy the
+/// platform holds. The org policy's own platform comes first, because an
+/// installation that was given one ships there whatever a configuration says.
+fn sealShipping(
+    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    data_dir: []const u8,
+    config_dir: []const u8,
+    secrets: chock_auth.store.Secrets,
+) ?SealShipping {
+    var index = chock_auth.platform.read(gpa, io, data_dir, null) catch return null;
+    var kept = false;
+    defer if (!kept) index.deinit();
+
+    const where = issuerShipping(arena, io, data_dir, &index) orelse
+        configShipping(arena, io, config_dir, &index) orelse
+        return null;
+
+    kept = true;
+    return .{
+        .gpa = gpa,
+        .data_dir = data_dir,
+        .secrets = secrets,
+        .env = env,
+        .where = where,
+        .index = index,
+    };
+}
+
+fn issuerShipping(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    data_dir: []const u8,
+    index: *const chock_auth.platform.Logins,
+) ?audit_sink.Where {
+    const path = std.fs.path.join(arena, &.{ data_dir, chock_policy.org.file_name }) catch return null;
+    const bundle = chock_policy.org.load(arena, io, path, null) catch return null;
+    for (bundle.sinks) |one| {
+        if (one.kind != .issuer) continue;
+        return audit_sink.whereForIssuer(index, bundle.issuer);
+    }
+    return null;
+}
+
+fn configShipping(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    config_dir: []const u8,
+    index: *const chock_auth.platform.Logins,
+) ?audit_sink.Where {
+    const config = chock_auth.config.load(arena, io, config_dir, null) catch return null;
+    const url = config.audit_sink orelse return null;
+    audit_sink.checkUrl(url) catch return null;
+    return audit_sink.whereOnPlatform(index, url);
+}
+
+/// Puts the seal beside the copy the platform holds. A failure is said and
+/// leaves the seal on this machine, which is where a verifier reads it anyway.
+fn sendSeal(
+    io: std.Io,
+    shipping: SealShipping,
+    id: []const u8,
+    record: []const u8,
+) void {
+    audit_sink.checkSession(id) catch return;
+
+    var tokens: audit_sink.LoginTokens = .{
+        .gpa = shipping.gpa,
+        .secrets = shipping.secrets,
+        .data_dir = shipping.data_dir,
+        .transport = undefined,
+        .org = shipping.where.org,
+    };
+    var renewal: oauth.ZurlTransport = .init(io);
+    renewal.ca = trust.fromEnv(shipping.env);
+    tokens.transport = renewal.transport();
+    defer tokens.close();
+
+    var platform: audit_sink.Platform = .{
+        .gpa = shipping.gpa,
+        .base = shipping.where.url,
+        .session = id,
+        .ca = trust.ownFromEnv(shipping.env),
+    };
+    defer platform.close();
+
+    var http: chock_proto.ship.Http = .{
+        .gpa = shipping.gpa,
+        .transport = platform.transport(),
+        .tokens = tokens.source(),
+    };
+    defer http.deinit();
+
+    const held = http.heldBytes(io) catch |err| {
+        tty.print(
+            .warn,
+            "{s}  {s} could not say what it holds of this session ({s}), so the seal is only on this machine\n",
+            .{ id, shipping.where.url, @errorName(err) },
+        );
+        return;
+    } orelse return;
+    _ = held;
+
+    const answer = http.sendSeal(io, record) catch |err| {
+        tty.print(
+            .warn,
+            "{s}  the seal did not reach {s} ({s}), so it is only on this machine\n",
+            .{ id, shipping.where.url, @errorName(err) },
+        );
+        return;
+    };
+    switch (answer) {
+        .delivered => tty.detail("{s}  the seal is at {s} as well\n", .{ id, shipping.where.url }),
+        .refused => |why| tty.print(
+            .warn,
+            "{s}  {s} did not take the seal ({s}), so it is only on this machine\n",
+            .{ id, shipping.where.url, why },
+        ),
+    }
+}
+
 fn sealSessions(
     arena: std.mem.Allocator,
     io: std.Io,
@@ -1208,6 +1349,7 @@ fn sealSessions(
     project_root: []const u8,
     id: []const u8,
     choice: Choice,
+    shipping: ?SealShipping,
 ) !u8 {
     if (try sealRefusal(arena, choice.fallback())) |why| {
         tty.print(.err, "{s}", .{why});
@@ -1301,6 +1443,15 @@ fn sealSessions(
             refused += 1;
             continue;
         };
+
+        // The same bytes the file holds, so a verifier at the platform reads
+        // what a verifier here reads.
+        if (shipping) |where| {
+            if (std.json.Stringify.valueAlloc(arena, record, .{})) |text| {
+                const body = std.mem.concat(arena, u8, &.{ text, "\n" }) catch text;
+                sendSeal(io, where, one.id, body);
+            } else |_| {}
+        }
 
         tty.out(.plain, "{s}  sealed over {d} {s}, {s}\n", .{
             one.id,
@@ -1422,6 +1573,9 @@ fn sealMain(
     var attempt = pcsc.attempt.Attempt.init(transport.pcsc(), &scratch);
     defer attempt.deinit();
 
+    var shipping = sealShipping(arena, gpa, io, env, data_dir, config_dir, driver.secrets());
+    defer if (shipping) |*one| one.deinit();
+
     var asking = TerminalPin{ .io = io, .at_terminal = approval.hasTerminal(io) };
     attempt.asker = asking.asker();
     const found = attempt.open();
@@ -1441,7 +1595,7 @@ fn sealMain(
         .level = attempt.level().?,
         .card = found,
         .reader = attempt.reader(),
-    });
+    }, shipping);
 
     const measured = Fallback{
         .found = found,
@@ -1464,7 +1618,7 @@ fn sealMain(
         .pin_bytes = measured.pin_bytes,
         .tries = measured.tries,
         .require_card = require_card,
-    });
+    }, shipping);
 }
 
 const Fallback = struct {
@@ -3761,7 +3915,7 @@ fn sealForTest(arena: std.mem.Allocator, dir: []const u8, id: []const u8) !u8 {
         .signer = key.signer(),
         .level = .software,
         .card = .no_reader,
-    });
+    }, null);
 }
 
 const MemorySecrets = struct {
@@ -3832,6 +3986,74 @@ fn makeCountedLog(
         one.* = .{ .message = .{ .role = .user, .content = content } };
     }
     try makeLog(arena, io, dir, id, events);
+}
+
+test "a seal ships where the installation ships its logs, and the org policy wins" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const data_dir = try chock_proto.log.absoluteDirPath(io, &buffer, tmp.dir);
+
+    var config_tmp = testing.tmpDir(.{});
+    defer config_tmp.cleanup();
+    var config_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const config_dir = try chock_proto.log.absoluteDirPath(io, &config_buffer, config_tmp.dir);
+
+    var kept = MemorySecrets{ .gpa = gpa };
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+
+    // Nothing is configured and nothing is logged in, so nothing ships.
+    try testing.expectEqual(
+        @as(?SealShipping, null),
+        sealShipping(arena, gpa, io, &env, data_dir, config_dir, kept.secrets()),
+    );
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = chock_auth.config.file_name,
+        .data = ".{ .audit = .{ .sink = \"https://named.example\" } }",
+    });
+    try config_tmp.dir.writeFile(io, .{
+        .sub_path = chock_auth.config.file_name,
+        .data = ".{ .audit = .{ .sink = \"https://named.example\" } }",
+    });
+    try chock_auth.platform.record(gpa, io, data_dir, .{
+        .platform_url = "https://named.example",
+        .org = "acme",
+        .subject = "ross",
+        .subject_kind = .person,
+        .stored_ms = 1000,
+    }, null);
+
+    var named = sealShipping(arena, gpa, io, &env, data_dir, config_dir, kept.secrets()).?;
+    defer named.deinit();
+    try testing.expectEqualStrings("https://named.example", named.where.url);
+    try testing.expectEqualStrings("acme", named.where.org);
+
+    // An org policy that ships to its issuer beats the configured address.
+    try chock_auth.platform.record(gpa, io, data_dir, .{
+        .platform_url = "https://issuer.example",
+        .org = "other",
+        .subject = "ross",
+        .subject_kind = .person,
+        .stored_ms = 2000,
+    }, null);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = chock_policy.org.file_name,
+        .data = ".{ .issuer = \"https://issuer.example/orgs/other\", " ++
+            ".sinks = .{ .{ .kind = .issuer, .path = \"\" } }, .rules = .{} }",
+    });
+
+    var issued = sealShipping(arena, gpa, io, &env, data_dir, config_dir, kept.secrets()).?;
+    defer issued.deinit();
+    try testing.expectEqualStrings("https://issuer.example", issued.where.url);
+    try testing.expectEqualStrings("other", issued.where.org);
 }
 
 test "a fold reads the chain in the same pass, and a log written honestly is intact" {
@@ -4329,7 +4551,7 @@ test "a refused card attempt writes no seal file at all, so the next run is a cl
         .level = .software,
         .card = .pin_too_long_for_card,
         .pin_bytes = 12,
-    });
+    }, null);
     try testing.expectEqual(Exit.faulted.code(), code);
 
     try testing.expectEqualStrings("", said.out());
@@ -4404,7 +4626,7 @@ test "a card seal names the card on the row, and the fallback line is not printe
         .level = .card,
         .card = .ready,
         .reader = "Recorded Reader 00 00",
-    });
+    }, null);
     try testing.expect(std.mem.indexOf(u8, said.out(), "level 2 of 3") != null);
     try testing.expect(std.mem.indexOf(u8, said.out(), "Recorded Reader 00 00") != null);
     try testing.expect(std.mem.indexOf(u8, said.out(), "software key") == null);
@@ -4487,7 +4709,7 @@ test "a signer that refuses part way through says why, and the run stops asking"
         .level = .card,
         .card = .ready,
         .reader = "Recorded Reader 00 00",
-    });
+    }, null);
     try testing.expectEqual(Exit.faulted.code(), code);
 
     const complained = said.err();
@@ -4748,7 +4970,7 @@ test "a log rewritten and sealed again with a second key does not verify as seal
         .signer = other.signer(),
         .level = .software,
         .card = .no_reader,
-    });
+    }, null);
     said.clear();
 
     const one = (try fold(arena, testing.io, dir, id)).?;

@@ -23,6 +23,7 @@ const vmm = @import("chock-vmm");
 const subagent = chock_core.subagent;
 
 const approval = @import("approval.zig");
+const audit_sink = @import("audit_sink.zig");
 const ast_engine = @import("ast_engine.zig");
 const clock = @import("clock.zig");
 const directory_help = @import("directory_help.zig");
@@ -101,7 +102,11 @@ const usage_text =
     \\                      an RFC 5424 message. Usually /dev/log on Linux and
     \\                      /var/run/syslog on Darwin. A syslog message is not a copy
     \\                      of the log: use --export-dir for one that verifies.
-    \\                      An org policy bundle can require a sink of either kind.
+    \\  --export-url <url>  Ship each line of the log to this platform as it is written,
+    \\                      with the token of the login this machine holds there. The
+    \\                      address must be https, and the platform keeps what it took,
+    \\                      so a session that stops is sent only what is missing.
+    \\                      An org policy bundle can require a sink of any of these kinds.
     \\                      These options add to what it requires and can remove
     \\                      none of it. A required sink that this machine cannot
     \\                      reach does not stop the session; it is said at the start
@@ -142,6 +147,7 @@ const Options = struct {
     output: Output = .human,
     export_dir: ?[]const u8 = null,
     export_syslog: ?[]const u8 = null,
+    export_url: ?[]const u8 = null,
     eval_record: ?[]const u8 = null,
     eval_replay: ?[]const u8 = null,
     parent_session: []const u8 = "",
@@ -910,6 +916,8 @@ const Started = struct {
     handovers: ?*chock_broker.handover.Endpoint,
     attempt: []const u8,
     audit_sinks: []const PlannedSink,
+    /// Where a url audit sink borrows a token from.
+    audit_login: ?SinkLogin,
     redact: chock_core.redact.Policy,
     redact_values: []const []const u8,
 };
@@ -2250,6 +2258,23 @@ fn start(
         };
     }
 
+    // The configuration names the sink for every session, and the flag names
+    // one for this session alone.
+    var with_sinks = options;
+    if (with_sinks.export_url == null) {
+        if (config.audit_sink) |url| {
+            audit_sink.checkUrl(url) catch |err| {
+                tty.print(
+                    .err,
+                    "chock run: the audit sink in the configuration {s}.\n",
+                    .{audit_sink.reasonFor(err)},
+                );
+                return error.Reported;
+            };
+            with_sinks.export_url = url;
+        }
+    }
+
     const started: Started = .{
         .exe_path = exe_path,
         .project_root = project_root,
@@ -2326,7 +2351,13 @@ fn start(
         .approvals = approvals,
         .handovers = handovers,
         .attempt = try arena.dupe(u8, &attempt),
-        .audit_sinks = try auditSinks(arena, io, options, org_bundle, id),
+        .audit_sinks = try auditSinks(arena, io, with_sinks, org_bundle, id),
+        .audit_login = .{
+            .gpa = gpa,
+            .data_dir = data_dir,
+            .secrets = driver.secrets(),
+            .env = env,
+        },
         .redact = redaction,
         .redact_values = try brokerRedaction(arena, redaction),
     };
@@ -2418,9 +2449,22 @@ fn brokerRedaction(
 }
 
 const PlannedSink = struct {
-    kind: chock_policy.org.RequiredSink.Kind,
+    kind: Kind,
+    /// The directory, the socket, or the address.
     path: []const u8,
     required: bool = false,
+
+    /// A url sink comes from a flag or the configuration. An issuer sink comes
+    /// from a bundle and carries the issuer that signed it.
+    const Kind = enum { directory, syslog, url, issuer };
+
+    fn kindOf(wanted: chock_policy.org.RequiredSink.Kind) Kind {
+        return switch (wanted) {
+            .directory => .directory,
+            .syslog => .syslog,
+            .issuer => .issuer,
+        };
+    }
 };
 
 fn auditSinks(
@@ -2434,10 +2478,11 @@ fn auditSinks(
 
     if (org_bundle) |bundle| for (bundle.sinks) |one| {
         try addPlannedSink(arena, &planned, .{
-            .kind = one.kind,
+            .kind = PlannedSink.kindOf(one.kind),
             .path = switch (one.kind) {
                 .directory => try dropPathIn(arena, io, one.path, session_id),
                 .syslog => one.path,
+                .issuer => bundle.issuer,
             },
             .required = true,
         });
@@ -2450,6 +2495,10 @@ fn auditSinks(
     if (options.export_syslog) |path| try addPlannedSink(arena, &planned, .{
         .kind = .syslog,
         .path = path,
+    });
+    if (options.export_url) |url| try addPlannedSink(arena, &planned, .{
+        .kind = .url,
+        .path = url,
     });
 
     return planned.toOwnedSlice(arena);
@@ -12827,7 +12876,7 @@ fn runSession(
 
     var sinks = Sinks{};
     defer sinks.close(io);
-    sinks.open(options, started.audit_sinks, started.session_id);
+    sinks.open(io, options, started.audit_sinks, started.session_id, started.audit_login);
 
     var exporter = Exporter{
         .gpa = gpa,
@@ -13184,15 +13233,38 @@ fn reportShipping(report: *const ShippingReport) void {
     }
 }
 
+/// What a url sink needs besides the address: the store the login sits in and
+/// the roots it verifies against.
+const SinkLogin = struct {
+    gpa: std.mem.Allocator,
+    data_dir: []const u8,
+    secrets: chock_auth.store.Secrets,
+    env: *const std.process.Environ.Map,
+};
+
 const Sinks = struct {
     drops: [max_sinks]chock_proto.ship.FileDrop = @splat(.{ .path = "" }),
     syslogs: [max_sinks]chock_proto.ship.Syslog = @splat(.{ .path = "" }),
+    platforms: [max_sinks]audit_sink.Platform = undefined,
+    logins: [max_sinks]audit_sink.LoginTokens = undefined,
+    renewals: [max_sinks]oauth.ZurlTransport = undefined,
+    https: [max_sinks]chock_proto.ship.Http = undefined,
     drop_count: usize = 0,
     syslog_count: usize = 0,
+    http_count: usize = 0,
+    /// Read once and kept, because a url sink borrows its org name from here.
+    index: ?chock_auth.platform.Logins = null,
     sending: [max_sinks]Exporter.Sending = undefined,
     count: usize = 0,
 
-    fn open(self: *Sinks, options: Options, planned: []const PlannedSink, session_id: []const u8) void {
+    fn open(
+        self: *Sinks,
+        io: std.Io,
+        options: Options,
+        planned: []const PlannedSink,
+        session_id: []const u8,
+        login: ?SinkLogin,
+    ) void {
         const continued = options.adopt or options.continue_newest or options.session != null;
         for (planned) |one| {
             if (self.count >= self.sending.len) return;
@@ -13211,6 +13283,18 @@ const Sinks = struct {
                     slot.path = one.path;
                     break :made slot.sink();
                 },
+                .url, .issuer => made: {
+                    if (self.http_count >= self.https.len) continue;
+                    const found = if (one.kind == .issuer)
+                        self.loginThatIssued(io, login, one.path)
+                    else
+                        self.loginOnPlatform(io, login, one.path);
+                    const where = found orelse {
+                        self.sayNoLogin(one);
+                        continue;
+                    };
+                    break :made self.openUrl(io, where, session_id, login.?) orelse continue;
+                },
             };
             self.sending[self.count] = .{
                 .name = one.path,
@@ -13219,6 +13303,79 @@ const Sinks = struct {
             };
             self.count += 1;
         }
+    }
+
+    fn loginOnPlatform(self: *Sinks, io: std.Io, login: ?SinkLogin, url: []const u8) ?audit_sink.Where {
+        const held = login orelse return null;
+        return audit_sink.whereOnPlatform(self.indexNow(io, held) orelse return null, url);
+    }
+
+    fn loginThatIssued(self: *Sinks, io: std.Io, login: ?SinkLogin, issuer: []const u8) ?audit_sink.Where {
+        const held = login orelse return null;
+        return audit_sink.whereForIssuer(self.indexNow(io, held) orelse return null, issuer);
+    }
+
+    fn indexNow(self: *Sinks, io: std.Io, held: SinkLogin) ?*const chock_auth.platform.Logins {
+        if (self.index == null) {
+            self.index = chock_auth.platform.read(held.gpa, io, held.data_dir, null) catch return null;
+        }
+        return &self.index.?;
+    }
+
+    fn sayNoLogin(self: *Sinks, one: PlannedSink) void {
+        _ = self;
+        switch (one.kind) {
+            .issuer => tty.print(
+                .warn,
+                "chock run: nothing is shipped to the platform that issued the org policy, " ++
+                    "because this machine holds no login for {s}. Log in again there and " ++
+                    "start again.\n",
+                .{one.path},
+            ),
+            else => tty.print(
+                .warn,
+                "chock run: nothing is shipped to {s}, because this machine holds no login " ++
+                    "there. Run `chock login {s}` and start again.\n",
+                .{ one.path, one.path },
+            ),
+        }
+    }
+
+    /// Null when the session name cannot stand in a path, which no name Chock
+    /// makes ever is.
+    fn openUrl(
+        self: *Sinks,
+        io: std.Io,
+        where: audit_sink.Where,
+        session_id: []const u8,
+        held: SinkLogin,
+    ) ?chock_proto.ship.Sink {
+        audit_sink.checkUrl(where.url) catch return null;
+        audit_sink.checkSession(session_id) catch return null;
+
+        const slot = self.http_count;
+        self.http_count += 1;
+        self.renewals[slot] = .init(io);
+        self.renewals[slot].ca = trust.fromEnv(held.env);
+        self.logins[slot] = .{
+            .gpa = held.gpa,
+            .secrets = held.secrets,
+            .data_dir = held.data_dir,
+            .transport = self.renewals[slot].transport(),
+            .org = where.org,
+        };
+        self.platforms[slot] = .{
+            .gpa = held.gpa,
+            .base = where.url,
+            .session = session_id,
+            .ca = trust.ownFromEnv(held.env),
+        };
+        self.https[slot] = .{
+            .gpa = held.gpa,
+            .transport = self.platforms[slot].transport(),
+            .tokens = self.logins[slot].source(),
+        };
+        return self.https[slot].sink();
     }
 
     fn slice(self: *Sinks) []Exporter.Sending {
@@ -13235,6 +13392,11 @@ const Sinks = struct {
     fn close(self: *Sinks, io: std.Io) void {
         for (self.syslogs[0..self.syslog_count]) |*one| one.close();
         for (self.drops[0..self.drop_count]) |*one| one.close(io);
+        for (self.https[0..self.http_count]) |*one| one.deinit();
+        for (self.platforms[0..self.http_count]) |*one| one.close();
+        for (self.logins[0..self.http_count]) |*one| one.close();
+        if (self.index) |*one| one.deinit();
+        self.index = null;
     }
 };
 
@@ -14407,6 +14569,7 @@ const value_options = [_][]const u8{
     "--max-turns",
     "--export-dir",
     "--export-syslog",
+    "--export-url",
     "--output",
     "--eval-record",
     "--eval-replay",
@@ -14515,6 +14678,12 @@ fn parseOptions(arena: std.mem.Allocator, args: []const []const u8) ParseError!O
             options.export_dir = value;
         } else if (std.mem.eql(u8, argument, "--export-syslog")) {
             options.export_syslog = value;
+        } else if (std.mem.eql(u8, argument, "--export-url")) {
+            audit_sink.checkUrl(value) catch |err| {
+                tty.print(.err, "chock run: --export-url {s}.\n", .{audit_sink.reasonFor(err)});
+                return error.BadArguments;
+            };
+            options.export_url = value;
         } else if (std.mem.eql(u8, argument, "--output")) {
             options.output = std.meta.stringToEnum(Output, value) orelse {
                 tty.print(.err, "chock run: --output takes human, json, or jsonl, and \"{s}\" is none of them.\n", .{value});
@@ -15489,6 +15658,7 @@ test "a budget slice narrows what chock.zon allows and can never widen it" {
 fn valueFor(name: []const u8) []const u8 {
     if (std.mem.eql(u8, name, "--max-turns")) return "3";
     if (std.mem.eql(u8, name, "--output")) return "json";
+    if (std.mem.eql(u8, name, "--export-url")) return "https://platform.example";
     if (std.mem.eql(u8, name, subagent.flag.max_cost)) return "1.25";
     if (std.mem.eql(u8, name, "--session")) return "01JQ" ++ @as([22]u8, @splat('A'));
     if (std.mem.eql(u8, name, "--policy-rule")) return "git.push=allow";
@@ -20880,7 +21050,7 @@ test "the two export options really build the two sinks, and neither builds none
         );
         var none = Sinks{};
         defer none.close(io);
-        none.open(.{}, &.{}, id);
+        none.open(io, .{}, &.{}, id, null);
         try testing.expectEqual(@as(usize, 0), none.count);
         try testing.expect(!none.anyRequired());
     }
@@ -20896,12 +21066,14 @@ test "the two export options really build the two sinks, and neither builds none
     var both = Sinks{};
     defer both.close(io);
     both.open(
+        io,
         .{},
         &.{
             .{ .kind = .directory, .path = drop_path },
             .{ .kind = .syslog, .path = "/dev/log" },
         },
         id,
+        null,
     );
     try testing.expectEqual(@as(usize, 2), both.count);
 
@@ -20920,7 +21092,7 @@ test "the two export options really build the two sinks, and neither builds none
     }) |carried_on| {
         var again = Sinks{};
         defer again.close(io);
-        again.open(carried_on, try auditSinks(arena, io, carried_on, null, id), id);
+        again.open(io, carried_on, try auditSinks(arena, io, carried_on, null, id), id, null);
         try testing.expectEqual(@as(usize, 1), again.count);
         try testing.expect(again.slice()[0].shipper.continued);
     }
@@ -20930,6 +21102,127 @@ test "the two export options really build the two sinks, and neither builds none
     both.close(io);
     try testing.expectEqualStrings(drop_path, report.entries[0].name);
     try testing.expectEqualStrings("/dev/log", report.entries[1].name);
+}
+
+test "an issuer sink ships with the login whose org the bundle names" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const data_dir = try chock_proto.log.absoluteDirPath(io, &buffer, tmp.dir);
+    const id = "01JQ" ++ @as([22]u8, @splat('A'));
+
+    try chock_auth.platform.record(gpa, io, data_dir, .{
+        .platform_url = "https://platform.example",
+        .org = "acme",
+        .subject = "ross",
+        .subject_kind = .person,
+        .stored_ms = 1000,
+    }, null);
+
+    const bundle = try chock_policy.org.parse(
+        gpa,
+        ".{ .issuer = \"https://platform.example/orgs/acme\", " ++
+            ".sinks = .{ .{ .kind = .issuer, .path = \"\" } }, .rules = .{} }",
+        null,
+    );
+    defer chock_policy.org.destroy(gpa, bundle);
+
+    const planned = try auditSinks(arena, io, .{}, bundle, id);
+    try testing.expectEqual(@as(usize, 1), planned.len);
+    try testing.expectEqual(PlannedSink.Kind.issuer, planned[0].kind);
+    try testing.expectEqualStrings("https://platform.example/orgs/acme", planned[0].path);
+    try testing.expect(planned[0].required);
+
+    var kept = KeptSecret{};
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    const login: SinkLogin = .{
+        .gpa = gpa,
+        .data_dir = data_dir,
+        .secrets = kept.secrets(),
+        .env = &env,
+    };
+
+    var sinks = Sinks{};
+    defer sinks.close(io);
+    sinks.open(io, .{}, planned, id, login);
+
+    try testing.expectEqual(@as(usize, 1), sinks.count);
+    try testing.expectEqual(@as(usize, 1), sinks.http_count);
+    try testing.expectEqualStrings("https://platform.example", sinks.platforms[0].base);
+    try testing.expectEqualStrings("acme", sinks.logins[0].org);
+    try testing.expectEqualStrings(id, sinks.platforms[0].session);
+}
+
+test "an export url must be https, and it is planned as a sink of its own kind" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var said: tty.Capture = undefined;
+    said.start(io, gpa);
+    defer said.stop(io);
+
+    try testing.expectError(
+        error.BadArguments,
+        parseOptions(arena, &.{ "--export-url", "http://platform.example" }),
+    );
+    try testing.expect(std.mem.indexOf(u8, said.err(), "not an https address") != null);
+    said.clear();
+
+    const id = "01JQ" ++ @as([22]u8, @splat('A'));
+    const options = try parseOptions(arena, &.{ "--export-url", "https://platform.example" });
+    const planned = try auditSinks(arena, io, options, null, id);
+    try testing.expectEqual(@as(usize, 1), planned.len);
+    try testing.expectEqual(PlannedSink.Kind.url, planned[0].kind);
+    try testing.expectEqualStrings("https://platform.example", planned[0].path);
+    try testing.expect(!planned[0].required);
+}
+
+test "a url sink is not opened when this machine holds no login on that platform" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const data_dir = try chock_proto.log.absoluteDirPath(io, &buffer, tmp.dir);
+    const id = "01JQ" ++ @as([22]u8, @splat('A'));
+
+    var kept = KeptSecret{};
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+
+    var said: tty.Capture = undefined;
+    said.start(io, gpa);
+    defer said.stop(io);
+
+    var sinks = Sinks{};
+    defer sinks.close(io);
+    sinks.open(
+        io,
+        .{},
+        &.{.{ .kind = .url, .path = "https://platform.example" }},
+        id,
+        .{
+            .gpa = gpa,
+            .data_dir = data_dir,
+            .secrets = kept.secrets(),
+            .env = &env,
+        },
+    );
+
+    try testing.expectEqual(@as(usize, 0), sinks.count);
+    try testing.expect(std.mem.indexOf(u8, said.err(), "holds no login") != null);
+    try testing.expect(std.mem.indexOf(u8, said.err(), "chock login https://platform.example") != null);
 }
 
 test "a project cannot drop a sink its installation required, and can add one of its own" {
@@ -20986,7 +21279,7 @@ test "a project cannot drop a sink its installation required, and can add one of
 
     var sinks = Sinks{};
     defer sinks.close(io);
-    sinks.open(.{}, both, id);
+    sinks.open(io, .{}, both, id, null);
     try testing.expectEqual(@as(usize, 3), sinks.count);
     try testing.expect(sinks.anyRequired());
     try testing.expectEqual(@as(usize, 2), sinks.drop_count);
@@ -21020,25 +21313,25 @@ test "an installation with no bundle plans exactly the sinks the command line na
         id,
     );
     try testing.expectEqual(@as(usize, 2), planned.len);
-    try testing.expectEqual(chock_policy.org.RequiredSink.Kind.directory, planned[0].kind);
+    try testing.expectEqual(PlannedSink.Kind.directory, planned[0].kind);
     try testing.expectEqualStrings(
         try std.fmt.allocPrint(arena, "{s}/{s}.jsonl", .{ wanted, id }),
         planned[0].path,
     );
-    try testing.expectEqual(chock_policy.org.RequiredSink.Kind.syslog, planned[1].kind);
+    try testing.expectEqual(PlannedSink.Kind.syslog, planned[1].kind);
     try testing.expectEqualStrings("/dev/log", planned[1].path);
     try testing.expect(!planned[0].required);
     try testing.expect(!planned[1].required);
 
     var sinks = Sinks{};
     defer sinks.close(io);
-    sinks.open(.{}, planned, id);
+    sinks.open(io, .{}, planned, id, null);
     try testing.expect(!sinks.anyRequired());
 
     const older = try chock_policy.org.parse(arena, ".{ .subject = \"ross\", .rules = .{} }", null);
     var under_older = Sinks{};
     defer under_older.close(io);
-    under_older.open(.{}, try auditSinks(arena, io, .{}, older, id), id);
+    under_older.open(io, .{}, try auditSinks(arena, io, .{}, older, id), id, null);
     try testing.expectEqual(@as(usize, 0), under_older.count);
     try testing.expect(!under_older.anyRequired());
 

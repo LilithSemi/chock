@@ -42,6 +42,12 @@ A bundle can also require an audit sink. A session whose required sink still
 held none of the tail of the log at the end exits `9`, which is a status rather
 than a refusal to run. The exit codes are in [running.md](../running.md).
 
+A sink is a `directory`, a `syslog` socket, or the `issuer`, which is the
+platform the bundle itself came from. An `issuer` sink names no path, because a
+bundle carries no address and no secret: the address and the token come from
+the login this machine already holds with that organisation. A bundle naming a
+kind this build does not know is refused whole rather than read without it.
+
 ## The ceilings that are fields and not rules
 
 Some things a project sets are numbers rather than decisions, and a rule cannot

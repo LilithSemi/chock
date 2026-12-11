@@ -496,6 +496,13 @@ pub const Access = struct {
 
 pub const AccessError = oauth.TokenError || platform.Error || error{ NoLogin, UrlNotSafe };
 
+pub const Renewal = enum {
+    /// Only when the stored token is near its end, which is the ordinary path.
+    when_near_the_end,
+    /// Whatever the stored token says, because the far end refused it.
+    now,
+};
+
 /// The access token of one login, renewed first when it is near its end.
 ///
 /// The lock is held from the read to the write, because the platform revokes
@@ -511,6 +518,7 @@ pub fn access(
     transport: oauth.Transport,
     org: []const u8,
     now_s: i64,
+    when: Renewal,
     error_code: ?*oauth.ErrorCode,
     diag: ?*?chock_auth.store.Diagnostic,
 ) AccessError!Access {
@@ -520,7 +528,7 @@ pub fn access(
     var loaded = try platform.load(gpa, io, secrets, org, diag) orelse return error.NoLogin;
     defer loaded.deinit();
     const held = loaded.value();
-    if (!held.needsRenewal(now_s)) return Access.copy(gpa, held);
+    if (when == .when_near_the_end and !held.needsRenewal(now_s)) return Access.copy(gpa, held);
 
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
@@ -774,6 +782,7 @@ test "an access token with time left is given back and nothing is sent" {
         fake.transport(),
         aCredential().org,
         5_000,
+        .when_near_the_end,
         null,
         null,
     );
@@ -782,6 +791,40 @@ test "an access token with time left is given back and nothing is sent" {
     try testing.expectEqual(@as(usize, 0), fake.sent.items.len);
 }
 
+test "a renewal asked for now goes out although the stored token has time left" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const data_dir = try dirOf(&buffer, tmp.dir);
+
+    var fake_secrets = MemorySecrets{};
+    defer fake_secrets.deinit(testing.allocator);
+    try platform.save(testing.allocator, testing.io, fake_secrets.secrets(), data_dir, aCredential(), null);
+
+    var fake = oauth.testing.FakeTransport.init(testing.allocator, &.{.{
+        .body =
+        \\{"access_token":"chock_at_three","refresh_token":"chock_rt_three","token_type":"Bearer","expires_in":3600}
+        ,
+    }});
+    defer fake.deinit();
+
+    // The same time the test above proves sends nothing.
+    var held = try access(
+        testing.allocator,
+        testing.io,
+        fake_secrets.secrets(),
+        data_dir,
+        fake.transport(),
+        aCredential().org,
+        5_000,
+        .now,
+        null,
+        null,
+    );
+    defer held.deinit();
+    try testing.expectEqualStrings("chock_at_three", held.token);
+    try testing.expectEqual(@as(usize, 1), fake.sent.items.len);
+}
 test "a renewal stores the new pair before it gives the token back" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -807,6 +850,7 @@ test "a renewal stores the new pair before it gives the token back" {
         fake.transport(),
         aCredential().org,
         10_000,
+        .when_near_the_end,
         null,
         null,
     );
@@ -853,6 +897,7 @@ test "a refusal leaves the stored pair as it was" {
         fake.transport(),
         aCredential().org,
         10_000,
+        .when_near_the_end,
         &code,
         null,
     ));
@@ -882,6 +927,7 @@ test "an org with no login reports that, and not an empty token" {
         fake.transport(),
         aCredential().org,
         10_000,
+        .when_near_the_end,
         null,
         null,
     ));
