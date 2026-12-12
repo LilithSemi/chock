@@ -858,15 +858,14 @@ test "a sandbox that was asked to record no path records none and still counts" 
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
 }
 
-test "a program that kills the reader watching it breaks its own opens" {
-    // A filter whose listener nobody holds answers every held call ENOSYS.
+test "a program cannot kill the reader watching it" {
     var scratch = try scratchRoot();
     defer scratch.cleanup();
     const term = try runProbeWithRoot("spawn-path-audit-killed", scratch.path());
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
 }
 
-test "a program that stops its reader cannot hold teardown" {
+test "a program cannot stop the reader watching it" {
     // The outer probe has a three second alarm, so a missing reap fails and never hangs.
     var scratch = try scratchRoot();
     defer scratch.cleanup();

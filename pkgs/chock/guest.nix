@@ -1,6 +1,6 @@
 # The kernel and the initrd a microVM guest boots, as two derivations.
 #
-# A 6.1 LTS kernel, an uncompressed initrd from `makeInitrdNG`, and a static
+# A 7.2 kernel, an uncompressed initrd from `makeInitrdNG`, and a static
 # busybox for the init to be written in. Uncompressed because the guest unpacks
 # it before anything else runs, and the time that costs is paid on every boot.
 #
@@ -16,10 +16,10 @@
 let
   busybox = guestPkgs.pkgsStatic.busybox;
 
-  # 6.1 LTS, the same choice and the same reason as the example this follows:
-  # a long term kernel avoids the issues a current one brings, and nothing here
-  # needs a recent feature.
-  kernel = guestPkgs.linuxKernel.kernels.linux_6_1;
+  # Above the Landlock ABI 6 that palisade requires. ABI 6 arrived in 6.12, and
+  # a guest below it refuses every tool call. 7.2 is not a long term kernel, so
+  # this moves again when 7.2 reaches its end of life.
+  kernel = guestPkgs.linuxKernel.kernels.linux_7_2;
 
   # **The console's name is the architecture's, and an unknown one is refused.** A
   # kernel told to print to a port it has not got prints nowhere. `src/vmm.zig`

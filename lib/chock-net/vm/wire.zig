@@ -198,6 +198,10 @@ const host_only = [_][]const u8{
     "hide_helpers",
     // The exec context is defined by the host's SELinux policy.
     "selinux_context",
+    // The sandbox inside a guest answers to the guest's kernel, so the host's
+    // floor and its scope would be the wrong numbers to send.
+    "min_landlock_abi",
+    "landlock_scope",
 };
 
 pub fn requestFor(

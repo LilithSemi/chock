@@ -49,7 +49,7 @@ step that adds the independence.
 ## The guest image
 
 `pkgs/chock/guest.nix` builds two derivations, `guest-kernel` and
-`guest-initrd`: a 6.1 LTS kernel and an uncompressed initrd from
+`guest-initrd`: a 7.2 kernel and an uncompressed initrd from
 `makeInitrdNG`.
 
 `CONFIG_VIRTIO_FS`, `CONFIG_VSOCKETS` and `CONFIG_VIRTIO_VSOCKETS` are modules

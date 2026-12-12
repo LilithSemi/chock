@@ -2916,44 +2916,22 @@ fn runOperation(init: std.process.Init.Minimal) !u8 {
         if (linux.errno(before) != .SUCCESS) return 5;
         _ = linux.close(@intCast(before));
 
-        // A supervisor that kept its own copy of the descriptor would leave the next open held forever.
-        const on_alarm = std.posix.Sigaction{
-            .handler = .{ .handler = endOnAlarm },
-            .mask = std.posix.sigemptyset(),
-            .flags = 0,
-        };
-        if (linux.errno(linux.sigaction(.ALRM, &on_alarm, null)) != .SUCCESS) return 10;
+        // The reader runs outside the program's Landlock domain, so the signal
+        // scope refuses the kill and the reader keeps serving.
+        if (linux.errno(linux.kill(reader_pid_in_namespace, std.posix.SIG.KILL)) != .PERM) return 6;
 
-        const alarm: linux.itimerspec = .{
-            .it_interval = .{ .sec = 0, .nsec = 0 },
-            .it_value = .{ .sec = 10, .nsec = 0 },
-        };
-        if (linux.errno(linux.setitimer(@backingInt(linux.ITIMER.REAL), &alarm, null)) != .SUCCESS)
-            return 9;
-
-        if (linux.errno(linux.kill(reader_pid_in_namespace, std.posix.SIG.KILL)) != .SUCCESS) return 6;
-
-        var tries: usize = 0;
-        while (tries < 1000) : (tries += 1) {
-            const after = linux.openat(linux.AT.FDCWD, "/probe", .{ .ACCMODE = .RDONLY }, 0);
-            switch (linux.errno(after)) {
-                .SUCCESS => {
-                    _ = linux.close(@intCast(after));
-                    var pause: linux.timespec = .{ .sec = 0, .nsec = 1_000_000 };
-                    _ = linux.nanosleep(&pause, null);
-                },
-                .NOSYS => return 0,
-                else => return 7,
-            }
-        }
-        return 8;
+        const after = linux.openat(linux.AT.FDCWD, "/probe", .{ .ACCMODE = .RDONLY }, 0);
+        if (linux.errno(after) != .SUCCESS) return 7;
+        _ = linux.close(@intCast(after));
+        return 0;
     }
     if (std.mem.eql(u8, args[1], "spawned-stop-the-reader")) {
         // This trapped call cannot finish before R exists and serves it.
         const before = linux.openat(linux.AT.FDCWD, "/probe", .{ .ACCMODE = .RDONLY }, 0);
         if (linux.errno(before) != .SUCCESS) return 5;
         _ = linux.close(@intCast(before));
-        if (linux.errno(linux.kill(reader_pid_in_namespace, .STOP)) != .SUCCESS) return 6;
+        // Refused the same way, so the reader cannot be held and teardown never waits.
+        if (linux.errno(linux.kill(reader_pid_in_namespace, .STOP)) != .PERM) return 6;
         return 0;
     }
     if (std.mem.eql(u8, args[1], "spawned-leave-daemon")) {
@@ -4725,10 +4703,9 @@ fn runOperation(init: std.process.Init.Minimal) !u8 {
             .exited => |code| if (code != 0) return 4,
             else => return 4,
         }
-        // The reader reached its loop, so it was killed and never absent.
+        // The reader survived the refused kill, so it reported and none is missing.
         if (audit.paths.readers_absent != 0) return 5;
-        // A reader that was killed wrote no report, and the session counts it.
-        if (audit.paths.readers_unreported != 1) return 6;
+        if (audit.paths.readers_unreported != 0) return 6;
         return 0;
     }
     if (std.mem.eql(u8, args[1], "spawn-path-audit-stopped")) {

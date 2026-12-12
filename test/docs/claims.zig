@@ -1810,3 +1810,25 @@ test "the microVM page's memory encryption claims are the ones the code makes" {
 
     try testing.expectEqualStrings("", wrong.items);
 }
+
+test "the microVM page names the kernel the guest derivation builds" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const docs = try loadDocs(arena, testing.io);
+    const microvm = try docText(docs, "docs/security/microvm.md");
+
+    var root = try std.Io.Dir.openDirAbsolute(testing.io, repo_root, .{});
+    defer root.close(testing.io);
+    const guest = try root.readFileAlloc(testing.io, "pkgs/chock/guest.nix", arena, .limited(max_doc_bytes));
+
+    const attr = try textBetween(guest, "linuxKernel.kernels.linux_", ";");
+    const named = try arena.dupe(u8, attr);
+    for (named) |*one| {
+        if (one.* == '_') one.* = '.';
+    }
+    const said = try std.fmt.allocPrint(arena, "{s} kernel", .{named});
+
+    try testing.expect(std.mem.indexOf(u8, microvm, said) != null);
+    try testing.expect(std.mem.indexOf(u8, guest, said) != null);
+}
