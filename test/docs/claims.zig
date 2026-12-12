@@ -1811,6 +1811,20 @@ test "the microVM page's memory encryption claims are the ones the code makes" {
     try testing.expectEqualStrings("", wrong.items);
 }
 
+test "the sandbox page names the Landlock floor the sandbox applies" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const docs = try loadDocs(arena, testing.io);
+    const sandbox = try docText(docs, "docs/security/sandbox.md");
+
+    const field = std.meta.fieldInfo(palisade.Sandbox.Config, .min_landlock_abi);
+    const floor = @as(*const i32, @ptrCast(@alignCast(field.attrs.default_value_ptr.?))).*;
+    const said = try std.fmt.allocPrint(arena, "ABI {d}", .{floor});
+
+    try testing.expect(std.mem.indexOf(u8, sandbox, said) != null);
+}
+
 test "the microVM page names the kernel the guest derivation builds" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();

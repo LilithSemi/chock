@@ -209,6 +209,25 @@ pub const driver_gives_nothing =
 
 pub const layer_not_measured = "this build's sandbox driver was never asked about it";
 
+/// The lowest Landlock ABI palisade accepts, read from its own default so the
+/// two cannot drift apart.
+const landlock_floor: i32 = floor: {
+    const field = std.meta.fieldInfo(palisade.Sandbox.Config, .min_landlock_abi);
+    break :floor @as(*const i32, @ptrCast(@alignCast(field.attrs.default_value_ptr.?))).*;
+};
+
+pub const landlock_too_low = std.fmt.comptimePrint(
+    "the kernel has Landlock below ABI {d}, which a tool call needs",
+    .{landlock_floor},
+);
+
+/// An ABI under the floor is absent and not ok. `Sandbox.spawn` refuses it, so a
+/// row that says the layer is there sends a person to look at the wrong one.
+fn landlockFor(abi: i32) Probe {
+    if (abi < landlock_floor) return .{ .absent = landlock_too_low };
+    return .ok;
+}
+
 pub const Row = struct {
     name: []const u8,
     state: ui.Layer.State,
@@ -361,8 +380,12 @@ pub fn rowsFor(arena: std.mem.Allocator, m: Measured) std.mem.Allocator.Error![]
                     m.landlock.why(),
                 }),
             .why = "the paths a tool call may open are named by the kernel itself",
-            .fix = if (m.landlock == .ok) "" else "Landlock needs kernel 5.13 or later and lsm=landlock on the kernel command line. " ++
-                "Sandbox.spawn refuses without it rather than run with one layer missing.",
+            .fix = if (m.landlock == .ok) "" else std.fmt.comptimePrint(
+                "Landlock needs ABI {d}, which is kernel 6.12 or later, and lsm=landlock on" ++
+                    " the kernel command line. Sandbox.spawn refuses a lower one rather than" ++
+                    " run with one layer missing.",
+                .{landlock_floor},
+            ),
             .blocks = true,
         });
 
@@ -2215,7 +2238,7 @@ fn measureLayers(
     m: *Measured,
 ) void {
     if (palisade.linux.landlock.probeAbi()) |abi| {
-        m.landlock = .ok;
+        m.landlock = landlockFor(abi);
         m.landlock_abi = abi;
     } else |err| {
         m.landlock = switch (err) {
@@ -4451,4 +4474,12 @@ test "device passthrough is a fact this build's driver can act on, and a build w
     off.device_passthrough = false;
     const rows_off = try rowsFor(arena, off);
     try testing.expectEqual(@as(?Row, null), rowNamed(rows_off, "device passthrough"));
+}
+
+test "a Landlock ABI below palisade's floor is absent and not ok" {
+    try testing.expectEqual(.ok, std.meta.activeTag(landlockFor(landlock_floor)));
+    try testing.expectEqualStrings(
+        landlock_too_low,
+        landlockFor(landlock_floor - 1).absent,
+    );
 }
