@@ -178,6 +178,9 @@ const Daemon = struct {
     exe_path: []const u8,
     environ: std.process.Environ = .empty,
     env: *const std.process.Environ.Map,
+    /// Null reads `secret://` out of the environment, which is what the command
+    /// line daemon does. See `SecretResolver`.
+    secret_resolver: ?SecretResolver = null,
     owner_uid: std.posix.uid_t = 0,
     socket_group_gid: ?std.posix.gid_t = null,
     mutex: std.Io.Mutex = .init,
@@ -3576,7 +3579,11 @@ fn handleAuthPrompt(daemon: *Daemon, arena: std.mem.Allocator, writer: *std.Io.W
         telemetry.event("chock.session.turn.queued", .info, &attributes);
         return;
     }
-    const provider = resolveDaemonProvider(daemon, arena, writer, database, &principal.id) orelse return;
+    var wipe = false;
+    const provider = resolveDaemonProvider(daemon, arena, writer, database, &principal.id, &wipe) orelse return;
+    // `beginSession` takes its own copy of the token, and frees that one zeroed,
+    // so the copy a resolver wrote is wiped here rather than left for the arena.
+    defer if (wipe) std.crypto.secureZero(u8, @constCast(provider.token));
     const id = checkedSession(writer, one.project, one.session) orelse return;
     beginSession(daemon, writer, one.project, id, .{ .auth_say = .{
         .message = message,
@@ -3800,12 +3807,105 @@ fn providerCredentialEnvironmentName(arena: std.mem.Allocator, credential_ref: [
     return variable;
 }
 
+/// How a `secret://` reference becomes a value. A program that composes the
+/// daemon gives one of these, so the value never has to sit in that process's
+/// environment. `resolve` writes into `out` and answers how many bytes it wrote.
+pub const SecretResolver = struct {
+    ctx: *anyopaque,
+    resolve: *const fn (ctx: *anyopaque, uuid: []const u8, out: []u8) anyerror!usize,
+};
+
+/// The most a provider credential may be, which is what this held it to before
+/// a resolver could answer one.
+const max_credential_bytes = 16 * 1024;
+
+/// A credential, and whether the memory under it is ours. A resolver writes into
+/// memory of ours, which is wiped once the turn holds its own copy. An `env://`
+/// value is a slice of the process environment, and wiping that would take the
+/// variable away from every later read.
+const Credential = struct {
+    value: []const u8,
+    ours: bool,
+};
+
+/// The value behind a credential reference. `env://` always reads the daemon's
+/// environment. `secret://` asks the resolver when a caller gave one, and reads
+/// the environment the same way when none was given.
+fn credentialValue(
+    daemon: *Daemon,
+    arena: std.mem.Allocator,
+    credential_ref: []const u8,
+) !?Credential {
+    if (daemon.secret_resolver) |held| {
+        if (std.mem.startsWith(u8, credential_ref, "secret://") and
+            daemon_state.isUuid(credential_ref[9..]))
+        {
+            const out = try arena.alloc(u8, max_credential_bytes);
+            errdefer std.crypto.secureZero(u8, out);
+            const wrote = held.resolve(held.ctx, credential_ref[9..], out) catch {
+                std.crypto.secureZero(u8, out);
+                return null;
+            };
+            if (wrote == 0 or wrote > out.len) {
+                std.crypto.secureZero(u8, out);
+                return null;
+            }
+            return .{ .value = out[0..wrote], .ours = true };
+        }
+    }
+    const variable = try providerCredentialEnvironmentName(arena, credential_ref) orelse return null;
+    const value = daemon.env.get(variable) orelse return null;
+    return .{ .value = value, .ours = false };
+}
+
+test "a resolver answers a secret reference, and an env reference still reads the environment" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    try env.put("OPENAI_KEY", "from-the-environment");
+
+    var daemon = Daemon{ .gpa = gpa, .io = std.testing.io, .exe_path = "/nowhere/chock", .env = &env };
+
+    const from_env = (try credentialValue(&daemon, arena, "env://OPENAI_KEY")).?;
+    try testing.expectEqualStrings("from-the-environment", from_env.value);
+    try testing.expect(!from_env.ours);
+
+    const uuid = "00000000-0000-4000-8000-000000000123";
+    // No resolver, so a secret reference still reads the environment.
+    try testing.expect((try credentialValue(&daemon, arena, "secret://" ++ uuid)) == null);
+
+    const Fake = struct {
+        fn resolve(_: *anyopaque, asked: []const u8, out: []u8) anyerror!usize {
+            @memcpy(out[0..asked.len], asked);
+            return asked.len;
+        }
+    };
+    var anchor: u8 = 0;
+    daemon.secret_resolver = .{ .ctx = &anchor, .resolve = Fake.resolve };
+
+    const answered = (try credentialValue(&daemon, arena, "secret://" ++ uuid)).?;
+    try testing.expectEqualStrings(uuid, answered.value);
+    try testing.expect(answered.ours);
+
+    // An `env://` reference never reaches the resolver.
+    const still_env = (try credentialValue(&daemon, arena, "env://OPENAI_KEY")).?;
+    try testing.expectEqualStrings("from-the-environment", still_env.value);
+    try testing.expect(!still_env.ours);
+}
+
 fn resolveDaemonProvider(
     daemon: *Daemon,
     arena: std.mem.Allocator,
     writer: *std.Io.Writer,
     database: *daemon_state.Database,
     identity_id: []const u8,
+    /// Set when the token is memory of ours, which the caller wipes once the
+    /// turn has its own copy.
+    wipe: *bool,
 ) ?run_cmd.DaemonProvider {
     const record = database.defaultLlmProvider(arena, identity_id) catch {
         fail(writer, "the provider ACL could not be checked");
@@ -3839,17 +3939,15 @@ fn resolveDaemonProvider(
         fail(writer, "provider endpoints must use HTTPS except for loopback development");
         return null;
     }
-    const variable = providerCredentialEnvironmentName(arena, credential_ref) catch {
+    const credential = credentialValue(daemon, arena, credential_ref) catch {
         fail(writer, "the provider credential reference could not be resolved");
         return null;
     } orelse {
-        fail(writer, "the selected provider credential reference is not supported");
-        return null;
-    };
-    const token = daemon.env.get(variable) orelse {
         fail(writer, "the selected provider's credential is not injected into the daemon environment");
         return null;
     };
+    wipe.* = credential.ours;
+    const token = credential.value;
     if (token.len == 0 or token.len > 16 * 1024) {
         fail(writer, "the selected provider credential is empty or too large");
         return null;
