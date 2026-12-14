@@ -5,12 +5,12 @@
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
         .vulcan = .{
-            .url = "git+https://git.lilithsemi.com/LilithSemi/vulcan#7a60777bb2d90634da2ae665766371376d9d49ec",
-            .hash = "vulcan-0.0.0-d6EfZFBzxACTD8hewzXG1xRLTYG9G1oa7-4DPIMJdYBV",
+            .url = "git+https://git.lilithsemi.com/LilithSemi/vulcan#e39393f2be56083499302758c751102890218fec",
+            .hash = "vulcan-0.0.0-d6EfZAIJ4wBPtQjbOjtDIVJoMgW9JBanUdnTXQvDXIXc",
         },
         .phantom = .{
-            .url = "git+https://git.lilithsemi.com/PhantomUI/phantom#404b4ca4187638e421eb152ae9a245e39e036c13",
-            .hash = "phantom-0.1.0-HsUDTN8kTwBZfOQBsbKN7v8Ejr-JyaTWTHmZdB8seiVO",
+            .url = "git+https://git.lilithsemi.com/PhantomUI/phantom#d9bc5ccf1036a73489293de9f0859eac2c50096c",
+            .hash = "phantom-0.1.0-HsUDTHnPTwD6TYYeBDNmPaIXdoyLmG1ENXh3xjvcouqu",
         },
         .udev = .{
             .url = "git+https://git.lilithsemi.com/LilithSemi/udev.zig#5b76bbccde9ef7bcb9b6447c0f2454f2ade51733",
@@ -65,12 +65,9 @@
             .hash = "quarry-0.1.0-3wpLtOrVHADkPRglQZ-428EnvfagN-CAiOoMEgvGd5on",
         },
         .opentelemetry = .{
-            .url = "git+https://github.com/open-telemetry/opentelemetry-zig#d5ca5933a19f6ca8d4218316a44e9b7e861db51e",
-            .hash = "opentelemetry-0.0.1-U_uKJ0NrKQAzcNAV-XWBFwY78-dEy3qMpMnM82y41Pt_",
+            .url = "git+https://github.com/open-telemetry/opentelemetry-zig#49fc67b8a26dff2e4d142845bc3a6bf9372d7d07",
+            .hash = "opentelemetry-0.0.1-U_uKJ5VSLABAPG573jNP3dRJOjFLEcwlxH9DWUoXAcxh",
         },
-        // OpenTelemetry marks these as lazy because its bindings are committed.
-        // They are still part of our offline build closure: Zig resolves them
-        // when the SDK module is imported, and Nix builds cannot fetch from GitHub.
         .opentelemetry_proto = .{
             .url = "git+https://github.com/open-telemetry/opentelemetry-proto?ref=v1.11.0#790608c4d51e6ffc12210b541e8514cbed9e91a4",
             .hash = "N-V-__8AAIOkBQAVntdoElRMXVcOsnc-qJUZDDT8auh8Z3aj",
