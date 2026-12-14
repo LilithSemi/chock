@@ -1672,10 +1672,10 @@ fn objectPath(gpa: std.mem.Allocator, store: []const u8, id: []const u8) std.mem
     });
 }
 
-/// Streams the scratch object from one descriptor, opened without following a link, into an
-/// unnamed file of the project store. The bytes in that file are then inflated and hashed, and
-/// the file takes the object's name only if the hash is that name. An object the project holds
-/// already stays as it is.
+/// Streams the scratch object from one descriptor, opened without following a link, into a
+/// partial file beside its place in the project store. The bytes in that file are then inflated
+/// and hashed, and the file takes the object's name only if the hash is that name. An object the
+/// project holds already stays as it is.
 fn copyVerifiedObject(
     io: std.Io,
     source: []const u8,
@@ -1694,24 +1694,41 @@ fn copyVerifiedObject(
     const opened = try file.stat(io);
     if (opened.kind != .file) return error.ObjectNotAFile;
 
-    var atomic = try std.Io.Dir.cwd().createFileAtomic(io, target, .{
-        .make_path = true,
+    const store = std.Io.Dir.cwd();
+    if (std.fs.path.dirname(target)) |parent| try store.createDirPath(io, parent);
+
+    // A named file and not `createFileAtomic`: the unnamed file that one makes is readable only
+    // where `O_TMPFILE` is, so reading the bytes back to check them answers `NotOpenForReading`
+    // on Darwin.
+    var pick: u64 = undefined;
+    io.random(std.mem.asBytes(&pick));
+    var name_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const partial = std.fmt.bufPrint(&name_buffer, "{s}.{x}.part", .{ target, pick }) catch
+        return error.ObjectCopyFailed;
+
+    var landing = try store.createFile(io, partial, .{
+        .read = true,
+        .exclusive = true,
         .permissions = .fromMode(0o444),
     });
-    defer atomic.deinit(io);
+    defer {
+        landing.close(io);
+        store.deleteFile(io, partial) catch {};
+    }
 
     var read_buffer: [4096]u8 = undefined;
     var write_buffer: [4096]u8 = undefined;
     var from = file.reader(io, &read_buffer);
-    var to = atomic.file.writer(io, &write_buffer);
+    var to = landing.writer(io, &write_buffer);
     _ = from.interface.streamRemaining(&to.interface) catch return error.ObjectCopyFailed;
     to.interface.flush() catch return error.ObjectCopyFailed;
 
     var check_buffer: [4096]u8 = undefined;
-    var written = atomic.file.reader(io, &check_buffer);
+    var written = landing.reader(io, &check_buffer);
     try checkObjectStream(&written.interface, id);
 
-    atomic.link(io) catch |err| switch (err) {
+    // A link and not a rename, so an object the project already holds is kept rather than replaced.
+    store.hardLink(partial, store, target, io, .{}) catch |err| switch (err) {
         error.PathAlreadyExists => {},
         else => |e| return e,
     };
