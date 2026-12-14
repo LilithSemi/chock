@@ -503,7 +503,7 @@ pub fn main(
             .formatEscaped,
         )}) catch return Exit.faulted.code());
     const now_ms = std.Io.Timestamp.now(io, .real).toMilliseconds();
-    daemon.database = daemon_state.Database.open(gpa, io, database_url, &env, now_ms) catch |err| {
+    daemon.database = daemon_state.Database.open(gpa, io, database_url, &env, now_ms, .{}) catch |err| {
         tty.print(.err, "chock daemon: database {s} could not be opened: {t}\n", .{
             withoutPassword(database_url),
             err,

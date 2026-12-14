@@ -648,19 +648,30 @@ pub const Database = struct {
             .available;
     }
 
+    /// How the pool behind a database is sized and waited on. The values are the
+    /// ones `chock daemon` used before they could be given, so a caller that
+    /// passes `.{}` gets what the command line has always had.
+    pub const OpenOptions = struct {
+        pool_min: usize = 1,
+        pool_max: usize = 10,
+        idle_timeout_ms: u64 = 5 * std.time.ms_per_min,
+        acquire_timeout_ms: u64 = 5 * std.time.ms_per_s,
+    };
+
     pub fn open(
         gpa: std.mem.Allocator,
         io: std.Io,
         url: []const u8,
         environ: *const std.process.Environ.Map,
         now_ms: i64,
+        options: OpenOptions,
     ) (quarry.Error || error{UnsupportedDatabaseScheme})!Database {
         const parameter_types = databaseParameterTypes(url) orelse return error.UnsupportedDatabaseScheme;
         const pool = try quarry.Pool.init(gpa, io, url, .{ .environ = environ }, .{
-            .min = 1,
-            .max = 10,
-            .idle_timeout_ms = 5 * std.time.ms_per_min,
-            .acquire_timeout_ms = 5 * std.time.ms_per_s,
+            .min = options.pool_min,
+            .max = options.pool_max,
+            .idle_timeout_ms = options.idle_timeout_ms,
+            .acquire_timeout_ms = options.acquire_timeout_ms,
         });
         errdefer pool.deinit();
         const connection = try pool.acquire();
@@ -4965,7 +4976,7 @@ test "verified identity resolution uses UUIDs and preserves local roles" {
     defer server.deinit();
     var environ = std.process.Environ.Map.init(gpa);
     defer environ.deinit();
-    var database = try Database.open(gpa, std.testing.io, server.url, &environ, 1);
+    var database = try Database.open(gpa, std.testing.io, server.url, &environ, 1, .{});
     defer database.close();
     const pool = database.pool;
 
@@ -5790,7 +5801,7 @@ test "first local administrator uses Argon2id and setup is one-time" {
     defer server.deinit();
     var environ = std.process.Environ.Map.init(gpa);
     defer environ.deinit();
-    var database = try Database.open(gpa, std.testing.io, server.url, &environ, 1);
+    var database = try Database.open(gpa, std.testing.io, server.url, &environ, 1, .{});
     defer database.close();
 
     const created = try database.createInitialLocalAdmin(
@@ -5987,7 +5998,7 @@ test "instance access export includes shared ACL state without invitation bearer
     defer server.deinit();
     var environ = std.process.Environ.Map.init(std.testing.allocator);
     defer environ.deinit();
-    var database = try Database.open(std.testing.allocator, std.testing.io, server.url, &environ, 1);
+    var database = try Database.open(std.testing.allocator, std.testing.io, server.url, &environ, 1, .{});
     defer database.close();
 
     const admin = try database.resolveIdentity(std.testing.allocator, std.testing.io, "https://id.example", .{
@@ -6034,7 +6045,7 @@ test "Database owns a ready connection" {
     defer server.deinit();
     var env = std.process.Environ.Map.init(std.testing.allocator);
     defer env.deinit();
-    var database = try Database.open(std.testing.allocator, std.testing.io, server.url, &env, 42);
+    var database = try Database.open(std.testing.allocator, std.testing.io, server.url, &env, 42, .{});
     defer database.close();
     try database.ping();
 }
@@ -6051,7 +6062,7 @@ test "PostgreSQL persists identities teams shared sessions and revocation" {
     var environ = std.process.Environ.Map.init(gpa);
     defer environ.deinit();
     const database_url = server.url;
-    var database = try Database.open(gpa, std.testing.io, database_url, &environ, 1);
+    var database = try Database.open(gpa, std.testing.io, database_url, &environ, 1, .{});
     defer database.close();
     const now_ms = std.Io.Timestamp.now(std.testing.io, .real).toMilliseconds();
     const issuer = try std.fmt.allocPrint(gpa, "https://id.example/postgres-test-{d}", .{now_ms});
@@ -6102,7 +6113,7 @@ test "a wildcard project is not a directory, and an administrator is never denie
     defer server.deinit();
     var environ = std.process.Environ.Map.init(gpa);
     defer environ.deinit();
-    var database = try Database.open(gpa, std.testing.io, server.url, &environ, 1);
+    var database = try Database.open(gpa, std.testing.io, server.url, &environ, 1, .{});
     defer database.close();
 
     const admin = try database.resolveIdentity(gpa, std.testing.io, "https://id.example", .{
