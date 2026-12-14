@@ -504,7 +504,10 @@ pub fn main(
         )}) catch return Exit.faulted.code());
     const now_ms = std.Io.Timestamp.now(io, .real).toMilliseconds();
     daemon.database = daemon_state.Database.open(gpa, io, database_url, &env, now_ms) catch |err| {
-        tty.print(.err, "chock daemon: database {s} could not be opened: {t}\n", .{ database_url, err });
+        tty.print(.err, "chock daemon: database {s} could not be opened: {t}\n", .{
+            withoutPassword(database_url),
+            err,
+        });
         return Exit.usage.code();
     };
 
@@ -4033,6 +4036,25 @@ fn cloneDaemonProvider(gpa: std.mem.Allocator, provider: run_cmd.DaemonProvider)
         .context_tokens = provider.context_tokens,
         .capabilities = provider.capabilities,
     };
+}
+
+/// What a message may hold of a database URL. Everything before `@` is the user
+/// and the password, so a failure that names the whole URL puts the password in
+/// the log and, for a daemon in a guest, in whatever reads that guest's console.
+fn withoutPassword(url: []const u8) []const u8 {
+    const scheme = std.mem.indexOf(u8, url, "://") orelse return url;
+    const at = std.mem.indexOfScalarPos(u8, url, scheme + 3, '@') orelse return url;
+    return url[at + 1 ..];
+}
+
+test "a database URL is named without the password it carries" {
+    try testing.expectEqualStrings(
+        "db.example:5432/chock",
+        withoutPassword("postgresql://chock:hunter2@db.example:5432/chock"),
+    );
+    // Nothing to hide, so the whole URL still names the database.
+    try testing.expectEqualStrings("sqlite:/var/lib/chock.sqlite", withoutPassword("sqlite:/var/lib/chock.sqlite"));
+    try testing.expectEqualStrings("postgresql://db.example/chock", withoutPassword("postgresql://db.example/chock"));
 }
 
 fn freeDaemonProvider(gpa: std.mem.Allocator, provider: run_cmd.DaemonProvider) void {
