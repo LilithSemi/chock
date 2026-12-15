@@ -59,6 +59,7 @@ const spawned_programs = [_][]const u8{
     // `main` points `src/tty.zig`'s streams at the process's own descriptors, so it may name standard error.
     "src/main.zig",
     "test/sandbox/probe.zig",
+    "test/sandbox/probe/",
     "test/workspace/escape_probe.zig",
     "test/workspace/overlay_helper.zig",
     "test/core/tools_probe.zig",
@@ -97,8 +98,14 @@ fn isCommentOrStringLine(line: []const u8) bool {
     return std.mem.startsWith(u8, text, "//") or std.mem.startsWith(u8, text, "\\\\");
 }
 
+/// A name that ends in a slash stands for a whole directory, because a program
+/// that outgrew one file is still one program.
 fn isListed(path: []const u8, list: []const []const u8) bool {
     for (list) |name| {
+        if (std.mem.endsWith(u8, name, "/")) {
+            if (std.mem.startsWith(u8, path, name)) return true;
+            continue;
+        }
         if (std.mem.eql(u8, name, path)) return true;
     }
     return false;

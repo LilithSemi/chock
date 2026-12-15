@@ -2,15 +2,33 @@
 //! as two log events, `approval.request` and `approval.response`.
 
 const std = @import("std");
-const chock_proto = @import("chock-proto");
-const chock_policy = @import("chock-policy");
+const broker_testing = @import("Broker/testing.zig");
+
+// Tests only, so the test runner needs the reference to analyse it.
+const broker_review_tests = @import("Broker/review.zig");
+
+comptime {
+    _ = broker_review_tests;
+}
+const TestWaiter = broker_testing.TestWaiter;
+const TestReviewer = broker_testing.TestReviewer;
+const findRequestId = broker_testing.findRequestId;
+const countKind = broker_testing.countKind;
+const theAnswer = broker_testing.theAnswer;
+const answerAsUser = broker_testing.answerAsUser;
+const answerAbout = broker_testing.answerAbout;
+const stalePoison = broker_testing.stalePoison;
+const theQuestion = broker_testing.theQuestion;
+const askAfterGrant = broker_testing.askAfterGrant;
+pub const chock_proto = @import("chock-proto");
+pub const chock_policy = @import("chock-policy");
 const secrets_mod = @import("secrets.zig");
-const review_mod = @import("review.zig");
+pub const review_mod = @import("review.zig");
 const diagnostic = @import("diagnostic.zig");
 pub const Diagnostic = diagnostic.Diagnostic;
 
-const event = chock_proto.event;
-const table = chock_policy.table;
+pub const event = chock_proto.event;
+pub const table = chock_policy.table;
 
 const Broker = @This();
 
@@ -133,7 +151,7 @@ pub const Waiter = struct {
 
 /// `.real` since `timeout_at_ms` is a unix time; `.awake` for the sleep, a length.
 pub const SystemWaiter = struct {
-    var anchor: u8 = 0;
+    pub var anchor: u8 = 0;
 
     pub fn waiter() Waiter {
         return .{ .ptr = &anchor, .vtable = &vtable };
@@ -141,12 +159,12 @@ pub const SystemWaiter = struct {
 
     const vtable = Waiter.VTable{ .nowMs = nowMsFn, .wait = waitFn };
 
-    fn nowMsFn(ptr: *anyopaque, io: std.Io) i64 {
+    pub fn nowMsFn(ptr: *anyopaque, io: std.Io) i64 {
         _ = ptr;
         return std.Io.Timestamp.now(io, .real).toMilliseconds();
     }
 
-    fn waitFn(ptr: *anyopaque, io: std.Io, budget_ms: u64) Waiter.Wake {
+    pub fn waitFn(ptr: *anyopaque, io: std.Io, budget_ms: u64) Waiter.Wake {
         _ = ptr;
         std.Io.sleep(io, .fromMilliseconds(@intCast(budget_ms)), .awake) catch |err| switch (err) {
             error.Canceled => return .canceled,
@@ -680,50 +698,13 @@ fn disagrees(said: []const u8, expected: []const u8) bool {
 const testing = std.testing;
 
 /// `Locked` is not `pub`; reached through `Storage.lock`'s public return type.
-const LockedHandle = @typeInfo(
+pub const LockedHandle = @typeInfo(
     @typeInfo(@TypeOf(chock_proto.storage.Storage.lock)).@"fn".return_type.?,
 ).error_union.payload;
 
-const OnWait = *const fn (ctx: ?*anyopaque, io: std.Io, waits: usize) anyerror!void;
+pub const OnWait = *const fn (ctx: ?*anyopaque, io: std.Io, waits: usize) anyerror!void;
 
-const TestWaiter = struct {
-    now_ms: i64 = 1_700_000_000_000,
-    waits: usize = 0,
-    frozen: bool = false,
-    ctx: ?*anyopaque = null,
-    on_wait: ?OnWait = null,
-    failed: ?anyerror = null,
-    cancel_at_wait: ?usize = null,
-
-    fn waiter(self: *TestWaiter) Waiter {
-        return .{ .ptr = self, .vtable = &vtable };
-    }
-
-    const vtable = Waiter.VTable{ .nowMs = nowMsFn, .wait = waitFn };
-
-    fn nowMsFn(ptr: *anyopaque, io: std.Io) i64 {
-        _ = io;
-        const self: *TestWaiter = @ptrCast(@alignCast(ptr));
-        return self.now_ms;
-    }
-
-    fn waitFn(ptr: *anyopaque, io: std.Io, budget_ms: u64) Waiter.Wake {
-        const self: *TestWaiter = @ptrCast(@alignCast(ptr));
-        self.waits += 1;
-        if (self.on_wait) |answer| {
-            answer(self.ctx, io, self.waits) catch |err| {
-                if (self.failed == null) self.failed = err;
-            };
-        }
-        if (!self.frozen) self.now_ms += @intCast(budget_ms);
-        if (self.cancel_at_wait) |at| {
-            if (self.waits >= at) return .canceled;
-        }
-        return .slept;
-    }
-};
-
-fn testRequest(action: []const u8) Request {
+pub fn testRequest(action: []const u8) Request {
     return .{
         .action = action,
         .summary = "push the branch to origin",
@@ -742,28 +723,11 @@ fn grantHeld(grants: chock_proto.state.SessionGrants, ask: Request) bool {
     return grants.getScoped(ask.action, scope, true) != null;
 }
 
-fn testBroker(gpa: std.mem.Allocator, source: [:0]const u8, waiter: *TestWaiter) !Broker {
+pub fn testBroker(gpa: std.mem.Allocator, source: [:0]const u8, waiter: *TestWaiter) !Broker {
     return .{ .policy = try table.Table.parse(gpa, source, null), .waiter = waiter.waiter() };
 }
 
-fn findRequestId(
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    storage: chock_proto.storage.Storage,
-    action: []const u8,
-) !?u64 {
-    var replay = try storage.replay(gpa, io, 0);
-    defer replay.deinit();
-    while (try replay.next(io)) |parsed| {
-        defer parsed.deinit();
-        if (parsed.value.event != .approval_request) continue;
-        if (!std.mem.eql(u8, parsed.value.event.approval_request.action, action)) continue;
-        return parsed.value.id;
-    }
-    return null;
-}
-
-const LoggedAnswer = struct {
+pub const LoggedAnswer = struct {
     id: u64,
     request_id: u64,
     decision_name: []const u8,
@@ -774,53 +738,7 @@ const LoggedAnswer = struct {
     review_note: []const u8,
 };
 
-fn countKind(
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    storage: chock_proto.storage.Storage,
-    kind: event.Kind,
-) !usize {
-    var replay = try storage.replay(gpa, io, 0);
-    defer replay.deinit();
-    var count: usize = 0;
-    while (try replay.next(io)) |parsed| {
-        defer parsed.deinit();
-        if (std.meta.activeTag(parsed.value.event) == kind) count += 1;
-    }
-    return count;
-}
-
-fn theAnswer(
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    storage: chock_proto.storage.Storage,
-    request_id: u64,
-) !LoggedAnswer {
-    var replay = try storage.replay(gpa, io, 0);
-    defer replay.deinit();
-
-    var found: ?LoggedAnswer = null;
-    while (try replay.next(io)) |parsed| {
-        defer parsed.deinit();
-        if (parsed.value.event != .approval_response) continue;
-        const answer = parsed.value.event.approval_response;
-        if (answer.request_id != request_id) continue;
-        if (found != null) return error.MoreThanOneAnswer;
-        found = .{
-            .id = parsed.value.id,
-            .request_id = answer.request_id,
-            .decision_name = try gpa.dupe(u8, answer.decision.wireName()),
-            .responder = try gpa.dupe(u8, answer.responder),
-            .action = try gpa.dupe(u8, answer.action),
-            .tool_call_id = try gpa.dupe(u8, answer.tool_call_id),
-            .review_name = try gpa.dupe(u8, answer.review.wireName()),
-            .review_note = try gpa.dupe(u8, answer.review_note),
-        };
-    }
-    return found orelse error.NoAnswer;
-}
-
-fn freeAnswer(gpa: std.mem.Allocator, answer: LoggedAnswer) void {
+pub fn freeAnswer(gpa: std.mem.Allocator, answer: LoggedAnswer) void {
     gpa.free(answer.decision_name);
     gpa.free(answer.responder);
     gpa.free(answer.action);
@@ -829,137 +747,20 @@ fn freeAnswer(gpa: std.mem.Allocator, answer: LoggedAnswer) void {
     gpa.free(answer.review_note);
 }
 
-/// Omits `action` and `tool_call_id` on purpose: a writer lacking them must still answer.
-fn answerAsUser(
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    locked: *LockedHandle,
-    request_id: u64,
-    decision: event.ApprovalDecision,
-    responder: []const u8,
-) !u64 {
-    return locked.append(gpa, io, .{ .approval_response = .{
-        .request_id = request_id,
-        .decision = decision,
-        .responder = responder,
-    } }, 1_700_000_000_000);
-}
+pub const poison_width: usize = 24;
 
-fn answerAbout(
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    locked: *LockedHandle,
-    request_id: u64,
-    decision: event.ApprovalDecision,
-    action: []const u8,
-    tool_call_id: []const u8,
-) !u64 {
-    return locked.append(gpa, io, .{ .approval_response = .{
-        .request_id = request_id,
-        .decision = decision,
-        .responder = "ross",
-        .action = action,
-        .tool_call_id = tool_call_id,
-    } }, 1_700_000_000_000);
-}
-
-const poison_width: usize = 24;
-
-/// Padded to a fixed size so the offsets after this line stay put.
-fn stalePoison(
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    locked: *LockedHandle,
-    request_id: u64,
-) !void {
-    var digits: [20]u8 = undefined;
-    const printed = try std.fmt.bufPrint(&digits, "{d}", .{request_id});
-    const padding: [poison_width]u8 = @splat('p');
-    _ = try locked.append(gpa, io, .{ .approval_response = .{
-        .request_id = request_id,
-        .decision = .approved_by_user,
-        .responder = padding[0 .. poison_width - printed.len],
-    } }, 1_700_000_000_000);
-}
-
-/// Counts calls: an outcome alone can't tell refused from never-run.
-const TestReviewer = struct {
-    kind: []const u8 = "arbiter",
-    says: ?review_mod.Verdict = .approved,
-    note: []const u8 = "the change is the one the task asked for",
-    calls: usize = 0,
-    /// `Case.chain` is freed by `request` after the call, so fields are copied
-    /// out rather than the case kept whole.
-    saw_action: []const u8 = "",
-    saw_detail: []const u8 = "",
-    saw_decision: ?chock_policy.table.Decision = null,
-    saw_chain_len: usize = 0,
-    saw_first_kind: []const u8 = "",
-    never: []const u8 = "",
-    saw_never: bool = false,
-
-    fn reviewer(self: *TestReviewer) review_mod.Reviewer {
-        return .{ .ptr = self, .vtable = &vtable, .kind = self.kind };
-    }
-
-    const vtable = review_mod.Reviewer.VTable{ .review = reviewFn };
-
-    fn reviewFn(
-        ptr: *anyopaque,
-        gpa: std.mem.Allocator,
-        io: std.Io,
-        case: review_mod.Case,
-    ) review_mod.ReviewError!review_mod.Report {
-        _ = io;
-        const self: *TestReviewer = @ptrCast(@alignCast(ptr));
-        self.calls += 1;
-        self.saw_action = case.action;
-        self.saw_detail = case.detail;
-        self.saw_decision = case.decision;
-        self.saw_chain_len = case.chain.len;
-        self.saw_first_kind = if (case.chain.len == 0) "" else case.chain[0];
-        if (self.never.len > 0 and std.mem.indexOf(u8, case.detail, self.never) != null) {
-            self.saw_never = true;
-        }
-        const verdict = self.says orelse return error.ReviewNotRun;
-        return .{ .verdict = verdict, .note = try gpa.dupe(u8, self.note) };
-    }
-};
-
-const LoggedQuestion = struct {
+pub const LoggedQuestion = struct {
     id: u64,
     review_name: []const u8,
     review_note: []const u8,
 
-    fn free(self: LoggedQuestion, gpa: std.mem.Allocator) void {
+    pub fn free(self: LoggedQuestion, gpa: std.mem.Allocator) void {
         gpa.free(self.review_name);
         gpa.free(self.review_note);
     }
 };
 
-fn theQuestion(
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    storage: chock_proto.storage.Storage,
-    action: []const u8,
-) !LoggedQuestion {
-    var replay = try storage.replay(gpa, io, 0);
-    defer replay.deinit();
-    while (try replay.next(io)) |parsed| {
-        defer parsed.deinit();
-        if (parsed.value.event != .approval_request) continue;
-        const question = parsed.value.event.approval_request;
-        if (!std.mem.eql(u8, question.action, action)) continue;
-        return .{
-            .id = parsed.value.id,
-            .review_name = try gpa.dupe(u8, question.review.wireName()),
-            .review_note = try gpa.dupe(u8, question.review_note),
-        };
-    }
-    return error.NoQuestion;
-}
-
-fn theOnlyAnswer(
+pub fn theOnlyAnswer(
     gpa: std.mem.Allocator,
     io: std.Io,
     storage: chock_proto.storage.Storage,
@@ -967,7 +768,7 @@ fn theOnlyAnswer(
     return theAnswer(gpa, io, storage, 0);
 }
 
-const ask_every_action: [:0]const u8 =
+pub const ask_every_action: [:0]const u8 =
     \\.{
     \\    .policy = .{
     \\        .rules = .{
@@ -1728,7 +1529,7 @@ test "a caller holding only a broker can redact and can resolve, and never holds
     try testing.expect(std.mem.indexOf(u8, backing.bytes.items, "[redacted]") != null);
 }
 
-const the_parent_denies_and_the_child_would_review: [:0]const u8 =
+pub const the_parent_denies_and_the_child_would_review: [:0]const u8 =
     \\.{
     \\    .policy = .{
     \\        .rules = .{
@@ -1739,7 +1540,7 @@ const the_parent_denies_and_the_child_would_review: [:0]const u8 =
     \\}
 ;
 
-const review_the_push: [:0]const u8 =
+pub const review_the_push: [:0]const u8 =
     \\.{
     \\    .policy = .{
     \\        .rules = .{
@@ -1749,7 +1550,7 @@ const review_the_push: [:0]const u8 =
     \\}
 ;
 
-const review_then_ask_about_the_push: [:0]const u8 =
+pub const review_then_ask_about_the_push: [:0]const u8 =
     \\.{
     \\    .policy = .{
     \\        .rules = .{
@@ -1758,432 +1559,6 @@ const review_then_ask_about_the_push: [:0]const u8 =
     \\    },
     \\}
 ;
-
-test "a reviewer cannot approve what its requester was denied" {
-    // `evaluateChain` alone can't give this: it bounds tool calls, and a verdict isn't one.
-    const gpa = testing.allocator;
-    const io = testing.io;
-
-    var backing = try chock_proto.storage.Memory.init(gpa, "01BROKER");
-    const store = backing.storage();
-    defer store.close(io);
-    var locked = try store.lock(io);
-    defer locked.unlock(io) catch {};
-
-    var waiter = TestWaiter{};
-    var arbiter = TestReviewer{ .says = .approved };
-    const broker = Broker{
-        .policy = try table.Table.parse(gpa, the_parent_denies_and_the_child_would_review, null),
-        .waiter = waiter.waiter(),
-        .reviewer = arbiter.reviewer(),
-    };
-    defer table.Table.destroy(gpa, broker.policy);
-
-    var ask = testRequest("git.push");
-    ask.spawn_chain = &.{.{ .agent_kind = "main", .reason = "the user asked for the fix" }};
-
-    const outcome = try broker.request(gpa, io, store, &locked, ask, null);
-
-    // Same outcome either way; the call count is what separates the two.
-    try testing.expectEqual(Outcome.denied_by_policy, outcome);
-    try testing.expect(!outcome.permits());
-    try testing.expectEqual(@as(usize, 0), arbiter.calls);
-
-    try testing.expectEqual(
-        chock_policy.table.Decision.agent_review,
-        broker.policy.evaluateKindAlone(.{
-            .agent_kind = "coder",
-            .model = "main",
-            .tool = "git",
-            .action = "git.push",
-        }),
-    );
-
-    const alone = try broker.request(gpa, io, store, &locked, testRequest("git.push"), null);
-    try testing.expectEqual(Outcome.approved_by_review, alone);
-    try testing.expectEqual(@as(usize, 1), arbiter.calls);
-}
-
-test "a reviewer cannot review its own request, and pays nothing to find out" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-
-    const cases = [_]struct { asker: []const u8, parent: []const u8 }{
-        .{ .asker = "arbiter", .parent = "main" },
-        .{ .asker = "worker", .parent = "arbiter" },
-    };
-
-    for (cases) |one| {
-        var backing = try chock_proto.storage.Memory.init(gpa, "01BROKER");
-        const store = backing.storage();
-        defer store.close(io);
-        var locked = try store.lock(io);
-        defer locked.unlock(io) catch {};
-
-        var waiter = TestWaiter{};
-        var arbiter = TestReviewer{ .kind = "arbiter", .says = .approved };
-        const broker = Broker{
-            .policy = try table.Table.parse(gpa, review_the_push, null),
-            .waiter = waiter.waiter(),
-            .reviewer = arbiter.reviewer(),
-        };
-        defer table.Table.destroy(gpa, broker.policy);
-
-        var ask = testRequest("git.push");
-        ask.agent_kind = one.asker;
-        ask.spawn_chain = &.{.{ .agent_kind = one.parent, .reason = "started it" }};
-
-        const outcome = try broker.request(gpa, io, store, &locked, ask, null);
-        try testing.expectEqual(Outcome.review_unavailable, outcome);
-        try testing.expect(!outcome.permits());
-        try testing.expectEqual(@as(usize, 0), arbiter.calls);
-
-        const answer = try theOnlyAnswer(gpa, io, store);
-        defer freeAnswer(gpa, answer);
-        try testing.expectEqualStrings("review_unavailable", answer.decision_name);
-        try testing.expectEqualStrings("none", answer.review_name);
-    }
-
-    {
-        var backing = try chock_proto.storage.Memory.init(gpa, "01BROKER");
-        const store = backing.storage();
-        defer store.close(io);
-        var locked = try store.lock(io);
-        defer locked.unlock(io) catch {};
-
-        var waiter = TestWaiter{};
-        var arbiter = TestReviewer{ .kind = "arbiter", .says = .approved };
-        const broker = Broker{
-            .policy = try table.Table.parse(gpa, review_the_push, null),
-            .waiter = waiter.waiter(),
-            .reviewer = arbiter.reviewer(),
-        };
-        defer table.Table.destroy(gpa, broker.policy);
-
-        var ask = testRequest("git.push");
-        ask.spawn_chain = &.{.{ .agent_kind = "main", .reason = "started it" }};
-        try testing.expectEqual(
-            Outcome.approved_by_review,
-            try broker.request(gpa, io, store, &locked, ask, null),
-        );
-        try testing.expectEqual(@as(usize, 1), arbiter.calls);
-    }
-}
-
-test "a review that could not run refuses, and never allows" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-
-    {
-        var backing = try chock_proto.storage.Memory.init(gpa, "01BROKER");
-        const store = backing.storage();
-        defer store.close(io);
-        var locked = try store.lock(io);
-        defer locked.unlock(io) catch {};
-
-        var waiter = TestWaiter{};
-        const broker = try testBroker(gpa, review_the_push, &waiter);
-        defer table.Table.destroy(gpa, broker.policy);
-        try testing.expect(broker.reviewer == null);
-
-        const outcome = try broker.request(gpa, io, store, &locked, testRequest("git.push"), null);
-        try testing.expectEqual(Outcome.review_unavailable, outcome);
-        try testing.expect(!outcome.permits());
-        try testing.expectEqual(@as(usize, 0), try countKind(gpa, io, store, .approval_request));
-        try testing.expectEqual(@as(usize, 0), waiter.waits);
-    }
-
-    {
-        var backing = try chock_proto.storage.Memory.init(gpa, "01BROKER");
-        const store = backing.storage();
-        defer store.close(io);
-        var locked = try store.lock(io);
-        defer locked.unlock(io) catch {};
-
-        var waiter = TestWaiter{};
-        var arbiter = TestReviewer{ .says = null };
-        const broker = Broker{
-            .policy = try table.Table.parse(gpa, review_the_push, null),
-            .waiter = waiter.waiter(),
-            .reviewer = arbiter.reviewer(),
-        };
-        defer table.Table.destroy(gpa, broker.policy);
-
-        const outcome = try broker.request(gpa, io, store, &locked, testRequest("git.push"), null);
-        try testing.expectEqual(Outcome.review_unavailable, outcome);
-        try testing.expect(!outcome.permits());
-        try testing.expectEqual(@as(usize, 1), arbiter.calls);
-    }
-
-    {
-        var backing = try chock_proto.storage.Memory.init(gpa, "01BROKER");
-        const store = backing.storage();
-        defer store.close(io);
-        var locked = try store.lock(io);
-        defer locked.unlock(io) catch {};
-
-        var waiter = TestWaiter{};
-        var arbiter = TestReviewer{ .says = .none };
-        const broker = Broker{
-            .policy = try table.Table.parse(gpa, review_the_push, null),
-            .waiter = waiter.waiter(),
-            .reviewer = arbiter.reviewer(),
-        };
-        defer table.Table.destroy(gpa, broker.policy);
-
-        const outcome = try broker.request(gpa, io, store, &locked, testRequest("git.push"), null);
-        try testing.expectEqual(Outcome.refused_by_review, outcome);
-        try testing.expect(!outcome.permits());
-    }
-}
-
-test "a reviewer that says yes permits, and the record says who and why" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-
-    var backing = try chock_proto.storage.Memory.init(gpa, "01BROKER");
-    const store = backing.storage();
-    defer store.close(io);
-    var locked = try store.lock(io);
-    defer locked.unlock(io) catch {};
-
-    var waiter = TestWaiter{};
-    var arbiter = TestReviewer{
-        .kind = "arbiter",
-        .says = .approved,
-        .note = "the push carries only the parser fix the task named",
-    };
-    const broker = Broker{
-        .policy = try table.Table.parse(gpa, review_the_push, null),
-        .waiter = waiter.waiter(),
-        .reviewer = arbiter.reviewer(),
-    };
-    defer table.Table.destroy(gpa, broker.policy);
-
-    const outcome = try broker.request(gpa, io, store, &locked, testRequest("git.push"), null);
-    try testing.expectEqual(Outcome.approved_by_review, outcome);
-    try testing.expect(outcome.permits());
-
-    try testing.expectEqual(@as(usize, 0), try countKind(gpa, io, store, .approval_request));
-    try testing.expectEqual(@as(usize, 0), waiter.waits);
-
-    const answer = try theOnlyAnswer(gpa, io, store);
-    defer freeAnswer(gpa, answer);
-    try testing.expectEqualStrings("approved_by_review", answer.decision_name);
-    try testing.expectEqualStrings("arbiter", answer.responder);
-    try testing.expectEqualStrings("approved", answer.review_name);
-    try testing.expectEqualStrings("the push carries only the parser fix the task named", answer.review_note);
-    try testing.expectEqualStrings("git.push", answer.action);
-
-    try testing.expectEqualStrings("git.push", arbiter.saw_action);
-    try testing.expectEqualStrings("a1b2c3 fix the parser\n", arbiter.saw_detail);
-    try testing.expectEqual(chock_policy.table.Decision.agent_review, arbiter.saw_decision.?);
-    try testing.expectEqual(@as(usize, 1), arbiter.saw_chain_len);
-    try testing.expectEqualStrings("coder", arbiter.saw_first_kind);
-}
-
-test "a reviewer that says no is its own refusal, and the reason stays in the log" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-
-    var backing = try chock_proto.storage.Memory.init(gpa, "01BROKER");
-    const store = backing.storage();
-    defer store.close(io);
-    var locked = try store.lock(io);
-    defer locked.unlock(io) catch {};
-
-    var waiter = TestWaiter{};
-    var arbiter = TestReviewer{
-        .says = .rejected,
-        .note = "the diff rewrites chock.zon, which is the file the policy is in",
-    };
-    const broker = Broker{
-        .policy = try table.Table.parse(gpa, review_the_push, null),
-        .waiter = waiter.waiter(),
-        .reviewer = arbiter.reviewer(),
-    };
-    defer table.Table.destroy(gpa, broker.policy);
-
-    const outcome = try broker.request(gpa, io, store, &locked, testRequest("git.push"), null);
-    try testing.expectEqual(Outcome.refused_by_review, outcome);
-    try testing.expect(!outcome.permits());
-    try testing.expect(outcome != .review_unavailable);
-
-    const answer = try theOnlyAnswer(gpa, io, store);
-    defer freeAnswer(gpa, answer);
-    try testing.expectEqualStrings("refused_by_review", answer.decision_name);
-    try testing.expectEqualStrings("rejected", answer.review_name);
-    try testing.expect(std.mem.indexOf(u8, answer.review_note, "chock.zon") != null);
-
-    // Stays in the log only; the asking agent reads `review.requesterText` instead.
-    const said = review_mod.requesterText(outcome.reviewOutcome().?);
-    try testing.expect(std.mem.indexOf(u8, said, "chock.zon") == null);
-    try testing.expect(std.mem.indexOf(u8, said, answer.review_note) == null);
-}
-
-test "agent_then_human puts the review in front of the person and still needs a yes" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-
-    const Answerer = struct {
-        gpa: std.mem.Allocator,
-        store: chock_proto.storage.Storage,
-        locked: *LockedHandle,
-        decision: event.ApprovalDecision,
-
-        fn onWait(ctx: ?*anyopaque, io_inner: std.Io, waits: usize) anyerror!void {
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            if (waits != 1) return;
-            const id = (try findRequestId(self.gpa, io_inner, self.store, "git.push")).?;
-            _ = try answerAsUser(self.gpa, io_inner, self.locked, id, self.decision, "ross");
-        }
-    };
-
-    {
-        var backing = try chock_proto.storage.Memory.init(gpa, "01BROKER");
-        const store = backing.storage();
-        defer store.close(io);
-        var locked = try store.lock(io);
-        defer locked.unlock(io) catch {};
-
-        var answerer = Answerer{
-            .gpa = gpa,
-            .store = store,
-            .locked = &locked,
-            .decision = .approved_by_user,
-        };
-        var waiter = TestWaiter{ .ctx = &answerer, .on_wait = Answerer.onWait };
-        var arbiter = TestReviewer{
-            .says = .approved,
-            .note = "the diff is the parser fix and nothing else",
-        };
-        const broker = Broker{
-            .policy = try table.Table.parse(gpa, review_then_ask_about_the_push, null),
-            .waiter = waiter.waiter(),
-            .reviewer = arbiter.reviewer(),
-        };
-        defer table.Table.destroy(gpa, broker.policy);
-
-        const outcome = try broker.request(gpa, io, store, &locked, testRequest("git.push"), null);
-        if (waiter.failed) |err| return err;
-        try testing.expectEqual(Outcome.approved_by_user, outcome);
-        try testing.expect(outcome.permits());
-        try testing.expectEqual(@as(usize, 1), arbiter.calls);
-
-        const question = try theQuestion(gpa, io, store, "git.push");
-        defer question.free(gpa);
-        try testing.expectEqualStrings("approved", question.review_name);
-        try testing.expectEqualStrings(
-            "the diff is the parser fix and nothing else",
-            question.review_note,
-        );
-    }
-
-    {
-        var backing = try chock_proto.storage.Memory.init(gpa, "01BROKER");
-        const store = backing.storage();
-        defer store.close(io);
-        var locked = try store.lock(io);
-        defer locked.unlock(io) catch {};
-
-        var answerer = Answerer{
-            .gpa = gpa,
-            .store = store,
-            .locked = &locked,
-            .decision = .refused_by_user,
-        };
-        var waiter = TestWaiter{ .ctx = &answerer, .on_wait = Answerer.onWait };
-        var arbiter = TestReviewer{ .says = .approved };
-        const broker = Broker{
-            .policy = try table.Table.parse(gpa, review_then_ask_about_the_push, null),
-            .waiter = waiter.waiter(),
-            .reviewer = arbiter.reviewer(),
-        };
-        defer table.Table.destroy(gpa, broker.policy);
-
-        const outcome = try broker.request(gpa, io, store, &locked, testRequest("git.push"), null);
-        if (waiter.failed) |err| return err;
-        try testing.expectEqual(Outcome.refused_by_user, outcome);
-        try testing.expect(!outcome.permits());
-    }
-
-    {
-        var backing = try chock_proto.storage.Memory.init(gpa, "01BROKER");
-        const store = backing.storage();
-        defer store.close(io);
-        var locked = try store.lock(io);
-        defer locked.unlock(io) catch {};
-
-        var waiter = TestWaiter{};
-        var arbiter = TestReviewer{ .says = .rejected };
-        const broker = Broker{
-            .policy = try table.Table.parse(gpa, review_then_ask_about_the_push, null),
-            .waiter = waiter.waiter(),
-            .reviewer = arbiter.reviewer(),
-        };
-        defer table.Table.destroy(gpa, broker.policy);
-
-        const outcome = try broker.request(gpa, io, store, &locked, testRequest("git.push"), null);
-        try testing.expectEqual(Outcome.refused_by_review, outcome);
-        try testing.expectEqual(@as(usize, 0), try countKind(gpa, io, store, .approval_request));
-        try testing.expectEqual(@as(usize, 0), waiter.waits);
-    }
-}
-
-test "agent_then_human pays for no review when nobody can answer the second half" {
-    // `Loop.run` holds the log's exclusive lock, so nothing can append a response mid-turn.
-    const gpa = testing.allocator;
-    const io = testing.io;
-
-    var backing = try chock_proto.storage.Memory.init(gpa, "01BROKER");
-    const store = backing.storage();
-    defer store.close(io);
-    var locked = try store.lock(io);
-    defer locked.unlock(io) catch {};
-
-    var waiter = TestWaiter{};
-    var arbiter = TestReviewer{ .says = .approved };
-    const broker = Broker{
-        .policy = try table.Table.parse(gpa, review_then_ask_about_the_push, null),
-        .waiter = waiter.waiter(),
-        .reviewer = arbiter.reviewer(),
-    };
-    defer table.Table.destroy(gpa, broker.policy);
-
-    var ask = testRequest("git.push");
-    ask.timeout_ms = 0;
-
-    const outcome = try broker.request(gpa, io, store, &locked, ask, null);
-    try testing.expectEqual(Outcome.expired, outcome);
-    try testing.expect(!outcome.permits());
-    try testing.expectEqual(@as(usize, 0), arbiter.calls);
-    try testing.expectEqual(@as(usize, 0), try countKind(gpa, io, store, .approval_request));
-
-    {
-        var review_backing = try chock_proto.storage.Memory.init(gpa, "01BROKER");
-        const review_store = review_backing.storage();
-        defer review_store.close(io);
-        var review_locked = try review_store.lock(io);
-        defer review_locked.unlock(io) catch {};
-
-        var review_waiter = TestWaiter{};
-        var review_arbiter = TestReviewer{ .says = .approved };
-        const review_broker = Broker{
-            .policy = try table.Table.parse(gpa, review_the_push, null),
-            .waiter = review_waiter.waiter(),
-            .reviewer = review_arbiter.reviewer(),
-        };
-        defer table.Table.destroy(gpa, review_broker.policy);
-
-        var no_wait = testRequest("git.push");
-        no_wait.timeout_ms = 0;
-        try testing.expectEqual(
-            Outcome.approved_by_review,
-            try review_broker.request(gpa, io, review_store, &review_locked, no_wait, null),
-        );
-        try testing.expectEqual(@as(usize, 1), review_arbiter.calls);
-    }
-}
 
 test "a remembered grant answers with no question and still writes a compact record" {
     // Must still leave a log line, or the log stops being evidence past the first act.
@@ -2272,71 +1647,6 @@ test "a remembered grant answers with no question and still writes a compact rec
     }
     try testing.expect(grantHeld(refolded.grants, testRequest("git.push")));
     try testing.expectEqual(@as(u32, 1), refolded.grants.granted.count());
-}
-
-/// Grants the first ask for the session, folds the log, and reports how a second broker answered the second ask.
-fn askAfterGrant(first: Request, second: Request) !struct { outcome: Outcome, waits: usize } {
-    const gpa = testing.allocator;
-    const io = testing.io;
-
-    var backing = try chock_proto.storage.Memory.init(gpa, "01GRANTSCOPE0000000000000");
-    const store = backing.storage();
-    defer store.close(io);
-
-    var locked = try store.lock(io);
-    defer locked.unlock(io) catch {};
-
-    const ask_everything: [:0]const u8 =
-        \\.{
-        \\    .policy = .{
-        \\        .rules = .{
-        \\            .{ .action = "git.*", .decision = .ask },
-        \\            .{ .action = "workspace.*", .decision = .ask },
-        \\        },
-        \\    },
-        \\}
-    ;
-
-    const Answerer = struct {
-        gpa: std.mem.Allocator,
-        store: chock_proto.storage.Storage,
-        locked: *LockedHandle,
-        action: []const u8,
-
-        fn onWait(ctx: ?*anyopaque, io_inner: std.Io, waits: usize) anyerror!void {
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            if (waits != 1) return;
-            const id = try findRequestId(self.gpa, io_inner, self.store, self.action) orelse return;
-            _ = try answerAbout(self.gpa, io_inner, self.locked, id, .approved_by_user_for_session, self.action, "call1");
-        }
-    };
-    var answerer = Answerer{ .gpa = gpa, .store = store, .locked = &locked, .action = first.action };
-    var first_waiter = TestWaiter{ .ctx = &answerer, .on_wait = Answerer.onWait };
-    var first_broker = try testBroker(gpa, ask_everything, &first_waiter);
-    defer table.Table.destroy(gpa, first_broker.policy);
-
-    const first_outcome = try first_broker.request(gpa, io, store, &locked, first, null);
-    if (first_waiter.failed) |err| return err;
-    try testing.expectEqual(Outcome.approved_by_user, first_outcome);
-
-    var folded = chock_proto.state.Session.init(gpa);
-    defer folded.deinit();
-    {
-        var replay = try store.replay(gpa, io, 0);
-        defer replay.deinit();
-        while (try replay.next(io)) |parsed| {
-            defer parsed.deinit();
-            try folded.apply(parsed.value);
-        }
-    }
-
-    var second_waiter = TestWaiter{};
-    var second_broker = try testBroker(gpa, ask_everything, &second_waiter);
-    defer table.Table.destroy(gpa, second_broker.policy);
-    second_broker.grants = .{ .memory = &folded.grants, .allocator = folded.arena.allocator() };
-
-    const second_outcome = try second_broker.request(gpa, io, store, &locked, second, null);
-    return .{ .outcome = second_outcome, .waits = second_waiter.waits };
 }
 
 test "a session grant for a push to one remote does not answer a push to another" {
@@ -2629,62 +1939,6 @@ test "a promise the session made narrows the answer, and never widens it" {
     }
 }
 
-test "a promise can turn an allow into a review, so the acceptance modes carry it too" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-
-    var backing = try chock_proto.storage.Memory.init(gpa, "01BROKER");
-    const store = backing.storage();
-    defer store.close(io);
-    var locked = try store.lock(io);
-    defer locked.unlock(io) catch {};
-
-    const allow_the_push: [:0]const u8 =
-        \\.{
-        \\    .policy = .{
-        \\        .rules = .{
-        \\            .{ .action = "git.push", .decision = .allow },
-        \\        },
-        \\    },
-        \\}
-    ;
-    var waiter = TestWaiter{};
-    var arbiter = TestReviewer{ .says = .approved, .note = "the push is what the task asked for" };
-    const broker = Broker{
-        .policy = try table.Table.parse(gpa, allow_the_push, null),
-        .waiter = waiter.waiter(),
-        .reviewer = arbiter.reviewer(),
-    };
-    defer table.Table.destroy(gpa, broker.policy);
-
-    var ask = testRequest("git.push");
-    const promised = [_]chock_policy.ratchet.Restriction{
-        .{ .action = "git.push", .ceiling = .agent_review, .reason = "somebody should read this first" },
-    };
-    ask.self_policy = &promised;
-
-    const outcome = try broker.request(gpa, io, store, &locked, ask, null);
-    try testing.expectEqual(Outcome.approved_by_review, outcome);
-    try testing.expectEqual(@as(usize, 1), arbiter.calls);
-    try testing.expectEqual(chock_policy.table.Decision.agent_review, arbiter.saw_decision.?);
-
-    {
-        var second_backing = try chock_proto.storage.Memory.init(gpa, "01BROKER");
-        const second = second_backing.storage();
-        defer second.close(io);
-        var second_locked = try second.lock(io);
-        defer second_locked.unlock(io) catch {};
-
-        var plain_waiter = TestWaiter{};
-        const no_reviewer = try testBroker(gpa, allow_the_push, &plain_waiter);
-        defer table.Table.destroy(gpa, no_reviewer.policy);
-
-        const refused = try no_reviewer.request(gpa, io, second, &second_locked, ask, null);
-        try testing.expectEqual(Outcome.review_unavailable, refused);
-        try testing.expect(!refused.permits());
-    }
-}
-
 test "a request to widen a promise is judged like any other act, by the acceptance modes" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -2776,46 +2030,8 @@ test "a request to widen a promise is judged like any other act, by the acceptan
     }
 }
 
-test "a decision only the broker's own review writes is not an answer a client can give" {
-    // A settled request has no open question, so finding one here is a false claim of review.
-    const gpa = testing.allocator;
-    const io = testing.io;
-
-    const Answerer = struct {
-        gpa: std.mem.Allocator,
-        store: chock_proto.storage.Storage,
-        locked: *LockedHandle,
-        decision: event.ApprovalDecision,
-
-        fn onWait(ctx: ?*anyopaque, io_inner: std.Io, waits: usize) anyerror!void {
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            if (waits != 1) return;
-            const id = (try findRequestId(self.gpa, io_inner, self.store, "git.push")).?;
-            _ = try answerAsUser(self.gpa, io_inner, self.locked, id, self.decision, "ross");
-        }
-    };
-
-    for ([_]event.ApprovalDecision{ .approved_by_review, .refused_by_review, .review_unavailable }) |claimed| {
-        var backing = try chock_proto.storage.Memory.init(gpa, "01BROKER");
-        const store = backing.storage();
-        defer store.close(io);
-        var locked = try store.lock(io);
-        defer locked.unlock(io) catch {};
-
-        var answerer = Answerer{ .gpa = gpa, .store = store, .locked = &locked, .decision = claimed };
-        var waiter = TestWaiter{ .ctx = &answerer, .on_wait = Answerer.onWait };
-        const broker = try testBroker(gpa, ask_every_action, &waiter);
-        defer table.Table.destroy(gpa, broker.policy);
-
-        const outcome = try broker.request(gpa, io, store, &locked, testRequest("git.push"), null);
-        if (waiter.failed) |err| return err;
-        try testing.expectEqual(Outcome.mismatched_answer, outcome);
-        try testing.expect(!outcome.permits());
-    }
-}
-
 /// Long enough to pass the length floor `src/run.zig` applies.
-const fake_key = "sk-broker-test-000000000000";
+pub const fake_key = "sk-broker-test-000000000000";
 
 test "a value this broker keeps out is in none of the log's own bytes" {
     // Append only and hash chained: a written value stays. No cleanup, only prevention.
@@ -2891,92 +2107,6 @@ test "a value this broker keeps out is in none of the log's own bytes" {
     backing.bytes.items[marker_at + 1] = 'X';
     const forged = try chock_proto.storage.verify(store, gpa, io);
     try testing.expectEqual(chock_proto.chain.Verdict.broken, forged.verdict);
-}
-
-test "a reviewer reads a clean case, and the note it writes is scanned again" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-
-    var backing = try chock_proto.storage.Memory.init(gpa, "01BROKER");
-    const store = backing.storage();
-    defer store.close(io);
-
-    var locked = try store.lock(io);
-    defer locked.unlock(io) catch {};
-
-    const Answerer = struct {
-        gpa: std.mem.Allocator,
-        store: chock_proto.storage.Storage,
-        locked: *LockedHandle,
-
-        fn onWait(ctx: ?*anyopaque, io_inner: std.Io, waits: usize) anyerror!void {
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            if (waits != 1) return;
-            const id = (try findRequestId(self.gpa, io_inner, self.store, "git.push")).?;
-            _ = try answerAsUser(self.gpa, io_inner, self.locked, id, .approved_by_user, "ross");
-        }
-    };
-
-    var answerer = Answerer{ .gpa = gpa, .store = store, .locked = &locked };
-    var waiter = TestWaiter{ .ctx = &answerer, .on_wait = Answerer.onWait };
-    var arbiter = TestReviewer{
-        .kind = "arbiter",
-        .says = .approved,
-        .note = "the commit adds " ++ fake_key ++ " and the task asked for it",
-        .never = fake_key,
-    };
-
-    const broker = Broker{
-        .policy = try table.Table.parse(gpa, review_then_ask_about_the_push, null),
-        .waiter = waiter.waiter(),
-        .reviewer = arbiter.reviewer(),
-        .redaction = &.{fake_key},
-    };
-    defer table.Table.destroy(gpa, broker.policy);
-
-    var ask = testRequest("git.push");
-    ask.detail = "a1b2c3 add the client\n+const token = \"" ++ fake_key ++ "\";\n";
-
-    const outcome = try broker.request(gpa, io, store, &locked, ask, null);
-    if (waiter.failed) |err| return err;
-    try testing.expectEqual(Outcome.approved_by_user, outcome);
-
-    try testing.expectEqual(@as(usize, 1), arbiter.calls);
-    try testing.expect(!arbiter.saw_never);
-
-    try testing.expect(std.mem.indexOf(u8, backing.bytes.items, fake_key) == null);
-
-    const question = try theQuestion(gpa, io, store, "git.push");
-    defer question.free(gpa);
-    try testing.expect(std.mem.indexOf(u8, question.review_note, secrets_mod.redacted_marker) != null);
-    try testing.expect(std.mem.indexOf(u8, question.review_note, "the task asked for it") != null);
-
-    // `agent_review` is where the broker writes the note into the answer itself.
-    var review_backing = try chock_proto.storage.Memory.init(gpa, "01BROKER");
-    const review_store = review_backing.storage();
-    defer review_store.close(io);
-    var review_locked = try review_store.lock(io);
-    defer review_locked.unlock(io) catch {};
-
-    var quiet = TestWaiter{};
-    const review_only = Broker{
-        .policy = try table.Table.parse(gpa, review_the_push, null),
-        .waiter = quiet.waiter(),
-        .reviewer = arbiter.reviewer(),
-        .redaction = &.{fake_key},
-    };
-    defer table.Table.destroy(gpa, review_only.policy);
-
-    try testing.expectEqual(
-        Outcome.approved_by_review,
-        try review_only.request(gpa, io, review_store, &review_locked, ask, null),
-    );
-    try testing.expect(std.mem.indexOf(u8, review_backing.bytes.items, fake_key) == null);
-
-    const answer = try theOnlyAnswer(gpa, io, review_store);
-    defer freeAnswer(gpa, answer);
-    try testing.expect(std.mem.indexOf(u8, answer.review_note, secrets_mod.redacted_marker) != null);
-    try testing.expect(std.mem.indexOf(u8, answer.review_note, "the task asked for it") != null);
 }
 
 test "a broker with nothing to keep out copies nothing" {

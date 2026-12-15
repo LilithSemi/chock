@@ -733,13 +733,20 @@ test "every subcommand word the documentation shows is read by that command" {
         if (std.mem.startsWith(u8, word, "-")) continue;
         if (!isMadeOf(word, "-")) continue;
 
+        // A command is one file, and a directory of its own once that file grew
+        // too big. Either one can hold the word the command reads.
         const file = try std.fmt.allocPrint(arena, "src/{s}.zig", .{command});
-        const text = root.readFileAlloc(testing.io, file, arena, .limited(max_source_bytes)) catch {
+        const own = root.readFileAlloc(testing.io, file, arena, .limited(max_source_bytes)) catch {
             try wrong.print(arena, "{s}:{d}: chock {s} has no {s}\n", .{
                 span.doc, span.line, command, file,
             });
             continue;
         };
+        const subject_dir = try std.fmt.allocPrint(arena, "src/{s}", .{command});
+        const text = if (loadSources(arena, testing.io, &.{subject_dir})) |rest|
+            try std.mem.concat(arena, u8, &.{ own, "\n", rest })
+        else |_|
+            own;
         const literal = try std.fmt.allocPrint(arena, "\"{s}\"", .{word});
         checked += 1;
         if (std.mem.indexOf(u8, text, literal) != null) continue;

@@ -334,6 +334,7 @@ pub fn build(b: *std.Build) void {
     // GIT_CEILING_DIRECTORIES for the git calls it makes, so this test run needs
     // nothing extra here: it behaves the same whether started from this build step
     // or from `zig test` directly.
+    module_test_steps.add(b, "test-workspace", "Run the worktree and overlay library tests only", &run_workspace_tests.step);
     test_step.dependOn(&run_workspace_tests.step);
 
     // Linux only, by `linux_only` above: every test in test/workspace/escape.zig
@@ -546,6 +547,7 @@ pub fn build(b: *std.Build) void {
     const run_broker_tests = b.addRunArtifact(broker_tests);
     // Same reasoning as run_net_tests above.
     run_broker_tests.skip_foreign_checks = true;
+    module_test_steps.add(b, "test-broker", "Run the arbitration library tests only", &run_broker_tests.step);
     test_step.dependOn(&run_broker_tests.step);
 
     // Linux only, by `linux_only` above: every test in test/sandbox/escape.zig
@@ -639,6 +641,7 @@ pub fn build(b: *std.Build) void {
             }),
         });
         const run_escape_tests = b.addRunArtifact(escape_tests);
+        module_test_steps.add(b, "test-sandbox", "Run the sandbox escape probe tests only", &run_escape_tests.step);
         run_escape_tests.skip_foreign_checks = true;
         test_step.dependOn(&run_escape_tests.step);
     }
@@ -1257,6 +1260,7 @@ pub fn build(b: *std.Build) void {
     const core_tests = b.addTest(.{ .root_module = chock_core });
     const run_core_tests = b.addRunArtifact(core_tests);
     run_core_tests.skip_foreign_checks = true;
+    module_test_steps.add(b, "test-core", "Run the agent loop and tool library tests only", &run_core_tests.step);
     test_step.dependOn(&run_core_tests.step);
 
     // The proof and not a library test: `chock_core.devices.drainInto`
@@ -1342,6 +1346,7 @@ pub fn build(b: *std.Build) void {
             }),
         });
         const run_tools_tests = b.addRunArtifact(tools_tests);
+        module_test_steps.add(b, "test-core-tools", "Run the real tool call tests only", &run_tools_tests.step);
         run_tools_tests.skip_foreign_checks = true;
         // Same reasoning as run_workspace_tests above: each git test sets its
         // own GIT_CEILING_DIRECTORIES.
