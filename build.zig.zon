@@ -5,8 +5,8 @@
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
         .vulcan = .{
-            .url = "git+https://git.lilithsemi.com/LilithSemi/vulcan#e39393f2be56083499302758c751102890218fec",
-            .hash = "vulcan-0.0.0-d6EfZAIJ4wBPtQjbOjtDIVJoMgW9JBanUdnTXQvDXIXc",
+            .url = "git+https://git.lilithsemi.com/LilithSemi/vulcan#cc9388ee36e133e205d2934a589292fb5f4d2c81",
+            .hash = "vulcan-0.0.0-d6EfZFPM4gDb0rIDBl5kNSyLIcCUDF7YsW8QhtRidAKd",
         },
         .phantom = .{
             .url = "git+https://git.lilithsemi.com/PhantomUI/phantom#d9bc5ccf1036a73489293de9f0859eac2c50096c",
