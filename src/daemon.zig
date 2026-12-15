@@ -126,6 +126,9 @@ const usage_text =
     \\  --socket <path>  The unix socket. Default is daemon.sock in the state directory.
     \\  --socket-group <group> Give this local primary group access to the socket.
     \\  --host <addr>    Also listen on this address, over TCP. Off by default.
+    \\  --unauthenticated-host Accept --host while this daemon has no OIDC. Every
+    \\                   session verb on that address is then open to anything
+    \\                   that can route to it.
     \\  --port <n>       The TCP port, with --host. 0 asks the system for one and
     \\                   prints it. Default 7373.
     \\  --database <url> Quarry database URL. Defaults to daemon.sqlite in the
@@ -143,6 +146,8 @@ const usage_text =
     \\Chock does no authentication over a network, and a TCP connection carries
     \\no credential to check. Anything that can route to a --host address can
     \\drive this daemon, so put a reverse proxy such as Authelia in front of it.
+    \\With OIDC off, --host needs --unauthenticated-host as well, so that nothing
+    \\is left open by a command line that only meant to choose an address.
     \\
 ++ tty.options_text;
 
@@ -546,6 +551,7 @@ pub fn main(
         .socket_path = options.socket,
         .socket_group_gid = socket_group_gid,
         .host = options.host,
+        .unauthenticated_host = options.unauthenticated_host,
         .port = options.port,
         .oidc = oidc,
         .oidc_cert_file = env.get("SSL_CERT_FILE"),
@@ -558,6 +564,12 @@ pub fn main(
 
     for (handle.addresses()) |address| {
         tty.print(.plain, "chock daemon: listening on {f}\n", .{address});
+        if (address == .ip and handle.daemon.oidc == null) tty.print(
+            .warn,
+            "chock daemon: that address has no authentication. Anything that can route to it " ++
+                "can drive every session on this daemon.\n",
+            .{},
+        );
     }
 
     handle.wait();
@@ -588,6 +600,15 @@ fn reportStartFailure(where: Diagnostic, err: anyerror, database_url: []const u8
             .err,
             "chock daemon: OIDC discovery for {s} failed: {t}\n",
             .{ where.path.?, err },
+        ),
+        .unauthenticated_host => tty.print(
+            .err,
+            "chock daemon: --host {s} opens a listener with no authentication. TCP carries no " ++
+                "peer credential and this daemon has no OIDC configuration, so anything that can " ++
+                "route to that address could start, prompt, read and cancel every session. " ++
+                "Configure OIDC, or serve the unix socket and admit a proxy with --socket-group. " ++
+                "Add --unauthenticated-host if an open address is what you want.\n",
+            .{where.path.?},
         ),
         .listen => {
             tty.print(.err, "chock daemon: {f} could not be listened on: {t}\n", .{ where.address.?, err });
@@ -628,6 +649,10 @@ pub const StartOptions = struct {
     max_request_bytes: usize = control.max_request_bytes,
     /// Null listens on the control socket alone.
     host: ?[]const u8 = null,
+    /// Opens `host` although no OIDC configuration authenticates it. TCP
+    /// carries no peer credential, so without this a `host` with no OIDC is
+    /// refused rather than opened. The caller says it means to be reachable.
+    unauthenticated_host: bool = false,
     /// Zero asks the system for a free port, which `Handle.port` then reports.
     port: u16 = control.default_port,
     oidc: ?daemon_state.Oidc = null,
@@ -646,6 +671,7 @@ pub const Diagnostic = struct {
         database,
         oidc_config,
         oidc_discovery,
+        unauthenticated_host,
         listen,
         socket_group,
     };
@@ -801,6 +827,14 @@ pub fn start(
             where = .{ .stage = .oidc_discovery, .path = config.issuer };
             return err;
         };
+    }
+
+    // The OIDC answer is settled only here, because a configuration on disk
+    // counts as much as one the caller passed. A refusal is the safe answer:
+    // nothing opens a listener that checks nobody by accident.
+    if (options.host != null and daemon.oidc == null and !options.unauthenticated_host) {
+        where = .{ .stage = .unauthenticated_host, .path = options.host.? };
+        return error.UnauthenticatedHost;
     }
 
     const socket_path = options.socket_path orelse try control.socketPathIn(arena, options.state_dir);
@@ -1739,6 +1773,7 @@ pub const Options = struct {
     socket: ?[]const u8 = null,
     socket_group: ?[]const u8 = null,
     host: ?[]const u8 = null,
+    unauthenticated_host: bool = false,
     port: u16 = control.default_port,
     database: ?[]const u8 = null,
     oidc_provider: ?[]const u8 = null,
@@ -1827,6 +1862,11 @@ fn parseOptions(args: []const []const u8) ParseError!Options {
                 return error.BadArguments;
             };
             port_named = true;
+            continue;
+        }
+
+        if (std.mem.eql(u8, argument, "--unauthenticated-host")) {
+            options.unauthenticated_host = true;
             continue;
         }
 
@@ -2797,6 +2837,59 @@ test "a prompt as long as the protocol allows reaches the parser, whatever its w
     try testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, said, "no line to read"));
 }
 
+test "a TCP listener with no OIDC is refused until the caller says it means to be reachable" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var home_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const home_len = try tmp.dir.realPath(io, &home_buffer);
+    const home = home_buffer[0..home_len];
+
+    const state_dir = try std.fs.path.join(arena, &.{ home, "state" });
+    const socket_path = try std.fmt.allocPrint(arena, "{s}/c", .{home});
+    const database_url = try std.fmt.allocPrint(arena, "sqlite:{s}/daemon.sqlite", .{state_dir});
+
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+
+    var where: Diagnostic = .{};
+    try testing.expectError(error.UnauthenticatedHost, start(gpa, io, .{
+        .exe_path = "/nowhere/chock",
+        .env = &env,
+        .state_dir = state_dir,
+        .database_url = database_url,
+        .socket_path = socket_path,
+        .host = "127.0.0.1",
+        .port = 0,
+    }, &where));
+    try testing.expectEqual(Diagnostic.Stage.unauthenticated_host, where.stage);
+    try testing.expectEqualStrings("127.0.0.1", where.path.?);
+
+    // The socket alone needs no such word, because the kernel names that peer.
+    var second: Diagnostic = .{};
+    const handle = try start(gpa, io, .{
+        .exe_path = "/nowhere/chock",
+        .env = &env,
+        .state_dir = state_dir,
+        .database_url = database_url,
+        .socket_path = socket_path,
+    }, &second);
+    defer handle.deinit();
+    try testing.expectEqual(@as(usize, 1), handle.addresses().len);
+}
+
+test "the unauthenticated host word is a flag of its own, and off until it is typed" {
+    try testing.expect(!(try parseOptions(&.{ "--host", "127.0.0.1" })).unauthenticated_host);
+    try testing.expect((try parseOptions(&.{ "--host", "127.0.0.1", "--unauthenticated-host" })).unauthenticated_host);
+    try testing.expect(std.mem.indexOf(u8, usage_text, "--unauthenticated-host") != null);
+}
+
 test "a daemon starts in this process, reports the port it was given, and stops" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -2827,6 +2920,7 @@ test "a daemon starts in this process, reports the port it was given, and stops"
         .database_url = database_url,
         .socket_path = socket_path,
         .host = "127.0.0.1",
+        .unauthenticated_host = true,
         .port = 0,
     }, &where);
     defer handle.deinit();

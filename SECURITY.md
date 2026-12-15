@@ -105,8 +105,11 @@ them as a control would be a mistake.
   harness does. A server that wants to refuse Chock must refuse the request.
 - A TCP transport carries no peer identity. The daemon checks the peer on a
   unix socket. Over TCP there is nobody to check, so authentication is the job
-  of a proxy in front of it, such as Authelia. `--host 0.0.0.0` does what it
-  says, and a person who types it has chosen to be reachable.
+  of a proxy in front of it, such as Authelia. With no OIDC configuration the
+  daemon refuses `--host` on its own and needs `--unauthenticated-host` beside
+  it, so an open address is always something the operator typed and never
+  something a command line did on the way to choosing an address. With that
+  word, `--host 0.0.0.0` does what it says.
 - A model's own statement about what it did is not evidence. The session log
   is the evidence. It records what the harness did, not what the model said.
 - A tool that comes from your own Nix configuration is a tool you chose.

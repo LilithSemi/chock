@@ -28,8 +28,13 @@ permissive answer.
 A TCP connection carries no peer identity, so there is nothing on that transport
 to check, and Chock does no authentication of its own. Anything that can route
 to a `--host` address can drive the daemon. Put a reverse proxy such as Authelia
-in front of it. `--host 0.0.0.0` is accepted unguarded, because a person who
-types it has chosen to be reachable.
+in front of it.
+
+With no OIDC configuration, `--host` is refused on its own and needs
+`--unauthenticated-host` beside it. The word is the operator's statement that an
+open address is what they want, so no command line that only meant to choose an
+address leaves one open. With OIDC configured, `--host` needs no such word,
+because the daemon then refuses every network peer that carries no identity.
 
 `--port` with no `--host` is refused by name, rather than obeyed, because
 obeying it would open a listener nobody asked for. `--port 0` asks the system
