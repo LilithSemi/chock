@@ -71,8 +71,6 @@ comptime {
     _ = daemon_state;
 }
 
-const max_request_bytes: usize = control.max_request_bytes;
-
 const max_events_per_read: usize = 100_000;
 pub const max_worker_events_per_read: usize = 64;
 
@@ -224,6 +222,7 @@ pub const Daemon = struct {
     live: std.atomic.Value(usize) = .init(0),
     stopping: std.atomic.Value(bool) = .init(false),
     head_deadline_ms: i64 = 10_000,
+    max_request_bytes: usize = control.max_request_bytes,
     sandbox: chock_policy.sandbox.Block = .{},
     socket_dir: []const u8 = "",
     project_store_dir: []const u8 = "",
@@ -622,6 +621,11 @@ pub const StartOptions = struct {
     /// Null puts the control socket in `state_dir`.
     socket_path: ?[]const u8 = null,
     socket_group_gid: ?std.posix.gid_t = null,
+    /// The longest control request this daemon reads. One connection holds a
+    /// buffer this size while it reads, because a reader only gives back a line
+    /// that fits in its buffer. A `start` or `prompt` message is base64url, so
+    /// a prompt costs four bytes for every three it carries.
+    max_request_bytes: usize = control.max_request_bytes,
     /// Null listens on the control socket alone.
     host: ?[]const u8 = null,
     /// Zero asks the system for a free port, which `Handle.port` then reports.
@@ -733,6 +737,7 @@ pub fn start(
         .snapshot_dir = options.state_dir,
         .oidc = options.oidc,
         .oidc_admin_subject = options.oidc_admin_subject,
+        .max_request_bytes = options.max_request_bytes,
     };
     const daemon = &handle.daemon;
     errdefer daemon.deinit();
@@ -1007,15 +1012,21 @@ fn runConnection(conn: Connection) void {
 }
 
 fn serve(daemon: *Daemon, arena: std.mem.Allocator, stream: *std.Io.net.Stream) void {
-    var read_buffer: [8 * 1024]u8 = undefined;
-    var stream_reader = stream.reader(daemon.io, &read_buffer);
-    const reader = &stream_reader.interface;
-
     var write_buffer: [64 * 1024]u8 = undefined;
     var stream_writer = stream.writer(daemon.io, &write_buffer);
     const writer = &stream_writer.interface;
     // The buffer is local, so a handler that returns without flushing leaves its answer here and the client gets nothing back.
     defer writer.flush() catch {};
+
+    // One byte over the limit, so a request of exactly the limit still has room
+    // for its line break. A reader gives back no line that its buffer cannot
+    // hold, so this size and not a check is what bounds a request.
+    const read_buffer = arena.alloc(u8, daemon.max_request_bytes + 1) catch {
+        fail(writer, "this daemon has no room to read another request");
+        return;
+    };
+    var stream_reader = stream.reader(daemon.io, read_buffer);
+    const reader = &stream_reader.interface;
 
     // The deadline covers the greeting and the request line. A reply that streams after them has none.
     const deadline_ms = std.Io.Timestamp.now(daemon.io, .awake).toMilliseconds() + daemon.head_deadline_ms;
@@ -1027,14 +1038,19 @@ fn serve(daemon: *Daemon, arena: std.mem.Allocator, stream: *std.Io.net.Stream) 
         return;
     }
     // takeDelimiterExclusive stops before the line break, so a second read on one connection would see an empty line forever.
-    const line = (reader.takeDelimiter('\n') catch null) orelse {
+    const line = (reader.takeDelimiter('\n') catch |err| switch (err) {
+        // The buffer filled with no line break in it, so the request is longer
+        // than this daemon reads. Say that, because "no line to read" sends the
+        // caller looking for a connection fault that is not there.
+        error.StreamTooLong => {
+            fail(writer, "the request is too long");
+            return;
+        },
+        error.ReadFailed => null,
+    }) orelse {
         fail(writer, "the request had no line to read");
         return;
     };
-    if (line.len > max_request_bytes) {
-        fail(writer, "the request is too long");
-        return;
-    }
 
     const request = control.Request.parse(std.mem.trimEnd(u8, line, "\r")) catch |err| switch (err) {
         error.NoVerb => {
@@ -2663,6 +2679,122 @@ test "a connection that sends nothing does not hold its slot for good" {
     client_open = false;
     thread.join();
     try testing.expect(released);
+}
+
+/// Drives one request the way a client does: the greeting, one line, then
+/// everything the daemon says back. The caller owns the answer.
+fn overTheWire(daemon: *Daemon, gpa: std.mem.Allocator, line: []const u8) ![]u8 {
+    const io = daemon.io;
+    const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try address.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const client = try (control.Address{ .ip = .{
+        .host = "127.0.0.1",
+        .port = server.socket.address.getPort(),
+    } }).connect(io);
+    defer client.close(io);
+    const accepted = try server.accept(io);
+
+    _ = daemon.live.fetchAdd(1, .monotonic);
+    const thread = try std.Thread.spawn(.{}, runConnection, .{Connection{
+        .daemon = daemon,
+        .stream = accepted,
+    }});
+    defer thread.join();
+
+    var write_buffer: [4096]u8 = undefined;
+    var writer = client.writer(io, &write_buffer);
+    try writer.interface.print(
+        "{s}{d}\n",
+        .{ control.Greeting.ask_prefix, control.protocol_version },
+    );
+    try writer.interface.writeAll(line);
+    try writer.interface.writeAll("\n");
+    try writer.interface.flush();
+
+    var read_buffer: [8192]u8 = undefined;
+    var reader = client.reader(io, &read_buffer);
+    var said: std.ArrayList(u8) = .empty;
+    errdefer said.deinit(gpa);
+    var greeted = false;
+    while (reader.interface.takeDelimiter('\n') catch null) |one| {
+        // The daemon answers the greeting first. The caller asked about the
+        // request, so that line is not part of the answer.
+        if (!greeted) {
+            greeted = true;
+            continue;
+        }
+        try said.appendSlice(gpa, one);
+        try said.append(gpa, '\n');
+    }
+    return said.toOwnedSlice(gpa);
+}
+
+test "a request longer than this daemon reads is refused for its length and not for its line" {
+    const gpa = testing.allocator;
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    var daemon: Daemon = .{
+        .gpa = gpa,
+        .io = testing.io,
+        .exe_path = "chock",
+        .env = &env,
+        .head_deadline_ms = 2000,
+        .max_request_bytes = 64,
+    };
+    defer daemon.deinit();
+
+    const long = "list /" ++ @as([200]u8, @splat('p'));
+    const said = try overTheWire(&daemon, gpa, long);
+    defer gpa.free(said);
+
+    try testing.expect(std.mem.startsWith(u8, said, control.error_prefix));
+    try testing.expect(std.mem.indexOf(u8, said, "too long") != null);
+    try testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, said, "no line to read"));
+}
+
+test "a prompt as long as the protocol allows reaches the parser, whatever its wire size" {
+    const gpa = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    var daemon: Daemon = .{
+        .gpa = gpa,
+        .io = testing.io,
+        .exe_path = "chock",
+        .env = &env,
+        .head_deadline_ms = 5000,
+    };
+    defer daemon.deinit();
+
+    // 64 KiB of prompt is about 88 KiB of base64url, which no stack buffer in
+    // this file would have held.
+    const text = try arena.alloc(u8, 64 * 1024);
+    @memset(text, 'q');
+    const wire = try control.encodeMessage(arena, text);
+    try testing.expect(wire.len > 87_000);
+
+    const id = "01JQ" ++ @as([22]u8, @splat('A'));
+    const request = control.Request{ .prompt = .{
+        .project = "/some/project",
+        .session = id,
+        .message = wire,
+    } };
+
+    var built: std.Io.Writer.Allocating = .init(arena);
+    try request.write(&built.writer);
+    const whole = std.mem.trimEnd(u8, built.written(), "\n");
+
+    const said = try overTheWire(&daemon, gpa, whole);
+    defer gpa.free(said);
+
+    // The session is not there, so a refusal is the right answer. What matters
+    // is that the daemon read the line at all.
+    try testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, said, "too long"));
+    try testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, said, "no line to read"));
 }
 
 test "a daemon starts in this process, reports the port it was given, and stops" {
