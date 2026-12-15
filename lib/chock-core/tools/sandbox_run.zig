@@ -46,6 +46,10 @@ const pipe_target_bytes: usize = 1024 * 1024;
 
 pub const default_timeout_ns: u64 = 120 * std.time.ns_per_s;
 
+/// How long `spawnCapturingIo` polls for the child's pid before it blocks on
+/// the spawn thread instead.
+pub const spawn_wait_bound: std.Io.Duration = .fromSeconds(5);
+
 pub const tool_bin_dir = chock_net.runtime_prefix ++ "/tool-bin";
 
 pub fn fixedProgram(
@@ -757,18 +761,24 @@ pub fn spawnCapturingIo(
     };
 
     const wait_step: std.Io.Duration = .fromMilliseconds(1);
-    const wait_bound: std.Io.Duration = .fromSeconds(5);
-    var waited: std.Io.Duration = .zero;
+    // The bound is elapsed time and not a count of sleeps, because a loaded
+    // machine gives back a one millisecond sleep well after a millisecond.
+    const wait_deadline: std.Io.Clock.Timestamp = std.Io.Clock.Timestamp.now(io, .awake).addDuration(.{
+        .raw = spawn_wait_bound,
+        .clock = .awake,
+    });
     while (spawn_thread.middle.pid() == null and
         !spawn_thread.done.load(.acquire) and
-        waited.toNanoseconds() < wait_bound.toNanoseconds())
+        std.Io.Clock.Timestamp.now(io, .awake).compare(.lt, wait_deadline))
     {
         std.Io.sleep(io, wait_step, .awake) catch {};
-        waited = .fromNanoseconds(waited.toNanoseconds() + wait_step.toNanoseconds());
     }
-    if (spawn_thread.middle.pid() == null and !spawn_thread.done.load(.acquire)) {
-        return error.Unexpected;
-    }
+    // The thread writes into this frame: its arena, its limits report and
+    // `spawn_thread` itself. A return here would free all three while the
+    // thread still holds them, so wait for the spawn instead. A spawn slower
+    // than the bound is a loaded machine, not a lost one.
+    const waited_out = spawn_thread.middle.pid() == null and !spawn_thread.done.load(.acquire);
+    if (waited_out) thread.join();
 
     defer spawn_thread.middle.close();
 
@@ -788,11 +798,11 @@ pub fn spawnCapturingIo(
         approval_wait_ns,
     ) catch |err| {
         std.Io.File.close(read_file, io);
-        thread.join();
+        if (!waited_out) thread.join();
         return err;
     };
     std.Io.File.close(read_file, io);
-    thread.join();
+    if (!waited_out) thread.join();
 
     if (spawn_thread.spawn_err) |err| {
         keepSandboxSaid(drained.data);
@@ -1221,6 +1231,106 @@ test "spawnCapturing reports a pipe creation failure without ever reaching the s
         chock_io.Fake.driver(),
     );
     try std.testing.expectError(error.Unexpected, result);
+}
+
+/// Answers later than `spawn_wait_bound` and never publishes a pid, so a
+/// caller that gives up on the wait leaves this running over a dead frame.
+const LateDriver = struct {
+    said: []const u8,
+
+    fn spawn(
+        ptr: *anyopaque,
+        gpa: std.mem.Allocator,
+        config: palisade.Sandbox.Config,
+        argv: []const []const u8,
+        run: palisade.Sandbox.Run,
+    ) palisade.Sandbox.SpawnError!palisade.Sandbox.Term {
+        _ = gpa;
+        _ = argv;
+        _ = run;
+        const self: *LateDriver = @ptrCast(@alignCast(ptr));
+        const late: std.Io.Duration = .fromNanoseconds(spawn_wait_bound.toNanoseconds() * 2);
+        std.Io.sleep(testing.io, late, .awake) catch {};
+        var out: std.Io.File = .{ .handle = config.stdout_fd, .flags = .{ .nonblocking = false } };
+        out.writeStreamingAll(testing.io, self.said) catch return error.Unexpected;
+        return .{ .exited = 0 };
+    }
+
+    fn signal(ptr: *anyopaque, handle: *const palisade.Sandbox.Handle, sig: u32) palisade.Sandbox.SignalError!void {
+        _ = ptr;
+        _ = handle;
+        _ = sig;
+        return error.NoHandle;
+    }
+
+    fn close(ptr: *anyopaque, handle: *palisade.Sandbox.Handle) void {
+        _ = ptr;
+        _ = handle;
+    }
+
+    fn joinFreshSessionKeyring(ptr: *anyopaque, stderr_fd: i32) palisade.Sandbox.KeyringError!void {
+        _ = ptr;
+        _ = stderr_fd;
+    }
+
+    fn whyLast(ptr: *anyopaque) ?[]const u8 {
+        _ = ptr;
+        return null;
+    }
+
+    const vtable: palisade.Sandbox.Driver.VTable = .{
+        .spawn = spawn,
+        .signal = signal,
+        .close = close,
+        .joinFreshSessionKeyring = joinFreshSessionKeyring,
+        .whyLast = whyLast,
+    };
+
+    fn driver(self: *LateDriver) palisade.Sandbox.Driver {
+        return .{
+            .ptr = self,
+            .vtable = &vtable,
+            .name = "late",
+            .guarantees = .{},
+            .expresses = .{
+                .moved_paths = false,
+                .scratch_area = false,
+                .procfs = false,
+                .cgroup_placement = false,
+                .device_passthrough = false,
+            },
+        };
+    }
+};
+
+test "a spawn slower than the wait bound still gives its output back, and leaves no thread behind" {
+    const allocator = testing.allocator;
+    var late: LateDriver = .{ .said = "the spawn was slow\n" };
+    const call = chock_net.Call{ .config = .{
+        .root = "/does-not-matter-for-this-test",
+        .mounts = &.{},
+        .rules = &.{},
+        .cwd = "/",
+        .env = &.{},
+    } };
+
+    const captured = try spawnCapturingIo(
+        allocator,
+        testing.io,
+        .{ .native = late.driver() },
+        call,
+        &.{"true"},
+        default_timeout_ns,
+        max_output_bytes,
+        null,
+        null,
+        chock_io.default(),
+    );
+    defer allocator.free(captured.output);
+
+    try testing.expectEqualStrings(late.said, captured.output);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, captured.term);
+    try testing.expect(!captured.timed_out);
 }
 
 test "a long line with no newline is text, and is capped rather than stood in for" {
