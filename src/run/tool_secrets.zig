@@ -14,6 +14,7 @@ const trust = @import("../trust.zig");
 const tty = @import("../tty.zig");
 
 const run = @import("../run.zig");
+const warnIfTooShort = @import("redaction.zig").warnIfTooShort;
 const testing = std.testing;
 const reaches = run.reaches;
 const TablePolicy = run.TablePolicy;
@@ -239,6 +240,7 @@ pub const ToolSecrets = struct {
                 .{ action, self.slots.len },
             );
         }
+        warnIfTooShort("secret", entry.name, value);
 
         try held.used.append(self.gpa, .{
             .name = entry.name,
@@ -635,6 +637,7 @@ pub const ServerSecrets = struct {
                 carried[chock_policy.secrets.bearer_prefix.len..]
             else
                 carried;
+            warnIfTooShort("secret", one.name, self.slots[self.filled].value);
             self.filled += 1;
 
             self.kept[self.records] = .{
@@ -763,6 +766,7 @@ pub const ServerSecrets = struct {
         const named = try std.fmt.allocPrint(keep, "{s}={s}", .{ variable, value });
 
         self.slots[self.filled].value = named[variable.len + 1 ..];
+        warnIfTooShort("secret", entry.name, self.slots[self.filled].value);
         self.filled += 1;
 
         self.kept[self.records] = .{
@@ -841,6 +845,58 @@ test "a granted secret reaches the call, and the log says it was used without th
     try testing.expect(std.mem.indexOf(u8, written, "GITHUB_TOKEN") != null);
     try testing.expect(std.mem.indexOf(u8, written, "exec.path.gh") != null);
     try testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, written, value));
+}
+
+test "a tool secret too short for the redactor is still given out, and the session says so" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var block = try chock_policy.secrets.parse(
+        gpa,
+        ".{ .secrets = .{ .{ .name = \"GITHUB_TOKEN\", .to = \"exec.path.gh\" } } }",
+        null,
+    );
+    defer block.deinit(gpa);
+
+    // Under min_secret_bytes, so the redactor passes it through untouched.
+    const value = "xq7";
+    var held = FakeSecretStore{ .held = &.{.{ .name = "GITHUB_TOKEN", .value = value }} };
+
+    var slots = @as([2]chock_core.redact.Secret, @splat(.{ .value = "", .source = .credential }));
+
+    var log = try PermittingLog.init(gpa);
+    defer log.deinit(io);
+    try log.arm(io);
+
+    var said: tty.Capture = undefined;
+    said.start(io, gpa);
+    defer said.stop(io);
+
+    var subject = ToolSecrets{
+        .inner = undefined,
+        .gpa = gpa,
+        .io = io,
+        .store = held.store(),
+        .block = block,
+        .asker = log.asker(),
+        .slots = &slots,
+    };
+    defer subject.deinit();
+
+    var reader = GrantReadingRunner{ .seam = subject.seam(), .slots = &slots };
+    subject.inner = reader.runner();
+
+    const result = try subject.runner().dispatch(gpa, io, secret_call, "exec.path.gh");
+    defer gpa.free(result.call_id);
+    defer gpa.free(result.output);
+
+    try testing.expect(!result.is_error);
+    try testing.expectEqualStrings(value, slots[0].value);
+
+    const warned = said.err();
+    try testing.expect(std.mem.indexOf(u8, warned, "GITHUB_TOKEN") != null);
+    try testing.expect(std.mem.indexOf(u8, warned, "not kept out") != null);
+    try testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, warned, value));
 }
 
 test "a project secret named like a provider login does not reach the call" {

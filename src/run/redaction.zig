@@ -51,19 +51,25 @@ pub fn redactionFor(
     }
     for (secrets[named.items.len..]) |*slot| slot.* = .{ .value = "", .source = .credential };
 
-    for (named.items) |one| {
-        if (one.value.len >= chock_core.redact.min_secret_bytes) continue;
-        tty.print(
-            .warn,
-            "chock run: the credential for {s} is shorter than {d} bytes. It is not kept out of " ++
-                "this session's log, and it is not kept out of what this session sends to the " ++
-                "provider. A value that short appears inside ordinary words, so matching it would " ++
-                "replace half of every request.\n",
-            .{ one.name, chock_core.redact.min_secret_bytes },
-        );
-    }
+    for (named.items) |one| warnIfTooShort("credential", one.name, one.value);
 
     return .{ .secrets = secrets };
+}
+
+/// Says that a value went into a redaction slot that will never match it. The
+/// redactor skips anything under `min_secret_bytes`, because a value that short
+/// appears inside ordinary words. Every caller that fills a slot says this, or
+/// the session keeps a secret it does not hide.
+pub fn warnIfTooShort(what: []const u8, name: []const u8, value: []const u8) void {
+    if (value.len == 0 or value.len >= chock_core.redact.min_secret_bytes) return;
+    tty.print(
+        .warn,
+        "chock run: the {s} for {s} is shorter than {d} bytes. It is not kept out of " ++
+            "this session's log, and it is not kept out of what this session sends to the " ++
+            "provider. A value that short appears inside ordinary words, so matching it would " ++
+            "replace half of every request.\n",
+        .{ what, name, chock_core.redact.min_secret_bytes },
+    );
 }
 
 pub const tool_secret_slots: usize = 8;
