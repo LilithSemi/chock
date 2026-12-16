@@ -912,10 +912,10 @@ const FakeRunner = struct {
         ptr: *anyopaque,
         allocator: std.mem.Allocator,
         io: std.Io,
-        args: []const []const u8,
-        _: []const provision.Variable,
+        call: provision.Invocation,
     ) provision.Error!@import("proc.zig").Output {
         const self: *FakeRunner = @ptrCast(@alignCast(ptr));
+        const args = call.args;
         const copy = try self.gpa.alloc([]const u8, args.len);
         for (args, copy) |one, *slot| slot.* = try self.gpa.dupe(u8, one);
         try self.seen.append(self.gpa, copy);

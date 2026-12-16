@@ -995,6 +995,10 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "expr", .module = fix.module("expr") },
             .{ .name = "store", .module = fix.module("store") },
+            // For the ephemeral store, which gives a build phase its mount set
+            // and its Landlock rules. Neither library imports this one.
+            .{ .name = "chock-net", .module = chock_net },
+            .{ .name = "palisade", .module = palisade },
         },
     });
 

@@ -743,10 +743,11 @@ const FakeRunner = struct {
         ptr: *anyopaque,
         allocator: std.mem.Allocator,
         _: std.Io,
-        args: []const []const u8,
-        pins: []const provision.Variable,
+        call: provision.Invocation,
     ) provision.Error!proc.Output {
         const self: *FakeRunner = @ptrCast(@alignCast(ptr));
+        const args = call.args;
+        const pins = call.pins;
 
         const copy = try self.gpa.alloc([]const u8, args.len);
         errdefer self.gpa.free(copy);
