@@ -9,8 +9,8 @@
             .hash = "vulcan-0.0.0-d6EfZFPM4gDb0rIDBl5kNSyLIcCUDF7YsW8QhtRidAKd",
         },
         .phantom = .{
-            .url = "git+https://git.lilithsemi.com/PhantomUI/phantom#d9bc5ccf1036a73489293de9f0859eac2c50096c",
-            .hash = "phantom-0.1.0-HsUDTHnPTwD6TYYeBDNmPaIXdoyLmG1ENXh3xjvcouqu",
+            .url = "git+https://git.lilithsemi.com/PhantomUI/phantom#7fdadf0e5bb639497765db2cd512e012f229d9dc",
+            .hash = "phantom-0.1.0-HsUDTFrPTwCeVzQvjrIoBo1PX6QmwrK6PiyKQxxtjUwX",
         },
         .udev = .{
             .url = "git+https://git.lilithsemi.com/LilithSemi/udev.zig#5b76bbccde9ef7bcb9b6447c0f2454f2ade51733",
