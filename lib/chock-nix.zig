@@ -18,6 +18,7 @@ pub const proc = @import("chock-nix/proc.zig");
 pub const provenance = @import("chock-nix/provenance.zig");
 pub const provision = @import("chock-nix/provision.zig");
 pub const store = @import("chock-nix/store.zig");
+pub const uidmap = @import("chock-nix/uidmap.zig");
 
 test {
     std.testing.refAllDecls(@This());
@@ -32,4 +33,5 @@ test {
     _ = provenance;
     _ = provision;
     _ = store;
+    _ = uidmap;
 }
