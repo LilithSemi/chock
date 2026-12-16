@@ -1011,6 +1011,11 @@ pub fn build(b: *std.Build) void {
     // Same reasoning as run_net_tests above.
     run_nix_tests.skip_foreign_checks = true;
     test_step.dependOn(&run_nix_tests.step);
+    // Kept as a local, and not folded into `module_test_steps.add`, because the
+    // real `nix` suite below adds to this same step: a top-level step can only
+    // be created once, and the helper's own call would be the second.
+    const test_nix_step = b.step("test-nix", "Run the nix evaluation and store library tests only");
+    test_nix_step.dependOn(&run_nix_tests.step);
 
     // A **real `nix`**, driven by the production argument vector. Every other
     // test of a build answers `nix` from a table, which is what
@@ -1045,6 +1050,7 @@ pub fn build(b: *std.Build) void {
     // machine has nothing it can run.
     run_nix_real_tests.skip_foreign_checks = true;
     test_step.dependOn(&run_nix_real_tests.step);
+    test_nix_step.dependOn(&run_nix_real_tests.step);
 
     // OCI image loading is package-owned. Chock keeps only the adapter that
     // reads the container block from chock.zon.
