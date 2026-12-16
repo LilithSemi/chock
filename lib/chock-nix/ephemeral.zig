@@ -3,6 +3,9 @@
 
 const std = @import("std");
 
+const chock_net = @import("chock-net");
+const palisade = @import("palisade");
+
 const provision = @import("provision.zig");
 const FakeRunner = @import("testing.zig").FakeRunner;
 
@@ -87,6 +90,50 @@ pub fn transferRegistration(
     });
     defer loaded.deinit(arena);
     if (!loaded.succeeded()) return error.RegistrationRefused;
+}
+
+/// Binds the session store at `/nix` and each closure path read only under it.
+/// A path that is not there is left out: a bind that fails ends the call, and a
+/// missing path can only make less available inside.
+pub fn mountsFor(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    base: chock_net.Call,
+    layout: Layout,
+    closure: []const []const u8,
+) std.mem.Allocator.Error!chock_net.Call {
+    const held = try arena.alloc([]const u8, closure.len);
+    var held_len: usize = 0;
+    for (closure) |path| {
+        _ = std.Io.Dir.cwd().statFile(io, path, .{}) catch continue;
+        held[held_len] = path;
+        held_len += 1;
+    }
+
+    const mounts = try arena.alloc(palisade.linux.namespace.Mount, base.config.mounts.len + held_len + 1);
+    @memcpy(mounts[0..base.config.mounts.len], base.config.mounts);
+    var next = base.config.mounts.len;
+    mounts[next] = .{ .bind = .{ .source = layout.root, .target = "/nix", .read_only = false } };
+    next += 1;
+    // The closure comes after the store, because palisade binds in list order
+    // and each of these goes on top of it. The read only flag is the whole
+    // guard: a Landlock rule under a writable /nix cannot take write away.
+    for (held[0..held_len]) |path| {
+        mounts[next] = .{ .bind = .{ .source = path, .target = path, .read_only = true } };
+        next += 1;
+    }
+
+    const rules = try arena.alloc(palisade.Sandbox.Rule, base.config.rules.len + 1);
+    @memcpy(rules[0..base.config.rules.len], base.config.rules);
+    rules[base.config.rules.len] = .{
+        .path = "/nix",
+        .access = palisade.linux.landlock.AccessFs.read_write,
+    };
+
+    var call = base;
+    call.config.mounts = mounts;
+    call.config.rules = rules;
+    return call;
 }
 
 test "the layout names every directory nix needs, under the session" {
@@ -231,4 +278,88 @@ test "an empty closure transfers nothing and runs no program" {
     const layout = try layoutFor(arena, "/sessions/01ABC.work");
     try transferRegistration(arena, io, idle.runner(), layout, &.{});
     try testing.expectEqual(@as(usize, 0), idle.calls);
+}
+
+test "the session store is writable at /nix and the closure is read only under it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(io, &buffer);
+    const layout = try layoutFor(arena, buffer[0..len]);
+    try layout.create(io);
+
+    // A real directory and a real file, because a closure holds both and only
+    // a path that is there is bound.
+    try tmp.dir.createDirPath(io, "closure-dir");
+    try tmp.dir.writeFile(io, .{ .sub_path = "closure-file", .data = "x" });
+    const dir_path = try std.fs.path.join(arena, &.{ buffer[0..len], "closure-dir" });
+    const file_path = try std.fs.path.join(arena, &.{ buffer[0..len], "closure-file" });
+
+    const base = chock_net.Call{ .config = .{
+        .root = "/nowhere",
+        .mounts = &.{.{ .bind = .{ .source = "/workspace", .target = "/workspace" } }},
+        .rules = &.{.{ .path = "/workspace", .access = palisade.linux.landlock.AccessFs.read_write }},
+        .cwd = "/",
+        .env = &.{},
+    } };
+
+    const call = try mountsFor(arena, io, base, layout, &.{ dir_path, file_path });
+
+    // What the caller already had stays, and ahead of the store.
+    try testing.expectEqual(@as(usize, 4), call.config.mounts.len);
+    try testing.expectEqualStrings("/workspace", call.config.mounts[0].bind.target);
+
+    try testing.expectEqualStrings(layout.root, call.config.mounts[1].bind.source);
+    try testing.expectEqualStrings("/nix", call.config.mounts[1].bind.target);
+    try testing.expect(!call.config.mounts[1].bind.read_only);
+
+    // Each closure path keeps its own name inside, and comes after the store,
+    // or the store would cover it.
+    try testing.expectEqualStrings(dir_path, call.config.mounts[2].bind.source);
+    try testing.expectEqualStrings(dir_path, call.config.mounts[2].bind.target);
+    try testing.expect(call.config.mounts[2].bind.read_only);
+    try testing.expectEqualStrings(file_path, call.config.mounts[3].bind.source);
+    try testing.expectEqualStrings(file_path, call.config.mounts[3].bind.target);
+    try testing.expect(call.config.mounts[3].bind.read_only);
+
+    // One rule for the store and nothing per path. A read only rule under a
+    // writable /nix adds nothing, which was true on Landlock ABI 7.
+    try testing.expectEqual(@as(usize, 2), call.config.rules.len);
+    try testing.expectEqualStrings("/workspace", call.config.rules[0].path);
+    try testing.expectEqualStrings("/nix", call.config.rules[1].path);
+    try testing.expectEqual(
+        palisade.linux.landlock.AccessFs.read_write,
+        call.config.rules[1].access,
+    );
+}
+
+test "a closure path the collector took is left out rather than ending the call" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(io, &buffer);
+    const layout = try layoutFor(arena, buffer[0..len]);
+    try layout.create(io);
+
+    const base = chock_net.Call{ .config = .{
+        .root = "/nowhere",
+        .mounts = &.{},
+        .rules = &.{},
+        .cwd = "/",
+        .env = &.{},
+    } };
+    const call = try mountsFor(arena, io, base, layout, &.{"/nix/store/gone-forever"});
+    try testing.expectEqual(@as(usize, 1), call.config.mounts.len);
 }
