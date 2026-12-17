@@ -343,6 +343,7 @@ pub fn runSession(
         .host_env = env,
         .environ = environ,
         .mounts = &session_mounts,
+        .session_call = .{ .config = started.sandbox_config },
     };
 
     var provisioning = ProvisionToolRunner{

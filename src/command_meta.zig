@@ -33,4 +33,5 @@ pub const entries = [_]Entry{
     .{ .name = "detach", .summary = "Hand a session to the daemon, which becomes its owner." },
     .{ .name = "askpass", .summary = "Answer a password prompt from git or ssh." },
     .{ .name = "guest", .summary = "Sandbox tool calls inside a microVM. Started by a guest's own init." },
+    .{ .name = "derive", .summary = "Evaluate one attribute to a derivation in a session's own store. Started by a build." },
 };

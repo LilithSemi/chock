@@ -375,6 +375,7 @@ pub const RecordingToolRunner = struct {
     tool_env: *const std.process.Environ.Map,
     calls: usize = 0,
     last_store_paths: []const []const u8 = &.{},
+    last_read_only_mounts: []const chock_core.tools.ToolchainMount = &.{},
     last_path: []const u8 = "",
 
     pub fn runner(self: *RecordingToolRunner) chock_core.Loop.ToolRunner {
@@ -395,6 +396,7 @@ pub const RecordingToolRunner = struct {
         const self: *RecordingToolRunner = @ptrCast(@alignCast(ptr));
         self.calls += 1;
         self.last_store_paths = self.context.store_paths;
+        self.last_read_only_mounts = self.context.read_only_mounts;
         self.last_path = self.tool_env.get("PATH") orelse "";
         return .{
             .call_id = try gpa.dupe(u8, call.call_id),

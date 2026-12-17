@@ -26,6 +26,7 @@ test {
     _ = build;
     _ = DevShell;
     _ = dev_env;
+    _ = ephemeral;
     _ = eval;
     _ = fetch;
     _ = inputs;

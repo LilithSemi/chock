@@ -142,13 +142,18 @@ because a hand written derivation can name any builder, so building a path
 nobody evaluated here would be running a program of the model's choosing on
 your machine with a content hash in front of it.
 
-What that evaluation authorised is what your machine builds. The derivation
-it computed is written into your own store first, through your Nix daemon, and
-the store is asked where it put it: an answer that is not the path Chock
-computed is refused there and then. Chock then hands `nix` that
-derivation path and never the attribute, so the attribute is read once. Your
-Nix and Chock's evaluator cannot read one expression differently between the
-two moments, and an unpinned reference cannot move between them.
+That evaluation runs as `chock derive`, in a sandbox of its own whose `/nix`
+is the session's store. An object an evaluation writes has to land at the
+absolute path the evaluation computed, or the evaluation cannot read it back,
+so the store it writes to is the store it names.
+
+What that evaluation authorised is what your machine builds. The derivation it
+computed is written into the session's store, and the store is asked where it
+put it: an answer that is not the path Chock computed is refused there and
+then. Chock then hands `nix` that derivation path and never the attribute, so
+the attribute is read once. Your Nix and Chock's evaluator cannot read one
+expression differently between the two moments, and an unpinned reference
+cannot move between them.
 
 The evaluation says what goes into the build, and never what comes out. The
 builder runs under your Nix, and a substituter may answer for an output instead
@@ -295,8 +300,8 @@ substituters off and a fixed output derivation still fetches with it set, so
 Chock does not pass it and your binary cache keeps working. A host Chock's
 reader did not find is a host nobody was asked about.
 
-A build needs your Nix daemon, because that is what takes the derivation in. A
-machine with no daemon builds nothing here and says so.
+A build asks your Nix daemon for nothing. The session's own store takes the
+derivation in, and the build runs against that store.
 
 ## Where your flake inputs come from
 
@@ -343,11 +348,11 @@ takes no object.
 
 ## Where it runs, and what it costs
 
-The build runs on your machine, outside the sandbox, because the sandbox has no
-daemon, no network and no writable cache directory. What it produced is mounted
-by every tool call after that one and is on their `PATH`, which is the same road
-a provisioned program takes. A background task or a subagent that was already
-running does not get it, and nothing survives the session.
+The build runs on your machine, in sandboxes of its own, against a store the
+session owns. What it produced is mounted by every tool call after that one and
+is on their `PATH`, which is the same road a provisioned program takes. A
+background task or a subagent that was already running does not get it, and
+nothing survives the session.
 
 A program out of a build asks under `exec.nix.store.*` when the agent runs it,
 and not under `exec.devshell.*`. The dev shell is the toolchain your project

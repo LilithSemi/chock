@@ -29,6 +29,7 @@ const doctor_cmd = @import("doctor.zig");
 const askpass_cmd = @import("askpass.zig");
 const worker_cmd = @import("worker.zig");
 const guest_cmd = @import("guest.zig");
+const derive_cmd = @import("derive.zig");
 const interrupt = @import("interrupt.zig");
 const tty = @import("tty.zig");
 const ui = @import("ui.zig");
@@ -287,6 +288,11 @@ pub const commands = [_]Command{
         .name = "guest",
         .summary = "Sandbox tool calls inside a microVM. Started by a guest's own init.",
         .run = guest_cmd.main,
+    },
+    .{
+        .name = "derive",
+        .summary = "Evaluate one attribute to a derivation in a session's own store. Started by a build.",
+        .run = derive_cmd.main,
     },
 };
 

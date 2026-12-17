@@ -105,6 +105,7 @@ pub const default_max_session_bytes: u64 = 256 << 20;
 pub const WriteError = error{
     SessionStoreFull,
     StorePathNotExpected,
+    StoreObjectNotWritten,
 };
 
 pub const Budget = struct {
@@ -180,6 +181,234 @@ pub const DaemonWriter = struct {
         };
     }
 };
+
+/// What the eval child is asked. Every path in it is one the child sees inside
+/// its own namespace, where the session store is `/nix/store`.
+pub const DeriveRequest = struct {
+    workspace_root: []const u8,
+    installable: []const u8,
+    expression: []const u8,
+    nix_store_program: []const u8,
+    /// Where the child writes its answer. Nothing an expression can do writes a
+    /// file at a path of its own choosing, so this file holds the child's own
+    /// words and nothing else.
+    answer_path: []const u8,
+    inputs: []const []const u8 = &.{},
+    max_object_bytes: u64,
+    max_session_bytes: u64,
+};
+
+/// The answer file, beside the store in the session's own `/nix`. The child
+/// sees that directory at `answer_inside` and the parent reads the same file
+/// under `Layout.root`.
+pub const answer_name = "derive-answer";
+pub const answer_inside = "/nix/" ++ answer_name;
+
+/// The command line that asks one child for one derivation. The request
+/// travels in argv because the child is spawned with no stdin of its own.
+pub fn deriveArgv(
+    arena: std.mem.Allocator,
+    self_exe: []const u8,
+    request: DeriveRequest,
+) std.mem.Allocator.Error![]const []const u8 {
+    var argv: std.ArrayList([]const u8) = .empty;
+    errdefer argv.deinit(arena);
+
+    try argv.appendSlice(arena, &.{ self_exe, "derive" });
+    try argv.appendSlice(arena, &.{ "--workspace", request.workspace_root });
+    try argv.appendSlice(arena, &.{ "--installable", request.installable });
+    try argv.appendSlice(arena, &.{ "--nix-store", request.nix_store_program });
+    try argv.appendSlice(arena, &.{ "--answer", request.answer_path });
+    try argv.appendSlice(arena, &.{
+        "--max-object-bytes",
+        try std.fmt.allocPrint(arena, "{d}", .{request.max_object_bytes}),
+    });
+    try argv.appendSlice(arena, &.{
+        "--max-session-bytes",
+        try std.fmt.allocPrint(arena, "{d}", .{request.max_session_bytes}),
+    });
+    for (request.inputs) |one| try argv.appendSlice(arena, &.{ "--input", one });
+    // Last, and it takes the rest of the line, so an expression that holds a
+    // space needs no quoting.
+    try argv.appendSlice(arena, &.{ "--expression", request.expression });
+    return argv.items;
+}
+
+/// What one eval child answered.
+pub const Derived = union(enum) {
+    derivation: []const u8,
+    inputs_missing,
+    refused: []const u8,
+    /// Output that is none of the three shapes, which is a fault of Chock and
+    /// never of the project.
+    unreadable,
+};
+
+/// Reads the child's answer out of the answer file. The first line is the word
+/// and the rest is the reason, if the word takes one. The child writes this
+/// file and the evaluation it runs cannot, so the first line is read strictly
+/// and never searched for.
+pub fn derivedFrom(answer: []const u8) Derived {
+    const word = "derivation ";
+    const end = std.mem.indexOfScalar(u8, answer, '\n') orelse answer.len;
+    const line = std.mem.trim(u8, answer[0..end], " \t\r");
+    const rest = if (end == answer.len) "" else answer[end + 1 ..];
+
+    if (std.mem.eql(u8, line, "inputs-missing")) return .inputs_missing;
+    if (std.mem.eql(u8, line, "refused")) return .{ .refused = std.mem.trim(u8, rest, " \t\r\n") };
+    if (std.mem.startsWith(u8, line, word)) {
+        const path = std.mem.trim(u8, line[word.len..], " \t");
+        if (path.len != 0) return .{ .derivation = path };
+    }
+    return .unreadable;
+}
+
+/// Writes one `nix-archive-1` archive out as files at `target`. The evaluation
+/// that made the archive is Chock's own, so a shape this does not understand is
+/// a fault of Chock and never of the project.
+pub fn unpackArchive(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    target: []const u8,
+    bytes: []const u8,
+) anyerror!void {
+    var archive: Archive = .{ .arena = arena, .io = io, .bytes = bytes };
+    try archive.expect("nix-archive-1");
+    try archive.node(target, 0);
+    if (archive.at != bytes.len) return WriteError.StoreObjectNotWritten;
+}
+
+/// A reader over an archive's parts. Each part is a length and its bytes,
+/// padded to eight, and the grammar is the one `nix-store --dump` writes.
+const Archive = struct {
+    arena: std.mem.Allocator,
+    io: std.Io,
+    bytes: []const u8,
+    at: usize = 0,
+
+    /// How deep a source tree may nest. A real one is far below this, and an
+    /// archive that asks for more is refused rather than taking the stack.
+    const max_depth: usize = 64;
+
+    fn next(self: *Archive) WriteError![]const u8 {
+        if (self.bytes.len - self.at < 8) return WriteError.StoreObjectNotWritten;
+        const length = std.mem.readInt(u64, self.bytes[self.at..][0..8], .little);
+        self.at += 8;
+        if (length > self.bytes.len - self.at) return WriteError.StoreObjectNotWritten;
+        const held = self.bytes[self.at..][0..@intCast(length)];
+        self.at += held.len;
+        const padding = (8 - held.len % 8) % 8;
+        if (padding > self.bytes.len - self.at) return WriteError.StoreObjectNotWritten;
+        self.at += padding;
+        return held;
+    }
+
+    fn expect(self: *Archive, word: []const u8) WriteError!void {
+        if (!std.mem.eql(u8, try self.next(), word)) return WriteError.StoreObjectNotWritten;
+    }
+
+    fn node(self: *Archive, target: []const u8, depth: usize) anyerror!void {
+        if (depth > max_depth) return WriteError.StoreObjectNotWritten;
+        try self.expect("(");
+        try self.expect("type");
+        const kind = try self.next();
+
+        if (std.mem.eql(u8, kind, "regular")) {
+            var word = try self.next();
+            var executable = false;
+            if (std.mem.eql(u8, word, "executable")) {
+                try self.expect("");
+                executable = true;
+                word = try self.next();
+            }
+            if (!std.mem.eql(u8, word, "contents")) return WriteError.StoreObjectNotWritten;
+            try std.Io.Dir.cwd().writeFile(self.io, .{
+                .sub_path = target,
+                .data = try self.next(),
+                .flags = .{
+                    .permissions = if (executable) .executable_file else .default_file,
+                },
+            });
+        } else if (std.mem.eql(u8, kind, "symlink")) {
+            try self.expect("target");
+            try std.Io.Dir.cwd().symLink(self.io, try self.next(), target, .{});
+        } else if (std.mem.eql(u8, kind, "directory")) {
+            try std.Io.Dir.cwd().createDirPath(self.io, target);
+            // Entries rise in name order, which is what an archive holds. A
+            // repeated name could name a symlink and then a directory, and the
+            // second write would go through the first and land outside.
+            var last: []const u8 = "";
+            while (true) {
+                const word = try self.next();
+                if (std.mem.eql(u8, word, ")")) return;
+                if (!std.mem.eql(u8, word, "entry")) return WriteError.StoreObjectNotWritten;
+                try self.expect("(");
+                try self.expect("name");
+                const name = try self.next();
+                if (!isPlainName(name)) return WriteError.StoreObjectNotWritten;
+                if (!std.mem.lessThan(u8, last, name)) return WriteError.StoreObjectNotWritten;
+                last = name;
+                try self.expect("node");
+                try self.node(try std.fs.path.join(self.arena, &.{ target, name }), depth + 1);
+                try self.expect(")");
+            }
+        } else return WriteError.StoreObjectNotWritten;
+
+        try self.expect(")");
+    }
+};
+
+/// Whether an entry stays in the directory it is named in. A name that climbs
+/// or carries a separator would write outside the store path.
+fn isPlainName(name: []const u8) bool {
+    if (name.len == 0) return false;
+    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
+    return std.mem.indexOfAny(u8, name, "/\\\x00") == null;
+}
+
+/// The archive of one regular file, which is what nix hashes to register a text
+/// or a flat object. Each part is a length and its bytes, padded to eight.
+pub fn narOfRegularFile(
+    arena: std.mem.Allocator,
+    bytes: []const u8,
+) std.mem.Allocator.Error![]u8 {
+    var archive: std.ArrayList(u8) = .empty;
+    errdefer archive.deinit(arena);
+    for ([_][]const u8{ "nix-archive-1", "(", "type", "regular", "contents" }) |word| {
+        try appendPadded(arena, &archive, word);
+    }
+    try appendPadded(arena, &archive, bytes);
+    try appendPadded(arena, &archive, ")");
+    return archive.toOwnedSlice(arena);
+}
+
+fn appendPadded(
+    arena: std.mem.Allocator,
+    archive: *std.ArrayList(u8),
+    bytes: []const u8,
+) std.mem.Allocator.Error!void {
+    var length: [8]u8 = undefined;
+    std.mem.writeInt(u64, &length, bytes.len, .little);
+    try archive.appendSlice(arena, &length);
+    try archive.appendSlice(arena, bytes);
+    try archive.appendNTimes(arena, 0, (8 - bytes.len % 8) % 8);
+}
+
+/// The path, its archive hash and size, what built it, and its references, one
+/// to a line. This is what `nix-store --dump-db` writes and `--load-db` reads.
+pub fn appendRegistration(
+    arena: std.mem.Allocator,
+    records: *std.ArrayList(u8),
+    path: []const u8,
+    archive: []const u8,
+    references: []const []const u8,
+) std.mem.Allocator.Error!void {
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(archive, &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    try records.print(arena, "{s}\n{s}\n{d}\n\n{d}\n", .{ path, &hex, archive.len, references.len });
+    for (references) |one| try records.print(arena, "{s}\n", .{one});
+}
 
 pub const Writing = struct {
     writer: StoreWriter,
@@ -543,6 +772,13 @@ pub fn writeRefusal(
                 "ran. Tell the user, because this is the machine and not your request.",
             .{installable},
         ),
+        WriteError.StoreObjectNotWritten => try std.fmt.allocPrint(
+            allocator,
+            "{s} was not built: the derivation could not be put in this session's own Nix " ++
+                "store, so nothing ran. Tell the user, because this is the machine and not " ++
+                "your request.",
+            .{installable},
+        ),
         // Both spellings reach here: proc.zig maps the standard library's own to OutputTooLong, and a path that has not mapped it yet arrives as StreamTooLong. Either way the evaluation finished and only the reading of its output stopped, so this is Chock's own bound and not a fault in the expression.
         error.OutputTooLong, error.StreamTooLong => try std.fmt.allocPrint(
             allocator,
@@ -848,6 +1084,81 @@ test "a flake reference that would break out of a string or an argument is refus
     try checkFlakeRef("/home/someone/project");
 }
 
+test "the request to one eval child ends with the expression and names each input once" {
+    const gpa = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const inputs = [_][]const u8{ "/nix/store/aaa-one", "/nix/store/bbb-two" };
+    const argv = try deriveArgv(arena, "/nix/store/ccc-chock/bin/chock", .{
+        .workspace_root = "/work",
+        .installable = "/work#packages.default",
+        .expression = "(builtins.getFlake \"/work\").\"packages\".\"default\"",
+        .nix_store_program = "/nix/store/ddd-nix/bin/nix-store",
+        .answer_path = answer_inside,
+        .inputs = &inputs,
+        .max_object_bytes = 11,
+        .max_session_bytes = 22,
+    });
+
+    try testing.expectEqualStrings("/nix/store/ccc-chock/bin/chock", argv[0]);
+    try testing.expectEqualStrings("derive", argv[1]);
+    try testing.expectEqualStrings("--expression", argv[argv.len - 2]);
+    try testing.expectEqualStrings(
+        "(builtins.getFlake \"/work\").\"packages\".\"default\"",
+        argv[argv.len - 1],
+    );
+
+    var named: usize = 0;
+    for (argv, 0..) |one, at| {
+        if (!std.mem.eql(u8, one, "--input")) continue;
+        try testing.expectEqualStrings(inputs[named], argv[at + 1]);
+        named += 1;
+    }
+    try testing.expectEqual(inputs.len, named);
+
+    try testing.expectEqualStrings("11", valueAfter(argv, "--max-object-bytes").?);
+    try testing.expectEqualStrings("22", valueAfter(argv, "--max-session-bytes").?);
+    try testing.expectEqualStrings("/work", valueAfter(argv, "--workspace").?);
+    try testing.expectEqualStrings(
+        "/nix/store/ddd-nix/bin/nix-store",
+        valueAfter(argv, "--nix-store").?,
+    );
+    try testing.expectEqualStrings(answer_inside, valueAfter(argv, "--answer").?);
+}
+
+fn valueAfter(argv: []const []const u8, name: []const u8) ?[]const u8 {
+    for (argv, 0..) |one, at| {
+        if (std.mem.eql(u8, one, name) and at + 1 < argv.len) return argv[at + 1];
+    }
+    return null;
+}
+
+test "each shape the eval child answers with is read back, and anything else is a fault of Chock" {
+    const answered = derivedFrom("derivation " ++ example_drv ++ "\n");
+    try testing.expectEqualStrings(example_drv, answered.derivation);
+
+    try testing.expect(derivedFrom("inputs-missing\n") == .inputs_missing);
+
+    const refused = derivedFrom("refused\nit did not evaluate.\nthe second line.\n");
+    try testing.expectEqualStrings("it did not evaluate.\nthe second line.", refused.refused);
+
+    try testing.expect(derivedFrom("nix: warning: something\n") == .unreadable);
+    try testing.expect(derivedFrom("derivation \n") == .unreadable);
+
+    // The first line is the whole answer. An expression that printed a line of
+    // its own could name any derivation, so a later line is never read as one.
+    try testing.expect(derivedFrom("warning: dumping\nderivation " ++ example_drv ++ "\n") == .unreadable);
+    const named_in_a_reason = derivedFrom("refused\nderivation " ++ example_drv ++ "\n");
+    try testing.expectEqualStrings("derivation " ++ example_drv, named_in_a_reason.refused);
+}
+
+test "a child that answered nothing at all is a fault of Chock" {
+    try testing.expect(derivedFrom("") == .unreadable);
+    try testing.expect(derivedFrom("\n") == .unreadable);
+}
+
 test "the host is told to realise the derivation this session wrote, and never an installable" {
     const gpa = testing.allocator;
 
@@ -905,6 +1216,133 @@ test "the host is told to realise the derivation this session wrote, and never a
     try testing.expectEqualStrings("/work#packages.x86_64-linux.default", built.provided.installable);
 
     try testing.expect(driver.seam.vtable.build_paths == null);
+}
+
+/// The archive hash and size of one regular file holding `hello`, which
+/// `nix-hash --type sha256` answers for the same file on disk.
+const hello_archive_hash = "0a430879c266f8b57f4092a0f935cf3facd48bbccde5760d4748ca405171e969";
+
+test "one object's record names its path, its archive hash and its references" {
+    const gpa = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const archive = try narOfRegularFile(arena, "hello");
+    var records: std.ArrayList(u8) = .empty;
+    try appendRegistration(arena, &records, example_drv, archive, &.{example_out});
+
+    try testing.expectEqualStrings(
+        example_drv ++ "\n" ++ hello_archive_hash ++ "\n120\n\n1\n" ++ example_out ++ "\n",
+        records.items,
+    );
+}
+
+const archive_zeros = "\x00\x00\x00\x00\x00\x00\x00";
+
+/// One archive part: a little endian length, the bytes, and zero padding to
+/// eight. The parts below are the shape `nix-store --dump` writes.
+inline fn archivePart(comptime text: []const u8) []const u8 {
+    comptime {
+        const padding = (8 - text.len % 8) % 8;
+        return &(std.mem.toBytes(@as(u64, text.len)) ++
+            text[0..text.len].* ++ archive_zeros[0..padding].*);
+    }
+}
+
+/// A directory holding one executable file and one symlink to it.
+const probe_archive = archivePart("nix-archive-1") ++
+    archivePart("(") ++ archivePart("type") ++ archivePart("directory") ++
+    archivePart("entry") ++ archivePart("(") ++
+    archivePart("name") ++ archivePart("a") ++ archivePart("node") ++
+    archivePart("(") ++ archivePart("type") ++ archivePart("regular") ++
+    archivePart("executable") ++ archivePart("") ++
+    archivePart("contents") ++ archivePart("x") ++ archivePart(")") ++
+    archivePart(")") ++
+    archivePart("entry") ++ archivePart("(") ++
+    archivePart("name") ++ archivePart("l") ++ archivePart("node") ++
+    archivePart("(") ++ archivePart("type") ++ archivePart("symlink") ++
+    archivePart("target") ++ archivePart("a") ++ archivePart(")") ++
+    archivePart(")") ++
+    archivePart(")");
+
+test "a tree is unpacked as files, and a truncated archive is refused" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buffer[0..try tmp.dir.realPath(io, &buffer)];
+
+    const unpacked = try std.fs.path.join(arena, &.{
+        base,
+        std.fs.path.basename(example_out),
+    });
+    try unpackArchive(arena, io, unpacked, probe_archive);
+
+    const file = try std.fs.path.join(arena, &.{ unpacked, "a" });
+    try testing.expectEqualStrings("x", try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        file,
+        arena,
+        .limited(8),
+    ));
+    const stat = try std.Io.Dir.cwd().statFile(io, file, .{});
+    try testing.expect(stat.permissions.toMode() & 0o100 != 0);
+
+    const link = try std.fs.path.join(arena, &.{ unpacked, "l" });
+    var link_buffer: [8]u8 = undefined;
+    const read = try std.Io.Dir.cwd().readLink(io, link, &link_buffer);
+    try testing.expectEqualStrings("a", link_buffer[0..read]);
+
+    // The length of the last part says more bytes than the archive holds.
+    const broken = try std.fs.path.join(arena, &.{
+        base,
+        std.fs.path.basename(example_drv),
+    });
+    try testing.expectError(
+        WriteError.StoreObjectNotWritten,
+        unpackArchive(arena, io, broken, probe_archive[0 .. probe_archive.len - 8]),
+    );
+}
+
+/// Entry `a` as a symlink to another directory, then entry `a` again as a
+/// directory. Writing the second one through the first would land outside.
+const repeated_archive = archivePart("nix-archive-1") ++
+    archivePart("(") ++ archivePart("type") ++ archivePart("directory") ++
+    archivePart("entry") ++ archivePart("(") ++
+    archivePart("name") ++ archivePart("a") ++ archivePart("node") ++
+    archivePart("(") ++ archivePart("type") ++ archivePart("symlink") ++
+    archivePart("target") ++ archivePart("/tmp") ++ archivePart(")") ++
+    archivePart(")") ++
+    archivePart("entry") ++ archivePart("(") ++
+    archivePart("name") ++ archivePart("a") ++ archivePart("node") ++
+    archivePart("(") ++ archivePart("type") ++ archivePart("directory") ++
+    archivePart(")") ++
+    archivePart(")") ++
+    archivePart(")");
+
+test "an archive that names one entry twice is refused" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buffer[0..try tmp.dir.realPath(io, &buffer)];
+
+    const unpacked = try std.fs.path.join(arena, &.{ base, std.fs.path.basename(example_out) });
+    try testing.expectError(
+        WriteError.StoreObjectNotWritten,
+        unpackArchive(arena, io, unpacked, repeated_archive),
+    );
 }
 
 test "a derivation the store puts at another path is refused, and nothing is produced" {

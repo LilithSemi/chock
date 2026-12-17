@@ -64,6 +64,48 @@ pub fn loadArgv(arena: std.mem.Allocator) std.mem.Allocator.Error![]const []cons
     return argv;
 }
 
+/// The session's own store, as nix names a store that is not the host's. Nix
+/// looks under this root for `nix/store` and for the database beside it, which
+/// is what `Layout` makes.
+pub fn storeArg(arena: std.mem.Allocator, layout: Layout) std.mem.Allocator.Error![]u8 {
+    return std.fmt.allocPrint(arena, "local?root={s}", .{layout.session});
+}
+
+/// Asks the session's own store what one derivation built. A query reads the
+/// database and writes nothing, so it needs no daemon and no build user.
+pub fn outputsArgv(
+    arena: std.mem.Allocator,
+    layout: Layout,
+    drv_path: []const u8,
+) std.mem.Allocator.Error![]const []const u8 {
+    const argv = try arena.alloc([]const u8, 6);
+    argv[0] = "--store";
+    argv[1] = try storeArg(arena, layout);
+    argv[2] = "--query";
+    argv[3] = "--outputs";
+    argv[4] = "--";
+    argv[5] = drv_path;
+    return argv;
+}
+
+/// Asks the session's own store for everything the given paths need to run.
+/// An output names its dependencies by store path, so the output alone cannot
+/// run.
+pub fn requisitesArgv(
+    arena: std.mem.Allocator,
+    layout: Layout,
+    paths: []const []const u8,
+) std.mem.Allocator.Error![]const []const u8 {
+    const argv = try arena.alloc([]const u8, paths.len + 5);
+    argv[0] = "--store";
+    argv[1] = try storeArg(arena, layout);
+    argv[2] = "--query";
+    argv[3] = "--requisites";
+    argv[4] = "--";
+    @memcpy(argv[5..], paths);
+    return argv;
+}
+
 /// Copies the registration of exactly `paths` into the session's database. It
 /// reads the host's own database file and asks the host daemon for nothing.
 pub fn transferRegistration(
@@ -136,7 +178,7 @@ pub fn mountsFor(
     return call;
 }
 
-pub const Phase = enum { bootstrap, build };
+pub const Phase = enum { eval, bootstrap, build };
 
 /// The settings one phase runs with. The build phase carries no substituter,
 /// so a path it did not already have cannot arrive while the data is present.
@@ -148,12 +190,21 @@ pub fn environFor(
 ) std.mem.Allocator.Error![]const provision.Variable {
     var config: std.ArrayList(u8) = .empty;
     try config.appendSlice(arena, "sandbox = true\n");
+
+    var vars: std.ArrayList(provision.Variable) = .empty;
+    // The eval phase runs Chock and not nix, and the registration it makes
+    // finds the store and the database at the places nix looks by default,
+    // because the session's own `/nix` is bound there.
+    if (phase == .eval) {
+        try vars.append(arena, .{ .name = "NIX_CONFIG", .value = config.items });
+        return vars.items;
+    }
+
     if (!daemon) try config.appendSlice(arena, "build-users-group =\n");
     // Nix reads NIX_CONFIG after every configuration file, so this one line
     // also clears what a file added with `extra-substituters`.
     if (phase == .build) try config.appendSlice(arena, "substituters =\n");
 
-    var vars: std.ArrayList(provision.Variable) = .empty;
     try vars.append(arena, .{ .name = "NIX_STATE_DIR", .value = layout.state });
     try vars.append(arena, .{ .name = "NIX_CONFIG", .value = config.items });
     if (daemon) try vars.append(arena, .{ .name = "NIX_REMOTE", .value = "daemon" });
@@ -266,6 +317,35 @@ test "the dump names exactly the closure, and the load is fed by stdin" {
     try testing.expectEqualStrings("the database dump", fake.seen.items[1].stdin);
     try testing.expectEqualStrings("--load-db", fake.seen.items[1].args[0]);
     try testing.expectEqual(@as(usize, 1), fake.seen.items[1].pins);
+}
+
+test "a query of what a build produced names the session's own store and never the host's" {
+    const gpa = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const layout = try layoutFor(arena, "/sessions/01ABC.work");
+    try testing.expectEqualStrings("local?root=/sessions/01ABC.work", try storeArg(arena, layout));
+
+    const outputs = try outputsArgv(arena, layout, "/nix/store/aaa-p.drv");
+    try testing.expectEqualStrings("--store", outputs[0]);
+    try testing.expectEqualStrings("local?root=/sessions/01ABC.work", outputs[1]);
+    try testing.expectEqualStrings("--query", outputs[2]);
+    try testing.expectEqualStrings("--outputs", outputs[3]);
+    try testing.expectEqualStrings("/nix/store/aaa-p.drv", outputs[5]);
+
+    const paths = [_][]const u8{ "/nix/store/bbb-one", "/nix/store/ccc-two" };
+    const requisites = try requisitesArgv(arena, layout, &paths);
+    try testing.expectEqualStrings("--requisites", requisites[3]);
+    try testing.expectEqualStrings("/nix/store/bbb-one", requisites[5]);
+    try testing.expectEqualStrings("/nix/store/ccc-two", requisites[6]);
+    try testing.expectEqual(@as(usize, 7), requisites.len);
+
+    // The separator is there, because a store path may not be read as a flag.
+    for ([_][]const []const u8{ outputs, requisites }) |argv| {
+        try testing.expectEqualStrings("--", argv[4]);
+    }
 }
 
 test "a dump the host refuses is a refusal and never an empty database" {
@@ -423,6 +503,25 @@ test "the build phase names no substituter and no host daemon" {
     for (vars) |one| try testing.expect(!std.mem.startsWith(u8, one.value, "/nix/"));
 }
 
+test "the eval phase names no host daemon and no substituter" {
+    const gpa = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const layout = try layoutFor(arena, "/sessions/01ABC.work");
+    const vars = try environFor(arena, layout, .eval, false);
+
+    try testing.expectEqual(@as(?[]const u8, null), valueOf(vars, "NIX_REMOTE"));
+    try testing.expectEqual(@as(?[]const u8, null), valueOf(vars, "NIX_STATE_DIR"));
+
+    const config = valueOf(vars, "NIX_CONFIG").?;
+    try testing.expect(setsLine(config, "sandbox = true"));
+    try testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, config, "substituters"));
+
+    for (vars) |one| try testing.expect(!std.mem.startsWith(u8, one.value, "/nix/"));
+}
+
 test "the bootstrap phase may substitute and the build phase may not" {
     const gpa = testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -455,4 +554,10 @@ test "a daemon inside is reached by the session's own socket" {
     // The socket is the session's, which nix finds under NIX_STATE_DIR, so no
     // value may name the host's.
     for (vars) |one| try testing.expect(!std.mem.startsWith(u8, one.value, "/nix/"));
+}
+
+test {
+    // A function body is only checked where it is referenced, so a pub
+    // function no caller has yet would never compile without this.
+    testing.refAllDecls(@This());
 }

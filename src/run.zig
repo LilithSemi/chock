@@ -1432,6 +1432,7 @@ pub fn start(
         env,
         dev_shell_dir,
         workspace.workPath(),
+        paths.work,
         nix_caps,
         flake_inputs,
     );
@@ -2631,6 +2632,13 @@ test "one locked handle reaches every asker, and one that missed it runs nothing
         .host_env = &tool_env,
         .environ = .empty,
         .mounts = &mounts,
+        .session_call = .{ .config = .{
+            .root = "/",
+            .cwd = "/",
+            .env = &.{},
+            .mounts = &.{},
+            .rules = &.{},
+        } },
         .asker = .{ .arbiter = log.asker().arbiter },
     };
 
