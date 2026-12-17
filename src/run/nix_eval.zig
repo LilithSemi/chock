@@ -190,6 +190,7 @@ fn testNixEvalRunner(
 const default_nix_caps = chock_policy.nix.Resolved{
     .max_object_bytes = chock_policy.nix.default_max_object_bytes,
     .max_session_bytes = chock_policy.nix.default_max_session_bytes,
+    .max_store_bytes = chock_policy.nix.default_max_store_bytes,
 };
 
 fn evaluateThrough(

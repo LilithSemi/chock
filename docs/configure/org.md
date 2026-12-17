@@ -73,7 +73,8 @@ narrow a number. A bundle therefore carries four blocks of its own:
   way to see the cap from inside its own sandbox. `chock doctor` reports the
   ceiling, resolved against the machine it runs on.
 - `nix` sets the most a session of this installation may add to the Nix store:
-  how large one object may be, and how much a whole session may add in total.
+  how large one object may be, how much a whole session may add in total, and
+  how large the session's own store may grow.
   [Nix store byte caps](#nix-store-byte-caps) below has the block itself. A
   project above the bundle's number is held to it and is not refused.
 - `sandbox` sets which ways of sandboxing a session may use, as
@@ -144,6 +145,7 @@ store:
     .nix = .{
         .max_object_bytes = "16MiB",
         .max_session_bytes = "256MiB",
+        .max_store_bytes = "16GiB",
     },
 }
 ```
@@ -156,7 +158,10 @@ object, and every build of one session spends against that same number. A
 build whose derivation would pass it is refused while it is being written, so
 nothing is built.
 
-Neither field takes a percentage, because a store object has no quantity on the
+`max_store_bytes` bounds how large the session's own store may grow, because
+each session builds into a store of its own and not the host's.
+
+No field takes a percentage, because a store object has no quantity on the
 machine to be a share of. A percentage here is refused when the file is read,
 with a message that says why. Each field is a bare number, or a number with a
 unit this reader knows: `B`, `KiB`, `MiB`, `GiB`, `TiB`.

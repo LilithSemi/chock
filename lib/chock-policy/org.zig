@@ -226,8 +226,8 @@ pub const Diagnostic = union(enum) {
                 .{ ceiling.field, limits_mod.reasonText(ceiling.reason) },
             ),
             .nix_ceiling_names_nothing => try writer.writeAll(
-                "the org policy bundle's nix ceiling names neither max_object_bytes nor " ++
-                    "max_session_bytes, so it caps nothing. Name at least one, or remove the block.",
+                "the org policy bundle's nix ceiling names none of max_object_bytes, " ++
+                    "max_session_bytes, or max_store_bytes, so it caps nothing. Name at least one, or remove the block.",
             ),
             .invalid_nix_ceiling => |ceiling| try writer.print(
                 "the org policy bundle's nix ceiling names a {s} field that {s}",
@@ -426,7 +426,9 @@ fn validate(bundle: Bundle, diag: ?*?Diagnostic) ParseError!void {
     }
 
     if (bundle.nix) |ceiling| {
-        if (ceiling.max_object_bytes == null and ceiling.max_session_bytes == null) {
+        if (ceiling.max_object_bytes == null and ceiling.max_session_bytes == null and
+            ceiling.max_store_bytes == null)
+        {
             _ = note(diag, .nix_ceiling_names_nothing);
             return error.InvalidNixCeilingEmpty;
         }
@@ -439,6 +441,12 @@ fn validate(bundle: Bundle, diag: ?*?Diagnostic) ParseError!void {
         if (ceiling.max_session_bytes) |text| {
             _ = nix_mod.parseBytes(text) catch |err| {
                 _ = note(diag, .{ .invalid_nix_ceiling = .{ .field = "max_session_bytes", .reason = err } });
+                return error.InvalidNixCeilingSetting;
+            };
+        }
+        if (ceiling.max_store_bytes) |text| {
+            _ = nix_mod.parseBytes(text) catch |err| {
+                _ = note(diag, .{ .invalid_nix_ceiling = .{ .field = "max_store_bytes", .reason = err } });
                 return error.InvalidNixCeilingSetting;
             };
         }
@@ -1008,6 +1016,22 @@ test "a bundle carries a limits ceiling, and one that caps nothing is refused" {
     defer gpa.free(empty_text);
     try testing.expect(std.mem.indexOf(u8, empty_text, "processes") != null);
     try testing.expect(std.mem.indexOf(u8, empty_text, "memory") != null);
+}
+
+test "a nix ceiling naming only the store bound is accepted and not called empty" {
+    const gpa = testing.allocator;
+
+    const store_only = try parse(gpa, ".{ .nix = .{ .max_store_bytes = \"8GiB\" } }", null);
+    defer destroy(gpa, store_only);
+    try testing.expectEqualStrings("8GiB", store_only.nix.?.max_store_bytes.?);
+
+    var diag: ?Diagnostic = null;
+    defer if (diag) |*d| d.deinit(gpa);
+    try testing.expectError(
+        error.InvalidNixCeilingSetting,
+        parse(gpa, ".{ .nix = .{ .max_store_bytes = \"not a number\" } }", &diag),
+    );
+    try testing.expectEqualStrings("max_store_bytes", diag.?.invalid_nix_ceiling.field);
 }
 
 test "a limits ceiling that cannot parse is refused when the bundle is read" {

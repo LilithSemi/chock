@@ -29,6 +29,10 @@ pub const default_max_object_bytes: u64 = 16 << 20;
 
 pub const default_max_session_bytes: u64 = 256 << 20;
 
+/// A stdenv closure is about 2 GB, so this holds several builds and still
+/// refuses one that would fill the disk.
+pub const default_max_store_bytes: u64 = 16 << 30;
+
 /// At most this many stores or machines in one list. A project that needs
 /// more has named a set it cannot be checking by hand.
 pub const max_provenance_entries: usize = 32;
@@ -44,6 +48,7 @@ pub const Provenance = struct {
 pub const Nix = struct {
     max_object_bytes: ?u64 = null,
     max_session_bytes: ?u64 = null,
+    max_store_bytes: ?u64 = null,
     /// The attribute under `devShells.<system>`. Null is `default`.
     dev_shell: ?[]const u8 = null,
     /// Installables every session of this project gets, as `nixpkgs#zig_0_17`.
@@ -55,8 +60,10 @@ pub const Nix = struct {
 pub const Resolved = struct {
     max_object_bytes: u64,
     max_session_bytes: u64,
+    max_store_bytes: u64,
     max_object_bytes_from_org: bool = false,
     max_session_bytes_from_org: bool = false,
+    max_store_bytes_from_org: bool = false,
     dev_shell: ?[]const u8 = null,
     packages: ?[]const []const u8 = null,
     provenance: ?Provenance = null,
@@ -66,6 +73,7 @@ pub fn foldLayers(project: Nix, operator: Nix, ceiling: ?Ceiling) Resolved {
     const resolved = Resolved{
         .max_object_bytes = project.max_object_bytes orelse operator.max_object_bytes orelse default_max_object_bytes,
         .max_session_bytes = project.max_session_bytes orelse operator.max_session_bytes orelse default_max_session_bytes,
+        .max_store_bytes = project.max_store_bytes orelse operator.max_store_bytes orelse default_max_store_bytes,
         .dev_shell = project.dev_shell orelse operator.dev_shell,
         .packages = project.packages orelse operator.packages,
         .provenance = project.provenance orelse operator.provenance,
@@ -78,6 +86,7 @@ pub fn foldLayers(project: Nix, operator: Nix, ceiling: ?Ceiling) Resolved {
 pub const Ceiling = struct {
     max_object_bytes: ?[]const u8 = null,
     max_session_bytes: ?[]const u8 = null,
+    max_store_bytes: ?[]const u8 = null,
 };
 
 pub fn underCeiling(resolved: Resolved, ceiling: ?Ceiling) Resolved {
@@ -96,6 +105,14 @@ pub fn underCeiling(resolved: Resolved, ceiling: ?Ceiling) Resolved {
             if (value < held.max_session_bytes) {
                 held.max_session_bytes = value;
                 held.max_session_bytes_from_org = true;
+            }
+        } else |_| {}
+    }
+    if (bound.max_store_bytes) |text| {
+        if (parseBytes(text)) |value| {
+            if (value < held.max_store_bytes) {
+                held.max_store_bytes = value;
+                held.max_store_bytes_from_org = true;
             }
         } else |_| {}
     }
@@ -343,6 +360,8 @@ fn parseFields(
                     nix.max_object_bytes = try readBytes(gpa, zoir, "max_object_bytes", value_node, source_name, diag);
                 } else if (std.mem.eql(u8, name, "max_session_bytes")) {
                     nix.max_session_bytes = try readBytes(gpa, zoir, "max_session_bytes", value_node, source_name, diag);
+                } else if (std.mem.eql(u8, name, "max_store_bytes")) {
+                    nix.max_store_bytes = try readBytes(gpa, zoir, "max_store_bytes", value_node, source_name, diag);
                 } else if (std.mem.eql(u8, name, "dev_shell")) {
                     nix.dev_shell = try readDevShell(gpa, zoir, value_node, source_name, diag);
                 } else if (std.mem.eql(u8, name, "packages")) {
@@ -683,6 +702,27 @@ test "a nix block is read, and the rest of the file is left to other readers" {
     const nix = try parse(testing.allocator, source, null);
     try testing.expectEqual(@as(u64, 8 << 20), nix.max_object_bytes.?);
     try testing.expectEqual(@as(u64, 128 << 20), nix.max_session_bytes.?);
+}
+
+test "a project can name the store bound in its own chock.zon" {
+    const nix = try parse(testing.allocator, ".{ .nix = .{ .max_store_bytes = \"8GiB\" } }", null);
+    try testing.expectEqual(@as(u64, 8 << 30), nix.max_store_bytes.?);
+}
+
+test "the store bound folds like every other cap, and an org ceiling narrows it" {
+    const plain = foldLayers(.{}, .{}, null);
+    try testing.expectEqual(default_max_store_bytes, plain.max_store_bytes);
+
+    const project = foldLayers(.{ .max_store_bytes = 4 << 30 }, .{}, null);
+    try testing.expectEqual(@as(u64, 4 << 30), project.max_store_bytes);
+
+    const narrowed = foldLayers(
+        .{ .max_store_bytes = 64 << 30 },
+        .{},
+        .{ .max_store_bytes = "8GiB" },
+    );
+    try testing.expectEqual(@as(u64, 8 << 30), narrowed.max_store_bytes);
+    try testing.expect(narrowed.max_store_bytes_from_org);
 }
 
 test "a bare ZON integer is read directly, with no string in between" {

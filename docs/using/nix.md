@@ -58,14 +58,16 @@ A `nix` block in `chock.zon` bounds what an evaluation may put in a store.
     .nix = .{
         .max_object_bytes = "16MiB",
         .max_session_bytes = "256MiB",
+        .max_store_bytes = "16GiB",
     },
 }
 ```
 
 `max_object_bytes` bounds one object, and `max_session_bytes` bounds what every
-build of one session puts in your store between them. The operator's own
-`config.zon` names the same block, the project wins over it, and an
-organisation's policy bundle is the last word over both.
+build of one session puts in your store between them. `max_store_bytes` bounds
+how large the session's own store may grow. The operator's own `config.zon`
+names the same block, the project wins over it, and an organisation's policy
+bundle is the last word over both.
 [org.md](../configure/org.md) has the whole fold.
 
 # Building one attribute

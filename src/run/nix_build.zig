@@ -255,13 +255,18 @@ test "what the nix block asks of a tool's provenance is what the reader is given
     const asked = provenanceWanted(.{
         .max_object_bytes = 1,
         .max_session_bytes = 2,
+        .max_store_bytes = 3,
         .provenance = .{ .required = true, .from = &.{"https://cache.nixos.org"} },
     });
     try testing.expect(asked.required);
     try testing.expectEqualStrings("https://cache.nixos.org", asked.from[0]);
     try testing.expect(!asked.asksNothing());
 
-    const nothing = provenanceWanted(.{ .max_object_bytes = 1, .max_session_bytes = 2 });
+    const nothing = provenanceWanted(.{
+        .max_object_bytes = 1,
+        .max_session_bytes = 2,
+        .max_store_bytes = 3,
+    });
     try testing.expect(nothing.asksNothing());
 }
 
