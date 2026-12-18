@@ -4,6 +4,7 @@
 //! next tool call.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const chock_broker = @import("chock-broker");
 const chock_core = @import("chock-core");
 const chock_net = @import("chock-net");
@@ -246,6 +247,39 @@ fn provenanceWanted(caps: chock_policy.nix.Resolved) chock_nix.provenance.Expect
         .from = held.from,
         .built_by = held.built_by,
     };
+}
+
+/// Why a build cannot run on this machine, and null where it can. A session's
+/// store is a bind mount, and the sandbox nix gives a builder is a user
+/// namespace. Darwin has neither, so a build there has no store of its own and
+/// no inner sandbox. The microvm driver answers with a linux guest, which has
+/// both.
+fn platformRefusal(
+    gpa: std.mem.Allocator,
+    driver: chock_policy.sandbox.Driver,
+    os: std.Target.Os.Tag,
+) std.mem.Allocator.Error!?[]u8 {
+    if (driver == .microvm) return null;
+    if (os != .macos) return null;
+    return try gpa.dupe(
+        u8,
+        "nix_build is refused: a build needs a store of its own, which is a bind mount, " ++
+            "and the sandbox nix gives a builder, which is a user namespace. macos has " ++
+            "neither. Set the sandbox driver to microVM, which gives a linux guest where " ++
+            "both work. Tell the user, and do the rest of the work without a nix build.",
+    );
+}
+
+test "darwin refuses a build unless the guest is the driver" {
+    const gpa = testing.allocator;
+    const answer = try platformRefusal(gpa, .native, .macos);
+    defer gpa.free(answer.?);
+    try testing.expect(std.mem.indexOf(u8, answer.?, "microVM") != null);
+    try testing.expect(std.mem.indexOf(u8, answer.?, "bind mount") != null);
+
+    // The guest is a real Linux kernel, so the whole design applies there.
+    try testing.expectEqual(@as(?[]const u8, null), try platformRefusal(gpa, .microvm, .macos));
+    try testing.expectEqual(@as(?[]const u8, null), try platformRefusal(gpa, .native, .linux));
 }
 
 test "what the nix block asks of a tool's provenance is what the reader is given" {
@@ -578,6 +612,9 @@ pub const NixBuild = struct {
     /// The store this session builds in, which is `/nix` inside a phase.
     layout: chock_nix.ephemeral.Layout,
     uid_choice: chock_nix.uidmap.Choice,
+    /// Which sandbox a tool call gets. A build needs a linux kernel, so this is
+    /// what says whether macos has one.
+    sandbox_driver: chock_policy.sandbox.Driver,
     inputs: FlakeInputs,
 };
 
@@ -589,6 +626,7 @@ pub fn nixBuildFor(
     workspace_root: []const u8,
     session_dir: []const u8,
     caps: chock_policy.nix.Resolved,
+    sandbox_driver: chock_policy.sandbox.Driver,
     inputs: FlakeInputs,
 ) std.mem.Allocator.Error!?NixBuild {
     const found = (try resolveOptionalProgram(arena, io, env, "nix")) orelse {
@@ -622,6 +660,7 @@ pub fn nixBuildFor(
         .root_dir = dev_shell_dir,
         .layout = try chock_nix.ephemeral.layoutFor(arena, session_dir),
         .uid_choice = uid_choice,
+        .sandbox_driver = sandbox_driver,
         .inputs = inputs,
     };
 }
@@ -745,6 +784,11 @@ pub const NixBuildToolRunner = struct {
     ) std.mem.Allocator.Error!Answer {
         var settings = self.settings orelse return .{
             .text = try gpa.dupe(u8, nix_build_is_off),
+            .refused = true,
+        };
+
+        if (try platformRefusal(gpa, settings.sandbox_driver, builtin.os.tag)) |said| return .{
+            .text = said,
             .refused = true,
         };
 
@@ -2344,6 +2388,7 @@ fn buildRunnerOverFake(
             .root_dir = null,
             .layout = try chock_nix.ephemeral.layoutFor(arena, session),
             .uid_choice = .single,
+            .sandbox_driver = .native,
             .inputs = .{},
         },
         .arena = arena,

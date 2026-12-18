@@ -2,6 +2,7 @@
 //! the one thing to do about it.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const linux = std.os.linux;
 const palisade = @import("palisade");
 const chock_core = @import("chock-core");
@@ -275,6 +276,7 @@ pub fn rowsFor(arena: std.mem.Allocator, m: Measured) std.mem.Allocator.Error![]
 
     try rows.append(arena, gitRow(m));
     try rows.append(arena, nixRow(m));
+    try rows.append(arena, try nixBuildRow(arena, m));
     try rows.append(arena, try devShellRow(arena, m.dev_shell));
     if (try containerRow(arena, m.container, m.toolchain)) |row| try rows.append(arena, row);
     try rows.append(arena, try toolchainRow(arena, m.toolchain));
@@ -663,6 +665,36 @@ pub fn nixRow(m: Measured) Row {
     };
 }
 
+/// What a nix build of a session gets on this machine. A build needs a bind
+/// mount for the store it builds in, and a user namespace for the sandbox nix
+/// gives a builder. macos has neither, so there the row says what the microvm
+/// driver would give instead.
+pub fn nixBuildRow(arena: std.mem.Allocator, m: Measured) std.mem.Allocator.Error!Row {
+    if (m.nix_program == null) return .{
+        .name = "nix build",
+        .state = .off,
+        .means = "there is no nix on this machine to build with",
+        .fix = "Install nix. Only a project that asks for a build needs it.",
+        .blocks = false,
+    };
+    if (builtin.os.tag == .macos and m.nix_driver == .native) return .{
+        .name = "nix build",
+        .state = .off,
+        .means = "macos has no bind mount and no user namespace, so a build has no store of " ++
+            "its own and nix cannot sandbox a builder",
+        .fix = "Set .sandbox = .{ .driver = \"microvm\" } in the configuration. The guest is a " ++
+            "linux kernel, which has both.",
+        .blocks = false,
+    };
+    return .{
+        .name = "nix build",
+        .state = .on,
+        .means = try std.fmt.allocPrint(arena, "a build gets {s}", .{switch (m.nix_uids) {
+            .daemon => "a uid range, so nix-daemon runs inside and a builder takes a uid of its own",
+            .single => "one uid, which every builder shares",
+        }}),
+    };
+}
 pub fn devShellRow(arena: std.mem.Allocator, state: DevShellState) std.mem.Allocator.Error!Row {
     return switch (state) {
         .no_flake => .{
@@ -1838,6 +1870,7 @@ test "every row that stops a first run is one Sandbox.spawn or chock run really 
         "overlayfs",
         "cgroup v2",
         "nix",
+        "nix build",
         "dev shell",
         "toolchain cache",
         "card seal",

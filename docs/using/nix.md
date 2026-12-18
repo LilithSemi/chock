@@ -303,6 +303,12 @@ reader did not find is a host nobody was asked about.
 A build asks your Nix daemon for nothing. The session's own store takes the
 derivation in, and the build runs against that store.
 
+A build runs on Linux. The store a session builds in is a bind mount, and the
+sandbox Nix gives a builder is a user namespace. macOS has neither, so
+`nix_build` there is refused and says so. The microVM driver answers with a
+Linux guest, which has both. `chock doctor` prints the answer for your machine
+on its `nix build` row.
+
 ## Where your flake inputs come from
 
 Chock's evaluator has no fetcher. It cannot open a connection, whatever an

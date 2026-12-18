@@ -291,7 +291,7 @@ fn probeFor(
         .max_object_bytes = 16 << 20,
         .max_session_bytes = 64 << 20,
         .max_store_bytes = 1 << 30,
-    }, .{})) orelse return error.TestNoNixOnPath;
+    }, .native, .{})) orelse return error.TestNoNixOnPath;
     settings.own_program = own;
     settings.uid_choice = .single;
 

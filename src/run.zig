@@ -1437,6 +1437,7 @@ pub fn start(
         workspace.workPath(),
         paths.work,
         nix_caps,
+        sandbox_choice.chosen(),
         flake_inputs,
     );
 

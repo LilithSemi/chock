@@ -191,6 +191,13 @@ pub const Measured = struct {
     git_probe_failure: ?[]const u8 = null,
     nix_program: ?[]const u8 = null,
     nix_probe_failure: ?[]const u8 = null,
+    /// Which uids a nix build of a session gets. A range needs both a line in
+    /// /etc/subuid and a privileged helper to apply it, so one uid is what a
+    /// build gets anywhere else.
+    nix_uids: chock_nix.uidmap.Choice = .single,
+    /// The sandbox a tool call gets. On macos this is what says whether a build
+    /// has a linux kernel to make its own sandbox in.
+    nix_driver: chock_policy.sandbox.Driver = .native,
     dev_shell: DevShellState = .no_flake,
     container: ContainerState = .not_installed,
     toolchain: ToolchainState = .none,
@@ -418,6 +425,10 @@ fn measureHost(
 ) void {
     m.git_program = measureProgram(arena, io, env, "git", &m.git_probe_failure);
     m.nix_program = measureProgram(arena, io, env, "nix", &m.nix_probe_failure);
+    if (m.nix_program != null) {
+        m.nix_uids = chock_nix.uidmap.choose(arena, io, env, userNameIn(env)) catch .single;
+    }
+    m.nix_driver = driverChoice(arena, io, env);
     m.dev_shell = measureDevShell(arena, gpa, io, env, project_root, m.nix_program != null);
     m.container = measureContainer(arena, io, env);
     m.toolchain = measureToolchain(arena, io, env, project_root, m.dev_shell, m.container);
@@ -458,6 +469,37 @@ fn measureHost(
     }
 }
 
+fn userNameIn(env: *const std.process.Environ.Map) []const u8 {
+    return env.get("USER") orelse env.get("LOGNAME") orelse "";
+}
+
+/// The sandbox driver this machine's configuration names, and `native` where it
+/// names none. Doctor says what a session would get, so a configuration it
+/// cannot read is the same as one that chose nothing.
+fn driverChoice(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+) chock_policy.sandbox.Driver {
+    const config_dir = chock_auth.paths.configDir(arena, env) catch return .native;
+    const path = std.fs.path.joinZ(arena, &.{ config_dir, chock_auth.config.file_name }) catch
+        return .native;
+    const source = std.Io.Dir.cwd().readFileAllocOptions(
+        io,
+        path,
+        arena,
+        .limited(chock_auth.config.max_file_bytes),
+        .of(u8),
+        0,
+    ) catch return .native;
+    // The file holds a credential beside the block, so it does not stay in
+    // memory after the one field this reads.
+    defer std.crypto.secureZero(u8, source);
+
+    var diag: ?chock_policy.sandbox.Diagnostic = null;
+    const block = chock_policy.sandbox.parse(arena, source, &diag) catch return .native;
+    return block.chosen();
+}
 pub fn measureProgram(
     arena: std.mem.Allocator,
     io: std.Io,
