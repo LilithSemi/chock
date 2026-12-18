@@ -122,6 +122,11 @@ pub fn serializeMounts(gpa: std.mem.Allocator, mounts: []const palisade.linux.na
                 "proc\x01{s}\n",
                 .{p.target},
             ),
+            .devpts => |d| try std.fmt.allocPrint(
+                gpa,
+                "devpts\x01{s}\n",
+                .{d.target},
+            ),
             .deny => |d| try std.fmt.allocPrint(
                 gpa,
                 "deny\x01{s}\n",

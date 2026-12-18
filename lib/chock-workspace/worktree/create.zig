@@ -703,7 +703,7 @@ pub fn mostSpecificMount(list: []const Mount, path: []const u8) ?*const Mount.Bi
             .bind => |*b| if (isMountTargetPrefix(b.target, path)) {
                 found = b;
             },
-            .overlay, .proc, .deny => {},
+            .overlay, .proc, .devpts, .deny => {},
         }
     }
     return found;
@@ -1119,6 +1119,7 @@ test "no mount Chock builds is wide enough to shadow its own runtime prefix" {
             .bind => |b| b.target,
             .overlay => |o| o.target,
             .proc => |p| p.target,
+            .devpts => |d| d.target,
             .deny => |d| d.target,
         };
         for (too_wide) |wide| {

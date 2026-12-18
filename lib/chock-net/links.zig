@@ -274,6 +274,10 @@ pub fn shapeHash(config: Config) [std.crypto.hash.sha2.Sha256.digest_length]u8 {
             feedText(&hash, "proc");
             feedText(&hash, one.target);
         },
+        .devpts => |one| {
+            feedText(&hash, "devpts");
+            feedText(&hash, one.target);
+        },
         .deny => |one| {
             feedText(&hash, "deny");
             feedText(&hash, one.target);

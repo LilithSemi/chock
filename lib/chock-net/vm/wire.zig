@@ -122,9 +122,15 @@ pub const Mount = union(enum) {
     bind: Bind,
     overlay: Overlay,
     proc: Proc,
+    devpts: Devpts,
     deny: Deny,
 
     pub const Proc = struct {
+        target: []const u8,
+        writable: bool = false,
+    };
+
+    pub const Devpts = struct {
         target: []const u8,
     };
 
@@ -145,6 +151,7 @@ pub const Scratch = struct {
 pub const Seccomp = struct {
     strict_wx: bool = true,
     block_connect: bool = false,
+    nested_sandbox: bool = false,
     traps: []const []const u8 = &.{},
 };
 
@@ -160,6 +167,10 @@ pub const Request = struct {
     seccomp_options: Seccomp = .{},
     network: iface.Network = .none,
     path_audit: bool = false,
+    /// Whether the program in the guest gets a Landlock domain. A build that
+    /// makes its own sandbox needs none, and the guest kernel refuses a mount
+    /// from a domain the same way the host one does.
+    landlock_enforced: bool = true,
     now_ns: i64 = 0,
 };
 
@@ -224,7 +235,8 @@ pub fn requestFor(
             .work = one.work,
             .target = one.target,
         } },
-        .proc => |one| .{ .proc = .{ .target = one.target } },
+        .proc => |one| .{ .proc = .{ .target = one.target, .writable = one.writable } },
+        .devpts => |one| .{ .devpts = .{ .target = one.target } },
         .deny => |one| .{ .deny = .{ .target = one.target } },
     };
 
@@ -254,10 +266,12 @@ pub fn requestFor(
         .seccomp_options = .{
             .strict_wx = config.seccomp_options.strict_wx,
             .block_connect = config.seccomp_options.block_connect,
+            .nested_sandbox = config.seccomp_options.nested_sandbox,
             .traps = try traps.toOwnedSlice(allocator),
         },
         .network = config.network,
         .path_audit = config.path_audit,
+        .landlock_enforced = config.landlock_enforced,
     };
 }
 
@@ -282,7 +296,8 @@ pub fn configFor(
             .work = one.work,
             .target = one.target,
         } },
-        .proc => |one| .{ .proc = .{ .target = one.target } },
+        .proc => |one| .{ .proc = .{ .target = one.target, .writable = one.writable } },
+        .devpts => |one| .{ .devpts = .{ .target = one.target } },
         .deny => |one| .{ .deny = .{ .target = one.target } },
     };
 
@@ -312,10 +327,12 @@ pub fn configFor(
         .seccomp_options = .{
             .strict_wx = request.seccomp_options.strict_wx,
             .block_connect = request.seccomp_options.block_connect,
+            .nested_sandbox = request.seccomp_options.nested_sandbox,
             .traps = traps,
         },
         .network = request.network,
         .path_audit = request.path_audit,
+        .landlock_enforced = request.landlock_enforced,
     };
 }
 
@@ -429,10 +446,14 @@ test "a config's geometry survives the round trip, bit for bit" {
         .seccomp_options = .{
             .strict_wx = false,
             .block_connect = true,
+            .nested_sandbox = true,
             .traps = .initMany(&.{ .openat, .connect }),
         },
         .network = .{ .isolated = netns.params },
         .path_audit = true,
+        // A build that makes its own sandbox gets no domain, and the guest has
+        // to hear that or its kernel refuses the same mount.
+        .landlock_enforced = false,
     };
 
     const request = (try requestFor(arena, config, &.{ "/bin/zig", "build" })).?;
@@ -447,6 +468,7 @@ test "a config's geometry survives the round trip, bit for bit" {
     try testing.expectEqualStrings(config.cwd, back.cwd);
     try testing.expectEqual(config.network, back.network);
     try testing.expectEqual(config.path_audit, back.path_audit);
+    try testing.expectEqual(config.landlock_enforced, back.landlock_enforced);
     try testing.expectEqual(config.limits, back.limits);
     try testing.expectEqual(config.seccomp_options, back.seccomp_options);
     try testing.expectEqual(access, back.rules[0].access);

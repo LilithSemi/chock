@@ -189,7 +189,7 @@ pub fn workspaceHasFile(io: std.Io, config: palisade.Sandbox.Config, name: []con
             if (hostDirHasFile(io, overlay.upper, name)) return true;
             if (hostDirHasFile(io, overlay.lower, name)) return true;
         },
-        .proc, .deny => {},
+        .proc, .devpts, .deny => {},
     };
     return false;
 }
@@ -519,7 +519,7 @@ pub fn sandboxPathOf(
         index -= 1;
         const bind = switch (mounts[index]) {
             .bind => |b| b,
-            .overlay, .proc, .deny => continue,
+            .overlay, .proc, .devpts, .deny => continue,
         };
 
         const source = trimmedPath(bind.source);
@@ -538,6 +538,7 @@ pub fn sandboxPathOf(
                 .bind => |b| trimmedPath(b.target),
                 .overlay => |o| trimmedPath(o.target),
                 .proc => |p| trimmedPath(p.target),
+                .devpts => |d| trimmedPath(d.target),
                 .deny => continue,
             };
             if (covering.len == 0) continue;
@@ -1646,7 +1647,7 @@ test "a prepared call asks for nothing this build's own driver refuses" {
         .bind => |bind| if (!palisade.Sandbox.expresses.moved_paths) {
             try std.testing.expectEqualStrings(bind.source, bind.target);
         },
-        .overlay, .deny => {},
+        .overlay, .devpts, .deny => {},
     };
     try std.testing.expectEqual(@as(usize, if (palisade.Sandbox.expresses.procfs) 1 else 0), procs);
 
@@ -1767,7 +1768,7 @@ test "every landlock rule a tool call is built from names a path its own mount l
         .bind => |bind| if (std.mem.eql(u8, bind.source, loose_program)) {
             found_program_mount = true;
         },
-        .overlay, .proc, .deny => {},
+        .overlay, .proc, .devpts, .deny => {},
     };
     try std.testing.expect(found_program_mount);
 }

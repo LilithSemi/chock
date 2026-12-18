@@ -136,6 +136,7 @@ fn isAboveAMount(target: []const u8, mounts: []const palisade.linux.namespace.Mo
             .bind => |b| b.target,
             .overlay => |o| o.target,
             .proc => |p| p.target,
+            .devpts => |d| d.target,
             .deny => |d| d.target,
         };
         if (other.len <= target.len) continue;

@@ -316,7 +316,7 @@ pub fn deniedMountFor(config: palisade.Sandbox.Config, path: []const u8) ?[]cons
     for (config.mounts) |mount| {
         const target = switch (mount) {
             .deny => |d| d.target,
-            .bind, .overlay, .proc => continue,
+            .bind, .overlay, .proc, .devpts => continue,
         };
         if (std.mem.eql(u8, path, target)) return target;
         if (!std.fs.path.isAbsolute(path) and std.fs.path.isAbsolute(config.cwd)) {
