@@ -42,7 +42,10 @@ const PluginState = run_plugins.PluginState;
 const PluginToolRunner = run_plugins.PluginToolRunner;
 const run_nix_fetch = @import("run/nix_fetch.zig");
 const fetchFlakeInputs = run_nix_fetch.fetchFlakeInputs;
-const run_nix_build = @import("run/nix_build.zig");
+/// Public for `test/nix/ephemeral.zig`, which drives a real nix through the
+/// phases. That suite needs the built binary's path, which only a test root of
+/// its own can be given.
+pub const run_nix_build = @import("run/nix_build.zig");
 const NixBuild = run_nix_build.NixBuild;
 const NixBuildToolRunner = run_nix_build.NixBuildToolRunner;
 const Provisioning = run_nix_build.Provisioning;

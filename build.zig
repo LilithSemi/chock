@@ -2478,6 +2478,46 @@ pub fn build(b: *std.Build) void {
             "Run the real git push tests only",
             &run_broker_push_tests.step,
         );
+
+        // test/nix/ephemeral.zig drives a **real nix** through the two phase
+        // build in `src/run/nix_build.zig`. Every other test of that path gives
+        // the runner its own `run_phase`, so none of them says whether a phase
+        // runs, whether the evaluation reads back what it wrote, or whether the
+        // inner sandbox is there at all.
+        //
+        // It sits here, beside the two suites above and after the binary
+        // exists, for the same reason they do: the eval phase runs `chock
+        // derive`, so the suite needs `chock_path_options`. It is also why the
+        // tests cannot live in `src/run/nix_build.zig`, which would put the
+        // binary's own path inside the binary.
+        //
+        // Linux only, by `linux_only` above: a session's own store is a mount
+        // namespace. An empty `nix_path` or a nix that cannot be run is a skip
+        // the suite reports, not a failure.
+        const nix_ephemeral_tests = b.addTest(.{
+            .use_llvm = evaluator_llvm,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("test/nix/ephemeral.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "chock-core", .module = chock_core },
+                    .{ .name = "chock-net", .module = chock_net },
+                    .{ .name = "chock-nix", .module = chock_nix },
+                    .{ .name = "chock-proto", .module = chock_proto },
+                    .{ .name = "palisade", .module = palisade },
+                    .{ .name = "chock_main", .module = chock_exe_module },
+                    .{ .name = "chock_path", .module = chock_path_options.createModule() },
+                    .{ .name = "nix_path", .module = nix_path_options.createModule() },
+                },
+            }),
+        });
+        const run_nix_ephemeral_tests = b.addRunArtifact(nix_ephemeral_tests);
+        // These spawn this machine's own nix and the binary that was just
+        // built, so a build for another machine has nothing it can run.
+        run_nix_ephemeral_tests.skip_foreign_checks = true;
+        test_step.dependOn(&run_nix_ephemeral_tests.step);
+        test_nix_step.dependOn(&run_nix_ephemeral_tests.step);
     }
 
     // The guest half: what a plugin author imports. It reads the author's own

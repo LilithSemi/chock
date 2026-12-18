@@ -38,6 +38,10 @@ const telemetry = @import("chock-telemetry");
 
 pub const session = @import("session.zig");
 
+/// For `test/nix/ephemeral.zig`, which drives the nix build phases with a real
+/// nix. It reaches `run.nix_build` through here.
+pub const run = run_cmd;
+
 pub const daemon = @import("daemon.zig");
 
 pub const workspaces_local = @import("workspaces_local.zig");
