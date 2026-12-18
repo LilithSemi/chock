@@ -6,7 +6,7 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     flakever.url = "github:numinit/flakever";
-    puredarwin.url = "git+https://github.com/LilithSemi/PureDarwin.git?ref=chock-linux-brackish&submodules=1";
+    puredarwin.url = "git+https://github.com/PureDarwin/PureDarwin.git?ref=main&submodules=1";
   };
 
   outputs =
