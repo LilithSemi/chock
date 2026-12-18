@@ -558,6 +558,11 @@ const provisioning_is_off = "no program was provisioned: this session cannot add
     "work with a program the toolchain already has, and do not run apt, npm, pip, cargo or " ++
     "brew, because none of them can work in this sandbox.";
 
+/// What the eval phase may map. It has to clear the evaluator's own sparse
+/// reservation, which is near 33 GiB today and grows with the evaluator's
+/// heap, so a value close to that floor would break the phase again.
+const eval_mapped_memory_bytes: u64 = 64 << 30;
+
 pub const NixBuild = struct {
     workspace_root: []const u8,
     caps: chock_policy.nix.Resolved,
@@ -565,6 +570,10 @@ pub const NixBuild = struct {
     /// The same binary under another name, so it is the one beside nix and
     /// never whatever a PATH search finds.
     nix_store_program: []const u8,
+    /// Chock's own program, which the eval phase runs. It is found once here,
+    /// beside the other two, because a test binary reading `/proc/self/exe`
+    /// would answer with the test runner.
+    own_program: []const u8,
     root_dir: ?[]const u8,
     /// The store this session builds in, which is `/nix` inside a phase.
     layout: chock_nix.ephemeral.Layout,
@@ -582,11 +591,26 @@ pub fn nixBuildFor(
     caps: chock_policy.nix.Resolved,
     inputs: FlakeInputs,
 ) std.mem.Allocator.Error!?NixBuild {
-    const nix_program = (try resolveOptionalProgram(arena, io, env, "nix")) orelse {
+    const found = (try resolveOptionalProgram(arena, io, env, "nix")) orelse {
         tty.detail("chock: nix_build is off, because nix is not on this machine's PATH\n", .{});
         return null;
     };
+    // The path nix really lives at. A profile names it through a symbolic
+    // link, which a bind refuses, and the real path is a store path, which is
+    // what puts nix's own closure inside a phase.
+    const nix_program = try realProgram(arena, io, found);
     const nix_store_program = try siblingProgram(arena, nix_program, "nix-store");
+    const own_program = ownExePath(arena, io) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            tty.detail(
+                "chock: nix_build is off, because chock could not read its own path from " ++
+                    "/proc/self/exe ({t})\n",
+                .{err},
+            );
+            return null;
+        },
+    };
     const uid_choice = try chock_nix.uidmap.choose(arena, io, env, userNameIn(env));
     tty.detail("chock: a nix build of this session gets {t} uids\n", .{uid_choice});
     return .{
@@ -594,10 +618,25 @@ pub fn nixBuildFor(
         .caps = caps,
         .nix_program = nix_program,
         .nix_store_program = nix_store_program,
+        .own_program = own_program,
         .root_dir = dev_shell_dir,
         .layout = try chock_nix.ephemeral.layoutFor(arena, session_dir),
         .uid_choice = uid_choice,
         .inputs = inputs,
+    };
+}
+
+/// Where a program really is. A path that cannot be read answers with itself,
+/// because a program that is not there is the missing nix case and not this
+/// one.
+fn realProgram(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    program: []const u8,
+) std.mem.Allocator.Error![]const u8 {
+    return std.Io.Dir.cwd().realPathFileAlloc(io, program, arena) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => program,
     };
 }
 
@@ -694,7 +733,9 @@ pub const NixBuildToolRunner = struct {
         };
     }
 
-    const Answer = struct { text: []u8, refused: bool };
+    /// What one `nix_build` call answered. Public for `test/nix/ephemeral.zig`,
+    /// which drives `build` with a real nix.
+    pub const Answer = struct { text: []u8, refused: bool };
 
     pub fn build(
         self: *NixBuildToolRunner,
@@ -760,10 +801,7 @@ pub const NixBuildToolRunner = struct {
         // The evaluation runs in a phase of its own and writes the derivation
         // into the session's store at the path it computed, so Chock's own
         // program has to be inside that phase to run.
-        const own_exe = ownExePath(self.arena, host_io) catch |err| return .{
-            .text = try ownExeRefusal(gpa, installable, err),
-            .refused = true,
-        };
+        const own_exe = settings.own_program;
 
         // A fetch the build itself makes is asked about by the broker at the
         // connect, which names the host being dialed. Only the inputs of the
@@ -871,12 +909,16 @@ pub const NixBuildToolRunner = struct {
         // The derivation Chock already holds, with every output asked for. An
         // installable in its place would make the phase evaluate, and bootstrap
         // has no workspace to evaluate in.
-        const argv = try self.arena.alloc([]const u8, 5);
+        const argv = try self.arena.alloc([]const u8, 6);
         argv[0] = settings.nix_program;
         argv[1] = "build";
         argv[2] = "--no-link";
         argv[3] = "--print-out-paths";
-        argv[4] = try std.fmt.allocPrint(self.arena, "{s}^*", .{drv_path});
+        // A builder that fails says why on its own output, and without this nix
+        // keeps that in a log file and names the file instead. The phase is gone
+        // by the time anyone could read it.
+        argv[4] = "--print-build-logs";
+        argv[5] = try std.fmt.allocPrint(self.arena, "{s}^*", .{drv_path});
 
         for ([_]chock_nix.ephemeral.Phase{ .bootstrap, .build }) |phase| {
             var phase_call = try chock_nix.ephemeral.mountsFor(
@@ -888,7 +930,6 @@ pub const NixBuildToolRunner = struct {
             );
             phase_call.config.env = try renderedEnv(self.arena, try chock_nix.ephemeral.environFor(
                 self.arena,
-                settings.layout,
                 phase,
                 settings.uid_choice == .daemon,
             ));
@@ -899,9 +940,20 @@ pub const NixBuildToolRunner = struct {
             };
             defer gpa.free(ran.output);
 
+            // Bootstrap takes what a substituter already holds. What it cannot
+            // take is the ordinary case, because the build phase is what builds,
+            // so a refusal here is noted and the phases go on.
+            // Bootstrap takes what a substituter already holds. What it cannot
+            // take is the ordinary case, because the build phase is what builds,
+            // so a refusal there is noted and the phases go on. The store it
+            // filled is still bounded below, however the phase ended.
             if (ran.status != 0) {
-                tty.print(.warn, "chock: {s} was not built\n", .{installable});
-                return .{ .text = try builderRefusal(gpa, installable, ran.output), .refused = true };
+                if (phase == .bootstrap) {
+                    tty.detail("chock: bootstrap took what it could of {s}\n", .{installable});
+                } else {
+                    tty.print(.warn, "chock: {s} was not built\n", .{installable});
+                    return .{ .text = try builderRefusal(gpa, installable, ran.output), .refused = true };
+                }
             }
             if (try overStoreBound(gpa, io, settings, installable)) |text| {
                 return .{ .text = text, .refused = true };
@@ -1046,9 +1098,25 @@ pub const NixBuildToolRunner = struct {
                     base.links.net_router = net.router(call.tool, call.call_id);
                 }
             },
-            .eval, .build => base.config.network = .none,
+            .eval => base.config.network = .none,
+            .build => {
+                base.config.network = .none;
+                // The build phase is the one that runs a builder, and nix gives
+                // every builder a sandbox of its own, which it makes by
+                // unsharing and mounting. No other phase may make a namespace.
+                base.config.seccomp_options.nested_sandbox = true;
+                // Landlock refuses a mount from any process in its domain, so nix
+                // could not make a builder a sandbox. The mount tree and the
+                // filter confine this phase.
+                base.config.landlock_enforced = false;
+            },
         }
-        return essentialsOn(self.arena, base);
+        // The evaluator reserves its heap as one sparse mapping of about 33
+        // GiB, which it never commits, and the sandbox bounds a mapping by
+        // `RLIMIT_DATA`. Under the default of 16 GiB the reservation fails and
+        // the evaluator answers OutOfMemory before it reads anything.
+        if (phase == .eval) base.config.limits.mapped_memory_bytes = eval_mapped_memory_bytes;
+        return essentialsOn(self.arena, base, phase);
     }
 
     /// Every host store path a phase may read: what the session has mounted,
@@ -1210,7 +1278,6 @@ pub const NixBuildToolRunner = struct {
         );
         phase_call.config.env = try renderedEnv(self.arena, try chock_nix.ephemeral.environFor(
             self.arena,
-            settings.layout,
             .eval,
             settings.uid_choice == .daemon,
         ));
@@ -1283,7 +1350,9 @@ pub const RunPhase = *const fn (
     phase: chock_nix.ephemeral.Phase,
 ) anyerror!Ran;
 
-fn spawnPhase(
+/// Public for `test/nix/ephemeral.zig`, which wraps it to keep what a phase
+/// wrote. The answer text holds the last line of it and no more.
+pub fn spawnPhase(
     self: *NixBuildToolRunner,
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -1347,39 +1416,87 @@ fn withOwnPrograms(
     return call;
 }
 
+/// The devices nix puts in a builder's root. It reads the attributes of every
+/// one of them before it starts, and gives up when one is not there.
+const device_nodes = [_][]const u8{
+    "/dev/null",
+    "/dev/full",
+    "/dev/zero",
+    "/dev/random",
+    "/dev/urandom",
+    "/dev/tty",
+};
+
 /// What any program needs before it can run: the null device, a process table
 /// and a temporary directory of its own. Every other tool call is given these
 /// by `chock_core.tools.prepare`, and a phase does not go through it.
 fn essentialsOn(
     arena: std.mem.Allocator,
     base: chock_net.Call,
+    phase: chock_nix.ephemeral.Phase,
 ) std.mem.Allocator.Error!chock_net.Call {
     const procfs = palisade.Sandbox.expresses.procfs;
 
     var mounts: std.ArrayList(palisade.linux.namespace.Mount) = .empty;
     try mounts.appendSlice(arena, base.config.mounts);
-    try mounts.append(arena, .{ .bind = .{
-        .source = "/dev/null",
-        .target = "/dev/null",
-        .read_only = false,
-    } });
-    if (procfs) try mounts.append(arena, .{ .proc = .{} });
+    for (device_nodes) |node| {
+        try mounts.append(arena, .{ .bind = .{
+            .source = node,
+            .target = node,
+            .read_only = false,
+        } });
+    }
+    // Nix writes `uid_map`, `gid_map` and `setgroups` for every builder, and a
+    // read only procfs answers `EROFS`. Only the phase that runs a builder
+    // needs to write it, and every phase has a process table of its own.
+    if (procfs) try mounts.append(arena, .{ .proc = .{ .writable = phase == .build } });
+    // Nix opens a terminal for every build it starts, and it opens the
+    // multiplexer at `/dev/ptmx`. The instance is new, so the terminals here
+    // are not the ones on the person's own screen.
+    try mounts.append(arena, .{ .devpts = .{} });
 
     var rules: std.ArrayList(palisade.Sandbox.Rule) = .empty;
     try rules.appendSlice(arena, base.config.rules);
-    try rules.append(arena, .{
-        .path = "/dev/null",
-        .access = .{ .read_file = true, .write_file = true },
-    });
+    for (device_nodes) |node| {
+        try rules.append(arena, .{
+            .path = node,
+            .access = .{ .read_file = true, .write_file = true },
+        });
+    }
+    // The phase that runs a builder writes the process table, so the rule has
+    // to grant what the mount allows. A rule only adds access, and this one
+    // adds it to `/proc` alone.
     if (procfs) try rules.append(arena, .{
         .path = "/proc",
-        .access = palisade.linux.landlock.AccessFs.read_only,
+        .access = if (phase == .build)
+            palisade.linux.landlock.AccessFs.read_write
+        else
+            palisade.linux.landlock.AccessFs.read_only,
     });
+    try rules.append(arena, .{
+        .path = "/dev/pts",
+        .access = palisade.linux.landlock.AccessFs.read_write,
+    });
+    try rules.append(arena, .{
+        .path = "/dev/ptmx",
+        .access = .{ .read_file = true, .write_file = true },
+    });
+
+    // The multiplexer has to be where a program looks for it. The link is made
+    // after the root is pivoted into, so the terminal filesystem it names is
+    // mounted by then.
+    var substitutions: std.ArrayList(palisade.linux.namespace.Substitution) = .empty;
+    try substitutions.appendSlice(arena, base.config.substitutions);
+    try substitutions.append(arena, .{ .link = .{
+        .target = "/dev/ptmx",
+        .link_to = "/dev/pts/ptmx",
+    } });
 
     var call = base;
     call.config.mounts = mounts.items;
     call.config.scratch = try scratchWithTemp(arena, base.config.scratch, &rules);
     call.config.rules = rules.items;
+    call.config.substitutions = substitutions.items;
     return call;
 }
 
@@ -1516,6 +1633,16 @@ fn innerSandboxRefusal(
     installable: []const u8,
     err: anyerror,
 ) std.mem.Allocator.Error![]u8 {
+    // The sandbox names the call, the errno and the path on its own stream.
+    // The error name alone does not say which mount failed.
+    if (chock_core.tools.sandboxSaid()) |said| return std.fmt.allocPrint(
+        gpa,
+        "{s} was not built: the sandbox a phase of it runs in could not be made. The clone of " ++
+            "its namespaces answered {s}, and the sandbox said: {s}. Nothing was built, and " ++
+            "nothing ran with less than the full sandbox. Tell the user, and do the work with " ++
+            "what the toolchain already has.",
+        .{ installable, @errorName(err), said },
+    );
     return std.fmt.allocPrint(
         gpa,
         "{s} was not built: the sandbox a phase of it runs in could not be made. The clone of " ++
@@ -1525,15 +1652,37 @@ fn innerSandboxRefusal(
     );
 }
 
+/// What nix said about a build that failed. A builder writes its reason on its
+/// own output and nix marks its own with `error:`, so those lines are the
+/// answer. The last line is all there is when none of them says that.
+fn builderSaid(gpa: std.mem.Allocator, output: []const u8) std.mem.Allocator.Error![]u8 {
+    var kept: std.ArrayList(u8) = .empty;
+    errdefer kept.deinit(gpa);
+
+    var lines = std.mem.splitScalar(u8, output, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.indexOf(u8, line, "error:") == null) continue;
+        if (kept.items.len > 600) break;
+        if (kept.items.len != 0) try kept.appendSlice(gpa, " / ");
+        try kept.appendSlice(gpa, std.mem.trim(u8, line, " \t\r"));
+    }
+    if (kept.items.len != 0) return kept.toOwnedSlice(gpa);
+
+    kept.deinit(gpa);
+    return gpa.dupe(u8, chock_nix.provision.lastLine(output));
+}
+
 fn builderRefusal(
     gpa: std.mem.Allocator,
     installable: []const u8,
     output: []const u8,
 ) std.mem.Allocator.Error![]u8 {
+    const said = try builderSaid(gpa, output);
+    defer gpa.free(said);
     return std.fmt.allocPrint(
         gpa,
-        "{s} was not built: nix failed. The last line it wrote is: {s}",
-        .{ installable, chock_nix.provision.lastLine(output) },
+        "{s} was not built: nix failed. It said: {s}",
+        .{ installable, said },
     );
 }
 
@@ -1555,20 +1704,6 @@ fn evaluatorRefusal(
 
 /// Chock could not read its own path, so no phase could start Chock. This is
 /// the state of the machine and never the request.
-fn ownExeRefusal(
-    gpa: std.mem.Allocator,
-    installable: []const u8,
-    err: anyerror,
-) std.mem.Allocator.Error![]u8 {
-    return std.fmt.allocPrint(
-        gpa,
-        "{s} was not built: chock could not read its own path from /proc/self/exe ({s}), and " ++
-            "the evaluation of a build runs chock inside a sandbox. Tell the user, and do the " ++
-            "work with what the toolchain already has.",
-        .{ installable, @errorName(err) },
-    );
-}
-
 const nix_build_is_off = "nothing was built: this session cannot build with Nix, because there " ++
     "is no nix on this machine. Do the work with what the toolchain already has.";
 
@@ -2070,7 +2205,7 @@ const PhaseLog = struct {
             .bind => |bind| {
                 if (std.mem.eql(u8, bind.source, self.workspace)) has_workspace = true;
             },
-            .overlay, .proc, .deny => {},
+            .overlay, .proc, .devpts, .deny => {},
         };
 
         const at = self.phases.len;
@@ -2205,6 +2340,7 @@ fn buildRunnerOverFake(
             // for one.
             .nix_program = "/nowhere/bin/nix",
             .nix_store_program = "/nowhere/bin/nix-store",
+            .own_program = "/nowhere/bin/chock",
             .root_dir = null,
             .layout = try chock_nix.ephemeral.layoutFor(arena, session),
             .uid_choice = .single,

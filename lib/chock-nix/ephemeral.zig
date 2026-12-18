@@ -180,18 +180,35 @@ pub fn mountsFor(
 
 pub const Phase = enum { eval, bootstrap, build };
 
+/// Where a phase's HOME points. The sandbox mounts a scratch directory here
+/// for every phase.
+pub const home = "/tmp";
+
+/// The state directory as a phase sees it. The session's own `/nix` is bound
+/// at `/nix`, so the host path of the same directory names nothing a phase
+/// can reach.
+pub const state_inside = "/nix/var/nix";
+
 /// The settings one phase runs with. The build phase carries no substituter,
 /// so a path it did not already have cannot arrive while the data is present.
 pub fn environFor(
     arena: std.mem.Allocator,
-    layout: Layout,
     phase: Phase,
     daemon: bool,
 ) std.mem.Allocator.Error![]const provision.Variable {
     var config: std.ArrayList(u8) = .empty;
     try config.appendSlice(arena, "sandbox = true\n");
+    // A phase reads none of the person's own nix configuration, so this one
+    // goes back to the built in default, which gives the sandbox up when the
+    // kernel refuses one. A build with no sandbox must fail instead.
+    try config.appendSlice(arena, "sandbox-fallback = false\n");
 
     var vars: std.ArrayList(provision.Variable) = .empty;
+    // Nix refuses to run at all when it cannot name a home directory, and a
+    // phase has none of the person's own. The scratch directory every phase
+    // gets is writable and goes away with the phase.
+    try vars.append(arena, .{ .name = "HOME", .value = home });
+
     // The eval phase runs Chock and not nix, and the registration it makes
     // finds the store and the database at the places nix looks by default,
     // because the session's own `/nix` is bound there.
@@ -200,12 +217,17 @@ pub fn environFor(
         return vars.items;
     }
 
-    if (!daemon) try config.appendSlice(arena, "build-users-group =\n");
+    if (!daemon) {
+        try config.appendSlice(arena, "build-users-group =\n");
+        // With no build users, nix drops supplementary groups with `setgroups`,
+        // which a user namespace refuses.
+        try config.appendSlice(arena, "require-drop-supplementary-groups = false\n");
+    }
     // Nix reads NIX_CONFIG after every configuration file, so this one line
     // also clears what a file added with `extra-substituters`.
     if (phase == .build) try config.appendSlice(arena, "substituters =\n");
 
-    try vars.append(arena, .{ .name = "NIX_STATE_DIR", .value = layout.state });
+    try vars.append(arena, .{ .name = "NIX_STATE_DIR", .value = state_inside });
     try vars.append(arena, .{ .name = "NIX_CONFIG", .value = config.items });
     if (daemon) try vars.append(arena, .{ .name = "NIX_REMOTE", .value = "daemon" });
     return vars.items;
@@ -488,19 +510,19 @@ test "the build phase names no substituter and no host daemon" {
     const arena = arena_state.allocator();
 
     const layout = try layoutFor(arena, "/sessions/01ABC.work");
-    const vars = try environFor(arena, layout, .build, false);
+    const vars = try environFor(arena, .build, false);
 
     const config = valueOf(vars, "NIX_CONFIG").?;
     try testing.expect(setsLine(config, "substituters ="));
     try testing.expect(setsLine(config, "sandbox = true"));
     try testing.expect(setsLine(config, "build-users-group ="));
-    try testing.expectEqualStrings(layout.state, valueOf(vars, "NIX_STATE_DIR").?);
+    try testing.expectEqualStrings(state_inside, valueOf(vars, "NIX_STATE_DIR").?);
     try testing.expectEqual(@as(?[]const u8, null), valueOf(vars, "NIX_REMOTE"));
 
-    // No value reaches the host store at all. Every path this phase may name
-    // lives under the session, so one starting at `/nix/` is the host's own,
-    // the daemon socket among them.
-    for (vars) |one| try testing.expect(!std.mem.startsWith(u8, one.value, "/nix/"));
+    // No value names a path of the session as the host sees it. A phase
+    // reaches the session's store at `/nix`, so a host path of the same
+    // directory names nothing inside and a value that carries one is a leak.
+    for (vars) |one| try testing.expect(std.mem.indexOf(u8, one.value, layout.session) == null);
 }
 
 test "the eval phase names no host daemon and no substituter" {
@@ -509,11 +531,11 @@ test "the eval phase names no host daemon and no substituter" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const layout = try layoutFor(arena, "/sessions/01ABC.work");
-    const vars = try environFor(arena, layout, .eval, false);
+    const vars = try environFor(arena, .eval, false);
 
     try testing.expectEqual(@as(?[]const u8, null), valueOf(vars, "NIX_REMOTE"));
     try testing.expectEqual(@as(?[]const u8, null), valueOf(vars, "NIX_STATE_DIR"));
+    try testing.expectEqualStrings(home, valueOf(vars, "HOME").?);
 
     const config = valueOf(vars, "NIX_CONFIG").?;
     try testing.expect(setsLine(config, "sandbox = true"));
@@ -528,8 +550,7 @@ test "the bootstrap phase may substitute and the build phase may not" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const layout = try layoutFor(arena, "/sessions/01ABC.work");
-    const config = valueOf(try environFor(arena, layout, .bootstrap, false), "NIX_CONFIG").?;
+    const config = valueOf(try environFor(arena, .bootstrap, false), "NIX_CONFIG").?;
     try testing.expect(!setsLine(config, "substituters ="));
     // The inner sandbox is never given up to let a phase fetch.
     try testing.expect(setsLine(config, "sandbox = true"));
@@ -542,7 +563,7 @@ test "a daemon inside is reached by the session's own socket" {
     const arena = arena_state.allocator();
 
     const layout = try layoutFor(arena, "/sessions/01ABC.work");
-    const vars = try environFor(arena, layout, .build, true);
+    const vars = try environFor(arena, .build, true);
     try testing.expectEqualStrings("daemon", valueOf(vars, "NIX_REMOTE").?);
 
     // With a daemon, builders come from its own user set, so the setting that
@@ -551,9 +572,10 @@ test "a daemon inside is reached by the session's own socket" {
     try testing.expect(!setsLine(config, "build-users-group ="));
     try testing.expect(setsLine(config, "sandbox = true"));
 
-    // The socket is the session's, which nix finds under NIX_STATE_DIR, so no
-    // value may name the host's.
-    for (vars) |one| try testing.expect(!std.mem.startsWith(u8, one.value, "/nix/"));
+    // The socket is the session's, which nix finds under NIX_STATE_DIR. A
+    // phase reaches that directory at `/nix`, so a value that carries the host
+    // path of the session is a leak.
+    for (vars) |one| try testing.expect(std.mem.indexOf(u8, one.value, layout.session) == null);
 }
 
 test {
