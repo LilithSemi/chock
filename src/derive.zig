@@ -120,9 +120,9 @@ pub fn main(
         return refuse(arena, io, request.answer_path, try std.fmt.allocPrint(
             arena,
             "{s} was not built: what the evaluation wrote could not be registered in this " ++
-                "session's own Nix store ({s}), so nix would find none of it. Tell the user, " ++
-                "and do the work with what the toolchain already has.",
-            .{ request.installable, @errorName(err) },
+                "session's own Nix store ({s}), so nix would find none of it. It said: {s}. " ++
+                "Tell the user, and do the work with what the toolchain already has.",
+            .{ request.installable, @errorName(err), store_writer.said },
         ));
     };
 
@@ -189,12 +189,28 @@ const StoreDirWriter = struct {
     store_dir: []const u8 = chock_nix.store.default_prefix,
     /// One record for each object written, in the shape `--load-db` reads.
     records: std.ArrayList(u8) = .empty,
+    /// What nix said when it refused the records. The error name on its own
+    /// names no reason, and nobody can act on it.
+    said: []const u8 = "",
 
     fn writer(self: *StoreDirWriter) chock_nix.build.StoreWriter {
         return .{ .ptr = self, .vtable = &vtable };
     }
 
-    const vtable: chock_nix.build.StoreWriter.VTable = .{ .add_object = addObject };
+    const vtable: chock_nix.build.StoreWriter.VTable = .{
+        .add_object = addObject,
+        .holds = holds,
+    };
+
+    /// Whether the store directory already holds this object. The session's
+    /// store carries the bound closure as well as what this run wrote, so a
+    /// path can be there with no recipe behind it.
+    fn holds(ptr: *anyopaque, path: []const u8) anyerror!bool {
+        const self: *StoreDirWriter = @ptrCast(@alignCast(ptr));
+        if (!underStore(self.store_dir, path)) return false;
+        _ = std.Io.Dir.cwd().statFile(self.io, path, .{}) catch return false;
+        return true;
+    }
 
     fn addObject(
         ptr: *anyopaque,
@@ -253,7 +269,10 @@ const StoreDirWriter = struct {
             .stdin = self.records.items,
         });
         defer answer.deinit(self.arena);
-        if (!answer.succeeded()) return error.RegistrationRefused;
+        if (!answer.succeeded()) {
+            self.said = try self.arena.dupe(u8, answer.stderr);
+            return error.RegistrationRefused;
+        }
         self.records.clearRetainingCapacity();
     }
 };

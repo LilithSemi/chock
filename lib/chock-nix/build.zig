@@ -130,6 +130,10 @@ pub const StoreWriter = struct {
             allocator: std.mem.Allocator,
             object: backend.AddObject,
         ) anyerror![]u8,
+        /// Whether the store already holds this object. A writer that does not
+        /// own a directory it can look in gives nothing, and the answer is then
+        /// that it holds nothing.
+        holds: ?*const fn (ptr: *anyopaque, path: []const u8) anyerror!bool = null,
     };
 
     pub fn addObject(
@@ -138,6 +142,11 @@ pub const StoreWriter = struct {
         object: backend.AddObject,
     ) anyerror![]u8 {
         return self.vtable.add_object(self.ptr, allocator, object);
+    }
+
+    pub fn holds(self: StoreWriter, path: []const u8) anyerror!bool {
+        const ask = self.vtable.holds orelse return false;
+        return ask(self.ptr, path);
     }
 };
 
@@ -424,12 +433,16 @@ pub const Writing = struct {
         .add_object = addObject,
     };
 
+    /// A path this run fetched, or one the store already holds. The second
+    /// case is what `builtins.storePath` names: an object that is on disk and
+    /// registered, which this run never fetched and has no recipe for. Without
+    /// it the evaluator claims that path as a missing writer and refuses.
     fn isValidPath(context: *anyopaque, path: []const u8) anyerror!bool {
         const self: *Writing = @ptrCast(@alignCast(context));
         for (self.fetched_paths) |one| {
             if (std.mem.eql(u8, one, path)) return true;
         }
-        return false;
+        return self.writer.holds(path);
     }
 
     fn addObject(
