@@ -2388,7 +2388,9 @@ fn buildRunnerOverFake(
             .root_dir = null,
             .layout = try chock_nix.ephemeral.layoutFor(arena, session),
             .uid_choice = .single,
-            .sandbox_driver = .native,
+            // The guest driver, so what these tests measure is the phases and not
+            // the refusal a macos host would answer with first.
+            .sandbox_driver = .microvm,
             .inputs = .{},
         },
         .arena = arena,
