@@ -150,7 +150,7 @@ fn serializeMounts(allocator: std.mem.Allocator, mounts: []const palisade.linux.
                 .{ b.source, b.target, @intFromBool(b.read_only) },
             ),
             .deny => |d| try std.fmt.allocPrint(allocator, "deny\x01{s}\n", .{d.target}),
-            .overlay, .proc => return error.NotExpressibleOnDarwin,
+            .overlay, .proc, .devpts => return error.NotExpressibleOnDarwin,
         };
         defer allocator.free(line);
         try out.appendSlice(allocator, line);

@@ -605,8 +605,8 @@ pub const NixBuild = struct {
     /// never whatever a PATH search finds.
     nix_store_program: []const u8,
     /// Chock's own program, which the eval phase runs. It is found once here,
-    /// beside the other two, because a test binary reading `/proc/self/exe`
-    /// would answer with the test runner.
+    /// beside the other two, because executable discovery in a test binary
+    /// returns the test runner's path.
     own_program: []const u8,
     root_dir: ?[]const u8,
     /// The store this session builds in, which is `/nix` inside a phase.
@@ -642,8 +642,7 @@ pub fn nixBuildFor(
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             tty.detail(
-                "chock: nix_build is off, because chock could not read its own path from " ++
-                    "/proc/self/exe ({t})\n",
+                "chock: nix_build is off, because chock could not read its own executable path ({t})\n",
                 .{err},
             );
             return null;
@@ -1371,11 +1370,9 @@ fn overStoreBound(
     );
 }
 
-/// Chock's own program, read from the link `/proc/self/exe`. There is no
-/// `selfExePath` in this Zig, and a build runs on Linux alone.
 fn ownExePath(arena: std.mem.Allocator, io: std.Io) ![]const u8 {
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const read = try std.Io.Dir.cwd().readLink(io, "/proc/self/exe", &buffer);
+    const read = try std.process.executablePath(io, &buffer);
     return arena.dupe(u8, buffer[0..read]);
 }
 
