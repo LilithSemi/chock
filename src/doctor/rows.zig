@@ -2,7 +2,6 @@
 //! the one thing to do about it.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const linux = std.os.linux;
 const palisade = @import("palisade");
 const chock_core = @import("chock-core");
@@ -677,7 +676,7 @@ pub fn nixBuildRow(arena: std.mem.Allocator, m: Measured) std.mem.Allocator.Erro
         .fix = "Install nix. Only a project that asks for a build needs it.",
         .blocks = false,
     };
-    if (builtin.os.tag == .macos and m.nix_driver == .native) return .{
+    if (m.family == .seatbelt and m.nix_driver == .native) return .{
         .name = "nix build",
         .state = .off,
         .means = "macos has no bind mount and no user namespace, so a build has no store of " ++
