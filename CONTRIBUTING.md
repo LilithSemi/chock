@@ -38,7 +38,10 @@ nix develop --command zig build test-docs --summary all
 Use `zig build test-exe` for command unit tests. Use `zig build test-ui` for the
 shared terminal, desktop, and browser interface model. Use `zig build test-auth`
 for configuration and credential code. Use `zig build test-cli` when a change
-needs the built command-line process and its real standard streams.
+needs the built command-line process and its real standard streams. Use
+`zig build test-core` for the agent loop and the tool library,
+`zig build test-broker` for arbitration, `zig build test-workspace` for the
+worktree and the overlay, and `zig build test-sandbox` for the escape probes.
 
 ## Repository layout
 
@@ -48,6 +51,11 @@ needs the built command-line process and its real standard streams.
   event log, `chock-policy` the rules, `chock-core` the agent loop,
   `chock-broker` the arbitration, `chock-nix` the toolchain, and `chock-ui` the
   widget tree the terminal, a window and a browser all draw.
+  `chock-daemon` holds the multi-user state the daemon keeps in SQL, one file
+  for each subject under `lib/chock-daemon/state/`. A library file that outgrew
+  itself follows the same shape: a directory named after the file, beside it,
+  with one file for each subject, and the original keeping the types and an
+  alias for every name that moved.
   `chock-auth`, `chock-container`, `chock-cost`, `chock-io`, `chock-provider`,
   `chock-workspace`, `chock-plugin-core` and `chock-plugin-sdk` complete the
   set. The small container and provider modules adapt Chock configuration and
@@ -55,7 +63,9 @@ needs the built command-line process and its real standard streams.
   packages. ACP, smart-card transport and sealing likewise live in the
   external `acp.zig` and `pcsc.zig` packages.
 - `src/` - the command line. One file for each command, with `main.zig` above
-  them.
+  them. A command that outgrew one file keeps a directory of its own beside it,
+  named after the command, with one file for each subject inside. The command's
+  own file holds what starts it and the seams it composes.
 - `test/` - the tests that need more than one process, or more of the
   repository than the library they test, by area: `auth`, `broker`, `cli`,
   `container`, `core`, `devices`, `docs`, `nix`, `plugin`, `proto`, `redteam`,

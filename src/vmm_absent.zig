@@ -129,6 +129,10 @@ pub const Child = struct {
         return .{ .said = "this build runs no guest" };
     }
 
+    pub fn kill(self: *Child) void {
+        _ = self;
+    }
+
     pub fn stop(self: *Child) void {
         _ = self;
     }

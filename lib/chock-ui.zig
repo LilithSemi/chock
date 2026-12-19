@@ -15,11 +15,17 @@ pub const source = @import("chock-ui/source.zig");
 pub const Source = source.Source;
 
 pub const text = @import("chock-ui/text.zig");
+pub const workspaces = @import("chock-ui/workspaces.zig");
+pub const start = @import("chock-ui/start.zig");
 
 test {
     _ = layout;
+    _ = ui;
+    _ = @import("chock-ui/first_screen_test.zig");
     _ = model;
     _ = host;
     _ = source;
     _ = text;
+    _ = workspaces;
+    _ = start;
 }

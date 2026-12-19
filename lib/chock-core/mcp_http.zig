@@ -294,7 +294,7 @@ pub const Driver = struct {
             else => |one| one,
         };
 
-        const said = message.negotiatedIn(opened);
+        const said = message.negotiatedIn(opened) catch return error.Gone;
         const version = if (said.len != 0) said else message.protocol_version;
         const kept = try self.gpa.dupe(u8, version);
         self.gpa.free(self.negotiated);

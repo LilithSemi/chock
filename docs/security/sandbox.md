@@ -95,19 +95,21 @@ listener and says so.
 Landlock is the kernel deciding which paths a tool call may open. The rule
 lives in the kernel rather than in Chock.
 
-Chock asks the kernel which ABI it has and takes the answer, rather than
-requesting a version. The ruleset then handles every filesystem right that
+Chock needs ABI 6, which arrived in Linux 6.12, because the ruleset also
+scopes signals: a tool call cannot signal a process outside its own domain. A
+kernel below ABI 6 is refused. The ruleset handles every filesystem right that
 kernel knows, masked to the ABI it reported, because a right the ruleset does
 not handle stays permitted everywhere. Rights the running kernel does not have
 are masked out of each rule, with no error. `chock doctor` prints the ABI
-version it found, and a session does not report which rights it did
-not get.
+version it found and says when it is below the floor, and a session does not
+report which rights it did not get.
 
 Three grant sets are used: read only, read only for one regular file, and read
 and write. Only `LANDLOCK_RULE_PATH_BENEATH` rules are written.
 `PR_SET_NO_NEW_PRIVS` is set first.
 
-A kernel with no Landlock is a hard failure and not a quiet downgrade.
+A kernel with no Landlock, or with Landlock below ABI 6, is a hard failure and
+not a quiet downgrade.
 `Sandbox.spawn` refuses rather than running a tool call with one layer silently
 missing.
 
@@ -117,11 +119,15 @@ The filter is a denylist. It reads the audit architecture first and kills a
 foreign one before it reads a system call number, and on x86_64 it kills an x32
 call as well.
 
-31 calls are blocked, and a blocked call kills the process. Not an errno: a
+30 calls are blocked, and a blocked call kills the process. Not an errno: a
 program that meant to escape does not get to handle the failure. The groups
 are:
 
-- namespace escape: `unshare`, `setns`
+- namespace escape: `setns`, and `unshare` by its flags. `CLONE_FS` and
+  `CLONE_FILES` pass, because they share nothing outside the process and Nix
+  asks for `CLONE_FS` in every thread of its pool. Every other flag kills the
+  process, so a namespace flag is refused and a flag a later kernel adds is
+  refused until somebody reads what it does.
 - the whole mount family, `mount` through `open_tree_attr`, and `pivot_root`
   and `chroot`
 - modules and kexec: `init_module`, `finit_module`, `delete_module`,

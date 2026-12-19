@@ -33,6 +33,9 @@ pub const RequiredSink = struct {
     pub const Kind = enum {
         directory,
         syslog,
+        /// The platform that issued this bundle. It names no path,
+        /// because a bundle holds no address and no secret.
+        issuer,
     };
 };
 
@@ -113,6 +116,7 @@ pub const Diagnostic = union(enum) {
     sink_path_empty: usize,
     sink_path_relative: usize,
     sink_path_too_long: usize,
+    sink_path_on_issuer: usize,
     budget_max_cost_not_positive: f64,
     subagent_ceiling_names_nothing,
     limits_ceiling_names_nothing,
@@ -199,6 +203,12 @@ pub const Diagnostic = union(enum) {
                     "inside the tree the person under audit owns. Name the path from the root.",
                 .{which},
             ),
+            .sink_path_on_issuer => |which| try writer.print(
+                "audit sink {d} of the org policy bundle names a path and ships to the " ++
+                    "platform that issued the bundle, which is one or the other. The " ++
+                    "platform is named by the login this machine already holds.",
+                .{which},
+            ),
             .sink_path_too_long => |which| try writer.print(
                 "audit sink {d} of the org policy bundle names a path longer than {d} bytes.",
                 .{ which, max_sink_path_bytes },
@@ -216,8 +226,8 @@ pub const Diagnostic = union(enum) {
                 .{ ceiling.field, limits_mod.reasonText(ceiling.reason) },
             ),
             .nix_ceiling_names_nothing => try writer.writeAll(
-                "the org policy bundle's nix ceiling names neither max_object_bytes nor " ++
-                    "max_session_bytes, so it caps nothing. Name at least one, or remove the block.",
+                "the org policy bundle's nix ceiling names none of max_object_bytes, " ++
+                    "max_session_bytes, or max_store_bytes, so it caps nothing. Name at least one, or remove the block.",
             ),
             .invalid_nix_ceiling => |ceiling| try writer.print(
                 "the org policy bundle's nix ceiling names a {s} field that {s}",
@@ -360,6 +370,13 @@ fn validate(bundle: Bundle, diag: ?*?Diagnostic) ParseError!void {
         return error.TooManySinks;
     }
     for (bundle.sinks, 1..) |sink, which| {
+        if (sink.kind == .issuer) {
+            if (sink.path.len != 0) {
+                _ = note(diag, .{ .sink_path_on_issuer = which });
+                return error.InvalidSinkPath;
+            }
+            continue;
+        }
         if (sink.path.len == 0) {
             _ = note(diag, .{ .sink_path_empty = which });
             return error.InvalidSinkPath;
@@ -409,7 +426,9 @@ fn validate(bundle: Bundle, diag: ?*?Diagnostic) ParseError!void {
     }
 
     if (bundle.nix) |ceiling| {
-        if (ceiling.max_object_bytes == null and ceiling.max_session_bytes == null) {
+        if (ceiling.max_object_bytes == null and ceiling.max_session_bytes == null and
+            ceiling.max_store_bytes == null)
+        {
             _ = note(diag, .nix_ceiling_names_nothing);
             return error.InvalidNixCeilingEmpty;
         }
@@ -422,6 +441,12 @@ fn validate(bundle: Bundle, diag: ?*?Diagnostic) ParseError!void {
         if (ceiling.max_session_bytes) |text| {
             _ = nix_mod.parseBytes(text) catch |err| {
                 _ = note(diag, .{ .invalid_nix_ceiling = .{ .field = "max_session_bytes", .reason = err } });
+                return error.InvalidNixCeilingSetting;
+            };
+        }
+        if (ceiling.max_store_bytes) |text| {
+            _ = nix_mod.parseBytes(text) catch |err| {
+                _ = note(diag, .{ .invalid_nix_ceiling = .{ .field = "max_store_bytes", .reason = err } });
                 return error.InvalidNixCeilingSetting;
             };
         }
@@ -993,6 +1018,22 @@ test "a bundle carries a limits ceiling, and one that caps nothing is refused" {
     try testing.expect(std.mem.indexOf(u8, empty_text, "memory") != null);
 }
 
+test "a nix ceiling naming only the store bound is accepted and not called empty" {
+    const gpa = testing.allocator;
+
+    const store_only = try parse(gpa, ".{ .nix = .{ .max_store_bytes = \"8GiB\" } }", null);
+    defer destroy(gpa, store_only);
+    try testing.expectEqualStrings("8GiB", store_only.nix.?.max_store_bytes.?);
+
+    var diag: ?Diagnostic = null;
+    defer if (diag) |*d| d.deinit(gpa);
+    try testing.expectError(
+        error.InvalidNixCeilingSetting,
+        parse(gpa, ".{ .nix = .{ .max_store_bytes = \"not a number\" } }", &diag),
+    );
+    try testing.expectEqualStrings("max_store_bytes", diag.?.invalid_nix_ceiling.field);
+}
+
 test "a limits ceiling that cannot parse is refused when the bundle is read" {
     const gpa = testing.allocator;
     var diag: ?Diagnostic = null;
@@ -1149,4 +1190,39 @@ test "a stored key that is not 32 bytes is reported as the key, not the signatur
     try testing.expectError(error.MalformedKey, verifySignature(signature, "AAAA", body));
     try testing.expectError(error.MalformedKey, verifySignature(signature, "not base64 at all", body));
     try testing.expectError(error.MalformedKey, verifySignature(signature, "", body));
+}
+
+test "an issuer sink names no path, and a path on one is refused" {
+    const gpa = testing.allocator;
+
+    const bundle = try parse(
+        gpa,
+        ".{ .sinks = .{ .{ .kind = .issuer, .path = \"\" } }, .rules = .{} }",
+        null,
+    );
+    defer destroy(gpa, bundle);
+    try testing.expectEqual(@as(usize, 1), bundle.sinks.len);
+    try testing.expectEqual(RequiredSink.Kind.issuer, bundle.sinks[0].kind);
+    try testing.expectEqualStrings("", bundle.sinks[0].path);
+
+    var diag: ?Diagnostic = null;
+    defer if (diag) |*d| d.deinit(gpa);
+    try testing.expectError(error.InvalidSinkPath, parse(
+        gpa,
+        ".{ .sinks = .{ .{ .kind = .issuer, .path = \"/var/audit/chock\" } }, .rules = .{} }",
+        &diag,
+    ));
+    try testing.expectEqual(@as(usize, 1), diag.?.sink_path_on_issuer);
+}
+
+test "a bundle naming a sink kind this build does not know is refused whole" {
+    const gpa = testing.allocator;
+
+    var diag: ?Diagnostic = null;
+    defer if (diag) |*d| d.deinit(gpa);
+    try testing.expectError(error.InvalidBundle, parse(
+        gpa,
+        ".{ .sinks = .{ .{ .kind = .carrier_pigeon, .path = \"\" } }, .rules = .{} }",
+        &diag,
+    ));
 }

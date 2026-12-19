@@ -166,6 +166,7 @@ fn answerOne(
 
     const text = try approval.promptText(gpa, parsed.value.event.approval_request, .socket);
     defer gpa.free(text);
+    console.discard();
     approval.writeFiltered(console, io, text);
 
     const decision: event.ApprovalDecision = if (try readWord(io, console))

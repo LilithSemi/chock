@@ -411,6 +411,264 @@ const syslog_vtable = Sink.VTable{
     .reach = Syslog.reachFn,
 };
 
+/// What a sink needs from the network. This library imports chock-io and
+/// nothing else, so the caller gives the transport, and the rules below are
+/// tested with no socket.
+pub const Transport = struct {
+    ptr: *anyopaque,
+    vtable: *const VTable,
+
+    /// Read before the next call: a transport may hold `body` in a buffer it reuses.
+    pub const Answer = struct {
+        status: u16,
+        /// The `chock-held` byte count, or null when the reply carried none.
+        held: ?u64 = null,
+        /// What the far end said, which is JSON for every refusal it knows.
+        body: []const u8 = "",
+    };
+
+    pub const VTable = struct {
+        /// One line at one offset. The transport adds the newline the far end wants.
+        postLine: *const fn (
+            ptr: *anyopaque,
+            io: std.Io,
+            token: []const u8,
+            offset: u64,
+            line: []const u8,
+        ) anyerror!Answer,
+        /// Nothing is sent, so a probe leaves no record in an audit trail.
+        head: *const fn (ptr: *anyopaque, io: std.Io, token: []const u8) anyerror!Answer,
+        putSeal: *const fn (
+            ptr: *anyopaque,
+            io: std.Io,
+            token: []const u8,
+            sidecar: []const u8,
+        ) anyerror!Answer,
+    };
+
+    pub fn postLine(
+        self: Transport,
+        io: std.Io,
+        token: []const u8,
+        offset: u64,
+        line: []const u8,
+    ) anyerror!Answer {
+        return self.vtable.postLine(self.ptr, io, token, offset, line);
+    }
+
+    pub fn head(self: Transport, io: std.Io, token: []const u8) anyerror!Answer {
+        return self.vtable.head(self.ptr, io, token);
+    }
+
+    pub fn putSeal(self: Transport, io: std.Io, token: []const u8, sidecar: []const u8) anyerror!Answer {
+        return self.vtable.putSeal(self.ptr, io, token, sidecar);
+    }
+};
+
+/// Where the bearer token comes from. A 401 asks for `renew` once.
+pub const TokenSource = struct {
+    ptr: *anyopaque,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        bearer: *const fn (ptr: *anyopaque, io: std.Io) anyerror![]const u8,
+        renew: *const fn (ptr: *anyopaque, io: std.Io) anyerror![]const u8,
+    };
+
+    pub fn bearer(self: TokenSource, io: std.Io) anyerror![]const u8 {
+        return self.vtable.bearer(self.ptr, io);
+    }
+
+    pub fn renew(self: TokenSource, io: std.Io) anyerror![]const u8 {
+        return self.vtable.renew(self.ptr, io);
+    }
+};
+
+/// Ships a log to a platform over HTTP, one line a call. A fault stops the
+/// network for `quiet_ms`; a refusal stops it for the rest of the session,
+/// because the far end calls every refusal it sends permanent.
+pub const Http = struct {
+    gpa: std.mem.Allocator,
+    transport: Transport,
+    tokens: TokenSource,
+    /// Nothing goes out for this long after a fault. Zero tries every time.
+    quiet_ms: i64 = 30_000,
+
+    /// Owned here, because `Health.first_refusal` keeps the slice a send gave back.
+    refusal: ?[]u8 = null,
+    quiet_until: ?std.Io.Timestamp = null,
+
+    pub const Error = error{
+        /// Not reached, or it answered that it is unwell.
+        SinkUnavailable,
+        /// A token this sink asked to renew once and still could not use.
+        SinkUnauthorized,
+        /// Inside the quiet window, so no call was made.
+        SinkQuiet,
+        /// It answered 200 and no byte count, which anchors nothing.
+        SinkSaidNothingHeld,
+    };
+
+    pub fn sink(self: *Http) Sink {
+        return .{ .ptr = self, .vtable = &http_vtable };
+    }
+
+    pub fn deinit(self: *Http) void {
+        if (self.refusal) |text| self.gpa.free(text);
+        self.refusal = null;
+    }
+
+    /// The reason the far end gave for refusing this session for good.
+    pub fn refusedForGood(self: *const Http) ?[]const u8 {
+        return self.refusal;
+    }
+
+    /// What the platform holds, or null when it holds nothing of this session.
+    pub fn heldBytes(self: *Http, io: std.Io) anyerror!?u64 {
+        const held = try self.probe(io);
+        return if (held == 0) null else held;
+    }
+
+    /// Puts the seal sidecar beside a log the platform already holds.
+    pub fn sendSeal(self: *Http, io: std.Io, sidecar: []const u8) anyerror!Delivery {
+        if (self.refusal) |text| return .{ .refused = text };
+        const answer = try self.call(io, .{ .seal = sidecar });
+        return self.delivery(io, answer);
+    }
+
+    const Ask = union(enum) {
+        line: struct { offset: u64, bytes: []const u8 },
+        head,
+        seal: []const u8,
+    };
+
+    /// One call, with one renewal. A second 401 is a fault and not a refusal:
+    /// a refusal is the far end's answer about the bytes, never about the caller.
+    fn call(self: *Http, io: std.Io, what: Ask) anyerror!Transport.Answer {
+        try self.waited(io);
+        var token = self.tokens.bearer(io) catch |err| return self.faulted(io, err);
+        var renewed = false;
+        while (true) {
+            const answer = self.ask(io, token, what) catch |err| return self.faulted(io, err);
+            if (answer.status != 401) return answer;
+            if (renewed) return self.faulted(io, Error.SinkUnauthorized);
+            renewed = true;
+            token = self.tokens.renew(io) catch |err| return self.faulted(io, err);
+        }
+    }
+
+    fn ask(self: *Http, io: std.Io, token: []const u8, what: Ask) anyerror!Transport.Answer {
+        return switch (what) {
+            .line => |one| self.transport.postLine(io, token, one.offset, one.bytes),
+            .head => self.transport.head(io, token),
+            .seal => |sidecar| self.transport.putSeal(io, token, sidecar),
+        };
+    }
+
+    fn waited(self: *Http, io: std.Io) Error!void {
+        const until = self.quiet_until orelse return;
+        if (std.Io.Timestamp.now(io, .awake).nanoseconds < until.nanoseconds) return Error.SinkQuiet;
+        self.quiet_until = null;
+    }
+
+    fn faulted(self: *Http, io: std.Io, err: anyerror) anyerror {
+        if (self.quiet_ms > 0) {
+            self.quiet_until = std.Io.Timestamp.now(io, .awake)
+                .addDuration(.fromMilliseconds(self.quiet_ms));
+        }
+        return err;
+    }
+
+    /// One reply as one delivery. A 4xx that is not 401, 408 or 429 is the far
+    /// end saying these bytes will never be taken, so the session is done.
+    fn delivery(self: *Http, io: std.Io, answer: Transport.Answer) anyerror!Delivery {
+        if (answer.status >= 200 and answer.status < 300) {
+            self.quiet_until = null;
+            return .delivered;
+        }
+        if (answer.status == 408 or answer.status == 429 or answer.status >= 500) {
+            return self.faulted(io, Error.SinkUnavailable);
+        }
+        return .{ .refused = try self.keepRefusal(answer) };
+    }
+
+    fn keepRefusal(self: *Http, answer: Transport.Answer) std.mem.Allocator.Error![]const u8 {
+        if (self.refusal) |text| return text;
+        self.refusal = try reasonFrom(self.gpa, answer);
+        return self.refusal.?;
+    }
+
+    fn probe(self: *Http, io: std.Io) anyerror!u64 {
+        if (self.refusal) |_| return Error.SinkUnavailable;
+        const answer = try self.call(io, .head);
+        return switch (try self.delivery(io, answer)) {
+            .delivered => answer.held orelse Error.SinkSaidNothingHeld,
+            .refused => Error.SinkUnavailable,
+        };
+    }
+
+    fn sendFn(ptr: *anyopaque, io: std.Io, record: Record) anyerror!Delivery {
+        const self: *Http = @ptrCast(@alignCast(ptr));
+        // A session refused for good takes no further call.
+        if (self.refusal) |text| return .{ .refused = text };
+        // `Record.id` is the offset of the line: log.zig reads it from the
+        // line's own start in the file, which is what the far end counts.
+        const answer = try self.call(io, .{ .line = .{ .offset = record.id, .bytes = record.line } });
+        return self.delivery(io, answer);
+    }
+
+    fn flushFn(ptr: *anyopaque, io: std.Io) anyerror!void {
+        _ = ptr;
+        _ = io;
+    }
+
+    fn resumeAtFn(ptr: *anyopaque, io: std.Io) anyerror!?u64 {
+        const self: *Http = @ptrCast(@alignCast(ptr));
+        return try self.probe(io);
+    }
+
+    fn reachFn(ptr: *anyopaque, io: std.Io) anyerror!void {
+        const self: *Http = @ptrCast(@alignCast(ptr));
+        _ = try self.probe(io);
+    }
+};
+
+const http_vtable = Sink.VTable{
+    .send = Http.sendFn,
+    .flush = Http.flushFn,
+    .resumeAt = Http.resumeAtFn,
+    .reach = Http.reachFn,
+};
+
+/// The far end sends `message` for a person and `error` for a program, and
+/// promises neither, so a status with no body still reads as something.
+fn reasonFrom(gpa: std.mem.Allocator, answer: Transport.Answer) std.mem.Allocator.Error![]u8 {
+    const Reason = struct { @"error": ?[]const u8 = null, message: ?[]const u8 = null };
+
+    if (answer.body.len != 0) {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        if (std.json.parseFromSliceLeaky(
+            Reason,
+            arena.allocator(),
+            answer.body,
+            .{ .ignore_unknown_fields = true },
+        )) |reason| {
+            if (reason.message orelse reason.@"error") |said| {
+                if (said.len != 0) return gpa.dupe(u8, said);
+            }
+        } else |_| {}
+    }
+    return gpa.dupe(u8, statusPhrase(answer.status));
+}
+
+fn statusPhrase(status: u16) []const u8 {
+    const unnamed = "the sink gave a status with no name";
+    const code = std.math.cast(u10, status) orelse return unnamed;
+    const named: std.http.Status = @fromBackingInt(@intCast(code));
+    return named.phrase() orelse unnamed;
+}
+
 const testing = std.testing;
 const event = @import("event.zig");
 
@@ -1054,4 +1312,449 @@ fn readDatagram(handle: std.posix.fd_t, buffer: []u8) ?usize {
     const count: isize = @bitCast(@as(usize, @bitCast(rc)));
     if (count <= 0) return null;
     return @intCast(count);
+}
+const FakeTransport = struct {
+    gpa: std.mem.Allocator,
+    script: []const Reply,
+    at: usize = 0,
+    calls: std.ArrayList(Call) = .empty,
+
+    const Reply = union(enum) { answer: Transport.Answer, fault: anyerror };
+
+    const Call = struct {
+        kind: Kind,
+        token: []const u8,
+        offset: u64 = 0,
+        bytes: []const u8 = "",
+
+        const Kind = enum { line, head, seal };
+    };
+
+    fn transport(self: *FakeTransport) Transport {
+        return .{ .ptr = self, .vtable = &fake_transport_vtable };
+    }
+
+    fn deinit(self: *FakeTransport) void {
+        self.calls.deinit(self.gpa);
+    }
+
+    fn take(self: *FakeTransport) anyerror!Transport.Answer {
+        if (self.at == self.script.len) return error.TheScriptRanOut;
+        const reply = self.script[self.at];
+        self.at += 1;
+        return switch (reply) {
+            .answer => |one| one,
+            .fault => |err| err,
+        };
+    }
+
+    fn postLineFn(
+        ptr: *anyopaque,
+        io: std.Io,
+        token: []const u8,
+        offset: u64,
+        line: []const u8,
+    ) anyerror!Transport.Answer {
+        _ = io;
+        const self: *FakeTransport = @ptrCast(@alignCast(ptr));
+        try self.calls.append(self.gpa, .{
+            .kind = .line,
+            .token = token,
+            .offset = offset,
+            .bytes = line,
+        });
+        return self.take();
+    }
+
+    fn headFn(ptr: *anyopaque, io: std.Io, token: []const u8) anyerror!Transport.Answer {
+        _ = io;
+        const self: *FakeTransport = @ptrCast(@alignCast(ptr));
+        try self.calls.append(self.gpa, .{ .kind = .head, .token = token });
+        return self.take();
+    }
+
+    fn putSealFn(
+        ptr: *anyopaque,
+        io: std.Io,
+        token: []const u8,
+        sidecar: []const u8,
+    ) anyerror!Transport.Answer {
+        _ = io;
+        const self: *FakeTransport = @ptrCast(@alignCast(ptr));
+        try self.calls.append(self.gpa, .{ .kind = .seal, .token = token, .bytes = sidecar });
+        return self.take();
+    }
+};
+
+const fake_transport_vtable = Transport.VTable{
+    .postLine = FakeTransport.postLineFn,
+    .head = FakeTransport.headFn,
+    .putSeal = FakeTransport.putSealFn,
+};
+
+const FakeTokens = struct {
+    held: []const u8 = "first-token",
+    after_renewal: []const u8 = "second-token",
+    renewals: usize = 0,
+    renewal_fails: bool = false,
+
+    fn source(self: *FakeTokens) TokenSource {
+        return .{ .ptr = self, .vtable = &fake_tokens_vtable };
+    }
+
+    fn bearerFn(ptr: *anyopaque, io: std.Io) anyerror![]const u8 {
+        _ = io;
+        const self: *FakeTokens = @ptrCast(@alignCast(ptr));
+        return self.held;
+    }
+
+    fn renewFn(ptr: *anyopaque, io: std.Io) anyerror![]const u8 {
+        _ = io;
+        const self: *FakeTokens = @ptrCast(@alignCast(ptr));
+        self.renewals += 1;
+        if (self.renewal_fails) return error.NoTokenToRenew;
+        self.held = self.after_renewal;
+        return self.held;
+    }
+};
+
+const fake_tokens_vtable = TokenSource.VTable{
+    .bearer = FakeTokens.bearerFn,
+    .renew = FakeTokens.renewFn,
+};
+
+fn aLine(offset: u64) Record {
+    return .{ .session = "01TESTSESSION", .id = offset, .line = "{\"id\":1}", .kind = .event };
+}
+
+test "a line is posted at the offset it sits at, and a 200 is a delivery" {
+    var tokens: FakeTokens = .{};
+    var fake: FakeTransport = .{
+        .gpa = testing.allocator,
+        .script = &.{.{ .answer = .{ .status = 200, .body = "{\"held\":9}" } }},
+    };
+    defer fake.deinit();
+
+    var http: Http = .{
+        .gpa = testing.allocator,
+        .transport = fake.transport(),
+        .tokens = tokens.source(),
+    };
+    defer http.deinit();
+
+    try testing.expectEqual(Delivery.delivered, try http.sink().send(testing.io, aLine(4096)));
+    try testing.expectEqual(@as(usize, 1), fake.calls.items.len);
+    try testing.expectEqual(@as(u64, 4096), fake.calls.items[0].offset);
+    try testing.expectEqualStrings("first-token", fake.calls.items[0].token);
+    try testing.expectEqualStrings("{\"id\":1}", fake.calls.items[0].bytes);
+}
+
+test "a 401 renews once and sends the same line again with the new token" {
+    var tokens: FakeTokens = .{};
+    var fake: FakeTransport = .{
+        .gpa = testing.allocator,
+        .script = &.{
+            .{ .answer = .{ .status = 401 } },
+            .{ .answer = .{ .status = 200 } },
+        },
+    };
+    defer fake.deinit();
+
+    var http: Http = .{
+        .gpa = testing.allocator,
+        .transport = fake.transport(),
+        .tokens = tokens.source(),
+    };
+    defer http.deinit();
+
+    try testing.expectEqual(Delivery.delivered, try http.sink().send(testing.io, aLine(0)));
+    try testing.expectEqual(@as(usize, 1), tokens.renewals);
+    try testing.expectEqual(@as(usize, 2), fake.calls.items.len);
+    try testing.expectEqualStrings("first-token", fake.calls.items[0].token);
+    try testing.expectEqualStrings("second-token", fake.calls.items[1].token);
+    try testing.expectEqual(@as(u64, 0), fake.calls.items[1].offset);
+}
+
+test "a second 401 is a fault and never a refusal, since it says nothing about the bytes" {
+    var tokens: FakeTokens = .{};
+    var fake: FakeTransport = .{
+        .gpa = testing.allocator,
+        .script = &.{
+            .{ .answer = .{ .status = 401 } },
+            .{ .answer = .{ .status = 401 } },
+        },
+    };
+    defer fake.deinit();
+
+    var http: Http = .{
+        .gpa = testing.allocator,
+        .transport = fake.transport(),
+        .tokens = tokens.source(),
+    };
+    defer http.deinit();
+
+    try testing.expectError(Http.Error.SinkUnauthorized, http.sink().send(testing.io, aLine(0)));
+    try testing.expectEqual(@as(?[]const u8, null), http.refusedForGood());
+}
+
+test "a refusal is kept in the sink's own memory and the session takes no further call" {
+    var tokens: FakeTokens = .{};
+    var fake: FakeTransport = .{
+        .gpa = testing.allocator,
+        .script = &.{
+            .{ .answer = .{
+                .status = 409,
+                .body = "{\"error\":\"owned\",\"message\":\"Another credential writes this session.\"}",
+            } },
+        },
+    };
+    defer fake.deinit();
+
+    var http: Http = .{
+        .gpa = testing.allocator,
+        .transport = fake.transport(),
+        .tokens = tokens.source(),
+    };
+    defer http.deinit();
+
+    const first = try http.sink().send(testing.io, aLine(0));
+    try testing.expectEqualStrings("Another credential writes this session.", first.refused);
+
+    // The body the reason came from is gone, and the slice still reads.
+    const again = try http.sink().send(testing.io, aLine(64));
+    try testing.expectEqualStrings("Another credential writes this session.", again.refused);
+    try testing.expectEqual(@as(usize, 1), fake.calls.items.len);
+}
+
+test "a 503 is a fault, and nothing reaches the network until the quiet window ends" {
+    var tokens: FakeTokens = .{};
+    var fake: FakeTransport = .{
+        .gpa = testing.allocator,
+        .script = &.{.{ .answer = .{ .status = 503, .body = "{\"error\":\"unavailable\"}" } }},
+    };
+    defer fake.deinit();
+
+    var http: Http = .{
+        .gpa = testing.allocator,
+        .transport = fake.transport(),
+        .tokens = tokens.source(),
+    };
+    defer http.deinit();
+
+    try testing.expectError(Http.Error.SinkUnavailable, http.sink().send(testing.io, aLine(0)));
+    try testing.expectEqual(@as(usize, 1), fake.calls.items.len);
+
+    try testing.expectError(Http.Error.SinkQuiet, http.sink().send(testing.io, aLine(0)));
+    try testing.expectEqual(@as(usize, 1), fake.calls.items.len);
+    try testing.expectEqual(@as(?[]const u8, null), http.refusedForGood());
+}
+
+test "a transport that cannot reach the far end is a fault, and a window of zero tries at once" {
+    var tokens: FakeTokens = .{};
+    var fake: FakeTransport = .{
+        .gpa = testing.allocator,
+        .script = &.{
+            .{ .fault = error.ConnectionRefused },
+            .{ .answer = .{ .status = 200 } },
+        },
+    };
+    defer fake.deinit();
+
+    var http: Http = .{
+        .gpa = testing.allocator,
+        .transport = fake.transport(),
+        .tokens = tokens.source(),
+        .quiet_ms = 0,
+    };
+    defer http.deinit();
+
+    try testing.expectError(error.ConnectionRefused, http.sink().send(testing.io, aLine(0)));
+    try testing.expectEqual(Delivery.delivered, try http.sink().send(testing.io, aLine(0)));
+    try testing.expectEqual(@as(usize, 2), fake.calls.items.len);
+}
+
+test "a head answer says what the platform holds, and no byte count anchors nothing" {
+    var tokens: FakeTokens = .{};
+    var counted: FakeTransport = .{
+        .gpa = testing.allocator,
+        .script = &.{.{ .answer = .{ .status = 200, .held = 2048 } }},
+    };
+    defer counted.deinit();
+
+    var holding: Http = .{
+        .gpa = testing.allocator,
+        .transport = counted.transport(),
+        .tokens = tokens.source(),
+    };
+    defer holding.deinit();
+
+    try testing.expectEqual(@as(?u64, 2048), try holding.sink().resumeAt(testing.io));
+    try testing.expectEqual(FakeTransport.Call.Kind.head, counted.calls.items[0].kind);
+
+    var silent: FakeTransport = .{
+        .gpa = testing.allocator,
+        .script = &.{.{ .answer = .{ .status = 200 } }},
+    };
+    defer silent.deinit();
+
+    var guessing: Http = .{
+        .gpa = testing.allocator,
+        .transport = silent.transport(),
+        .tokens = tokens.source(),
+    };
+    defer guessing.deinit();
+
+    try testing.expectError(Http.Error.SinkSaidNothingHeld, guessing.sink().resumeAt(testing.io));
+}
+
+test "a refusal with no reason in it reads as the name of the status" {
+    var tokens: FakeTokens = .{};
+    var fake: FakeTransport = .{
+        .gpa = testing.allocator,
+        .script = &.{.{ .answer = .{ .status = 413 } }},
+    };
+    defer fake.deinit();
+
+    var http: Http = .{
+        .gpa = testing.allocator,
+        .transport = fake.transport(),
+        .tokens = tokens.source(),
+    };
+    defer http.deinit();
+
+    const answer = try http.sink().send(testing.io, aLine(0));
+    try testing.expectEqualStrings("Payload Too Large", answer.refused);
+}
+
+test "a seal goes to a platform that still takes the session, and nowhere after a refusal" {
+    var tokens: FakeTokens = .{};
+    var fake: FakeTransport = .{
+        .gpa = testing.allocator,
+        .script = &.{
+            .{ .answer = .{ .status = 200 } },
+            .{ .answer = .{ .status = 409, .body = "{\"message\":\"The bytes differ.\"}" } },
+        },
+    };
+    defer fake.deinit();
+
+    var http: Http = .{
+        .gpa = testing.allocator,
+        .transport = fake.transport(),
+        .tokens = tokens.source(),
+    };
+    defer http.deinit();
+
+    try testing.expectEqual(Delivery.delivered, try http.sendSeal(testing.io, "{\"seal\":1}"));
+    try testing.expectEqualStrings("{\"seal\":1}", fake.calls.items[0].bytes);
+
+    const refused = try http.sendSeal(testing.io, "{\"seal\":2}");
+    try testing.expectEqualStrings("The bytes differ.", refused.refused);
+
+    const again = try http.sendSeal(testing.io, "{\"seal\":3}");
+    try testing.expectEqualStrings("The bytes differ.", again.refused);
+    try testing.expectEqual(@as(usize, 2), fake.calls.items.len);
+}
+
+test "a shipper sends a header and every line at the offset it sits at" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var source = try TestLog.open(gpa, io, "shipped-http");
+    defer source.deinit(io);
+
+    const first = try source.append(io, say("first"), 1000);
+    const second = try source.append(io, say("second"), 2000);
+
+    var tokens: FakeTokens = .{};
+    var fake: FakeTransport = .{
+        .gpa = gpa,
+        .script = &.{
+            .{ .answer = .{ .status = 200, .held = 0 } },
+            .{ .answer = .{ .status = 200 } },
+            .{ .answer = .{ .status = 200 } },
+            .{ .answer = .{ .status = 200 } },
+        },
+    };
+    defer fake.deinit();
+
+    var http: Http = .{ .gpa = gpa, .transport = fake.transport(), .tokens = tokens.source() };
+    defer http.deinit();
+
+    var shipper = Shipper{ .sink = http.sink(), .session = "01TESTSESSION" };
+    shipper.finish(gpa, io, source.store);
+
+    try testing.expectEqual(@as(u64, 3), shipper.health.delivered);
+    try testing.expectEqual(@as(u64, 0), shipper.health.faults);
+    try testing.expectEqual(@as(usize, 4), fake.calls.items.len);
+    try testing.expectEqual(FakeTransport.Call.Kind.head, fake.calls.items[0].kind);
+    try testing.expectEqual(@as(u64, 0), fake.calls.items[1].offset);
+    try testing.expectEqual(first, fake.calls.items[2].offset);
+    try testing.expectEqual(second, fake.calls.items[3].offset);
+}
+
+test "a platform that already holds the start of a log is not sent it again" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var source = try TestLog.open(gpa, io, "resumed-http");
+    defer source.deinit(io);
+
+    _ = try source.append(io, say("first"), 1000);
+    const second = try source.append(io, say("second"), 2000);
+
+    var tokens: FakeTokens = .{};
+    var fake: FakeTransport = .{
+        .gpa = gpa,
+        .script = &.{
+            .{ .answer = .{ .status = 200, .held = second } },
+            .{ .answer = .{ .status = 200 } },
+        },
+    };
+    defer fake.deinit();
+
+    var http: Http = .{ .gpa = gpa, .transport = fake.transport(), .tokens = tokens.source() };
+    defer http.deinit();
+
+    var shipper = Shipper{ .sink = http.sink(), .session = "01TESTSESSION", .continued = true };
+    shipper.finish(gpa, io, source.store);
+
+    try testing.expectEqual(@as(u64, 1), shipper.health.delivered);
+    try testing.expect(!shipper.health.resent_from_start);
+    try testing.expectEqual(@as(usize, 2), fake.calls.items.len);
+    try testing.expectEqual(second, fake.calls.items[1].offset);
+}
+
+test "a refusal still reads in the health line after the reply it came from is gone" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var source = try TestLog.open(gpa, io, "refused-http");
+    defer source.deinit(io);
+
+    _ = try source.append(io, say("first"), 1000);
+
+    var body: [64]u8 = undefined;
+    const said = try std.fmt.bufPrint(&body, "{{\"message\":\"{s}\"}}", .{"Another credential writes this session."});
+
+    var tokens: FakeTokens = .{};
+    var fake: FakeTransport = .{
+        .gpa = gpa,
+        .script = &.{
+            .{ .answer = .{ .status = 200, .held = 0 } },
+            .{ .answer = .{ .status = 409, .body = said } },
+        },
+    };
+    defer fake.deinit();
+
+    var http: Http = .{ .gpa = gpa, .transport = fake.transport(), .tokens = tokens.source() };
+    defer http.deinit();
+
+    var shipper = Shipper{ .sink = http.sink(), .session = "01TESTSESSION" };
+    shipper.finish(gpa, io, source.store);
+
+    @memset(&body, 0);
+
+    const said_after = try std.fmt.allocPrint(gpa, "{f}", .{&shipper.health});
+    defer gpa.free(said_after);
+    try testing.expect(std.mem.indexOf(u8, said_after, "Another credential writes this session.") != null);
 }

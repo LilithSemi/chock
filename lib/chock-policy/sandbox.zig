@@ -146,6 +146,7 @@ pub const Diagnostic = struct {
     fault: Fault,
 
     pub const Fault = union(enum) {
+        malformed,
         not_a_struct_literal,
         driver_not_a_string,
         driver_unknown: []const u8,
@@ -167,6 +168,9 @@ pub const Diagnostic = struct {
 
     pub fn format(self: *const Diagnostic, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         switch (self.fault) {
+            .malformed => try writer.writeAll(
+                "the file is not valid ZON, so the sandbox block in it cannot be read",
+            ),
             .not_a_struct_literal => try writer.writeAll(
                 "the sandbox block must be a struct literal",
             ),
@@ -256,7 +260,12 @@ pub fn parse(
 
     var zoir = try std.zig.ZonGen.generate(tree, ast, .{ .parse_str_lits = true });
     defer zoir.deinit(tree);
-    if (zoir.hasCompileErrors()) return .{};
+    // A file that cannot be read is a refusal. An empty block here would let a
+    // typo above the sandbox block drop the driver the file asked for.
+    if (zoir.hasCompileErrors()) {
+        _ = note(diag, .malformed);
+        return error.InvalidSandbox;
+    }
 
     const node = try findBlock(zoir, diag) orelse return .{};
     return readDriver(gpa, zoir, node, diag);
@@ -439,6 +448,27 @@ test "the operator's own file chooses the driver" {
     var plain = try parse(gpa, ".{ .sandbox = .{ .driver = \"native\" } }", null);
     defer plain.deinit(gpa);
     try testing.expectEqual(Driver.native, plain.driver.?);
+}
+
+test "a file that is not valid ZON is refused, and never read as a file with no block" {
+    const gpa = testing.allocator;
+
+    // The driver the operator asked for sits under the typo, so an empty block
+    // here would run the call natively and say nothing about it.
+    const broken = ".{ .providers = .{ oops }, .sandbox = .{ .driver = \"microvm\" } }";
+
+    var diag: ?Diagnostic = null;
+    defer if (diag) |*one| one.deinit(gpa);
+    try testing.expectError(error.InvalidSandbox, parse(gpa, broken, &diag));
+    try testing.expectEqual(Diagnostic.Fault.malformed, diag.?.fault);
+
+    var rendered: std.ArrayList(u8) = .empty;
+    defer rendered.deinit(gpa);
+    try rendered.print(gpa, "{f}", .{diag.?});
+    try testing.expect(std.mem.indexOf(u8, rendered.items, "cannot be read") != null);
+
+    // A truncated file is the same refusal, and the caller may pass no slot.
+    try testing.expectError(error.InvalidSandbox, parse(gpa, ".{ .sandbox = .{", null));
 }
 
 test "a driver this build has no name for is refused, and the message lists the ones it has" {

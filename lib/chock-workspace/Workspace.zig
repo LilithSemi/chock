@@ -797,7 +797,7 @@ test "the in place layout builds a config the darwin driver can express, for bot
         for (config.mounts) |mount| switch (mount) {
             .bind => |bind| try std.testing.expectEqualStrings(bind.source, bind.target),
             .deny => {},
-            .overlay, .proc => return error.ExpectedABindEntry,
+            .overlay, .proc, .devpts => return error.ExpectedABindEntry,
         };
         try std.testing.expectEqual(@as(?palisade.Sandbox.Inexpressible, null), palisade.Sandbox.inexpressibleOnDarwin(config));
         // The root is the real root, because macOS cannot pivot into one of ours.
@@ -1125,7 +1125,7 @@ test "sandboxConfig for the overlay kind needs no namespace either, so an ordina
 
     const overlay_entry = switch (config.mounts[0]) {
         .overlay => |o| o,
-        .bind, .proc, .deny => return error.ExpectedAnOverlayEntry,
+        .bind, .proc, .devpts, .deny => return error.ExpectedAnOverlayEntry,
     };
     try std.testing.expectEqualStrings(workspace.kind.overlay.project, overlay_entry.target);
 }
@@ -1276,7 +1276,7 @@ test "adopt binds a chock.zon the checkout lost, from the project itself" {
     defer allocator.free(config.env);
     const last = switch (config.mounts[config.mounts.len - 1]) {
         .bind => |b| b,
-        .overlay, .proc, .deny => return error.ExpectedABindEntry,
+        .overlay, .proc, .devpts, .deny => return error.ExpectedABindEntry,
     };
     try std.testing.expectEqualStrings(project_chock_zon, last.target);
     try std.testing.expectEqual(true, last.read_only);

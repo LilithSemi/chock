@@ -113,6 +113,7 @@ fn attempt(
         transport,
         login.org,
         now_s,
+        .when_near_the_end,
         null,
         null,
     );
@@ -337,7 +338,7 @@ fn resolveSigning(
     const pair = try keyPairOf(held.value().secret_key);
 
     const endpoints = try platform_api.endpointsFor(arena, login.platform_url);
-    var token = try platform_api.access(gpa, io, secrets, data_dir, transport, login.org, nowS(io), null, null);
+    var token = try platform_api.access(gpa, io, secrets, data_dir, transport, login.org, nowS(io), .when_near_the_end, null, null);
     defer token.deinit();
 
     // The platform owns the name and the address, and they change when a

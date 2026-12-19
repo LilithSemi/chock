@@ -192,6 +192,11 @@ fn serializeMounts(allocator: std.mem.Allocator, mounts: []const palisade.linux.
                 "proc\x01{s}\n",
                 .{p.target},
             ),
+            .devpts => |d| try std.fmt.allocPrint(
+                allocator,
+                "devpts\x01{s}\n",
+                .{d.target},
+            ),
             .deny => |d| try std.fmt.allocPrint(
                 allocator,
                 "deny\x01{s}\n",

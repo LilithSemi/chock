@@ -148,7 +148,22 @@ pub const LayoutError = error{
 };
 
 pub fn makeLayout(io: std.Io, dir_path: []const u8, diag: ?Sink) LayoutError!void {
+    const parent = std.fs.path.dirname(dir_path);
+    // A parent that exists is judged before anything is made in it. One that is
+    // missing is made below, and judged again once it exists.
+    if (parent) |path| checkParent(io, path) catch |err| switch (err) {
+        error.NotDir => {},
+        error.FileNotFound => std.Io.Dir.createDirAbsolute(io, path, .fromMode(0o700)) catch {},
+        else => {
+            diagnostic.notePath(diag, .scratchpad_directory_not_made, path, err);
+            return error.ScratchpadDirectoryUnwritable;
+        },
+    };
     try makeDirAll(io, dir_path, diag);
+    if (parent) |path| checkParent(io, path) catch |err| {
+        diagnostic.notePath(diag, .scratchpad_directory_not_made, path, err);
+        return error.ScratchpadDirectoryUnwritable;
+    };
     inline for (.{ scratch_leaf, tasks_leaf, agents_leaf, stage_leaf }) |leaf| {
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
         const path = std.fmt.bufPrint(&buffer, "{s}/{s}", .{ dir_path, leaf }) catch
@@ -186,7 +201,7 @@ pub fn clearScratch(
 
     const went = cache.measure(allocator, io, path, std.math.maxInt(u64));
 
-    var dir = std.Io.Dir.openDirAbsolute(io, path, .{ .iterate = true }) catch return went;
+    var dir = std.Io.Dir.openDirAbsolute(io, path, .{ .iterate = true, .follow_symlinks = false }) catch return went;
     {
         defer dir.close(io);
 
@@ -216,6 +231,34 @@ pub fn remove(io: std.Io, dir_path: []const u8) void {
     var parent_dir = std.Io.Dir.openDirAbsolute(io, std.fs.path.dirname(dir_path) orelse return, .{}) catch return;
     defer parent_dir.close(io);
     parent_dir.deleteTree(io, std.fs.path.basename(dir_path)) catch {};
+}
+
+// The directory that holds session directories must belong to the caller and
+// must not be writable by its group or by others. A shared /tmp is not checked, only the chock directory in it.
+fn checkParent(io: std.Io, path: []const u8) !void {
+    var dir = try std.Io.Dir.openDirAbsolute(io, path, .{ .follow_symlinks = false });
+    defer dir.close(io);
+
+    const owner, const mode = try ownerAndMode(dir.handle);
+    if (owner != std.posix.system.geteuid()) return error.DirectoryOwnedByAnotherUser;
+    if (mode & 0o022 != 0) return error.DirectoryWritableByOthers;
+}
+
+fn ownerAndMode(handle: std.posix.fd_t) !struct { std.posix.uid_t, u32 } {
+    switch (@import("builtin").os.tag) {
+        .linux => {
+            const linux = std.os.linux;
+            var statx: linux.Statx = undefined;
+            const rc = linux.statx(handle, "", linux.AT.EMPTY_PATH, .{ .UID = true, .MODE = true }, &statx);
+            if (linux.errno(rc) != .SUCCESS) return error.AccessDenied;
+            return .{ statx.uid, statx.mode };
+        },
+        else => {
+            var stat: std.c.Stat = undefined;
+            if (std.c.fstat(handle, &stat) != 0) return error.AccessDenied;
+            return .{ stat.uid, stat.mode };
+        },
+    }
 }
 
 fn makeDirAll(io: std.Io, path: []const u8, diag: ?Sink) LayoutError!void {
@@ -578,4 +621,98 @@ fn dirtyTheFrame() u64 {
     var sum: u64 = 0;
     for (scratch) |byte| sum +%= byte;
     return sum;
+}
+
+test "a parent directory that every user can write is refused" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(testing.io, &path_buffer);
+
+    var parent_path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const parent_path = try std.fmt.bufPrint(&parent_path_buffer, "{s}/chock", .{path_buffer[0..len]});
+    try std.Io.Dir.createDirAbsolute(testing.io, parent_path, .default_dir);
+    var parent = try std.Io.Dir.openDirAbsolute(testing.io, parent_path, .{ .iterate = true });
+    defer parent.close(testing.io);
+    try parent.setPermissions(testing.io, .fromMode(0o777));
+
+    var session_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const session_dir = try std.fmt.bufPrint(&session_buffer, "{s}/01SESSION", .{parent_path});
+    try testing.expect(std.meta.isError(makeLayout(testing.io, session_dir, null)));
+}
+
+test "clearScratch on a scratch leaf that is a symlink leaves the target alone" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(testing.io, &path_buffer);
+    const base = path_buffer[0..len];
+
+    var victim_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const victim = try std.fmt.bufPrint(&victim_buffer, "{s}/victim", .{base});
+    try std.Io.Dir.createDirAbsolute(testing.io, victim, .default_dir);
+    var file_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const victim_file = try std.fmt.bufPrint(&file_buffer, "{s}/precious.txt", .{victim});
+    try writeBytes(victim_file, "keep me");
+
+    var session_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const session_dir = try std.fmt.bufPrint(&session_buffer, "{s}/session", .{base});
+    try std.Io.Dir.createDirAbsolute(testing.io, session_dir, .default_dir);
+    var link_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const link = try std.fmt.bufPrint(&link_buffer, "{s}/{s}", .{ session_dir, scratch_leaf });
+    try std.Io.Dir.symLinkAbsolute(testing.io, victim, link, .{ .is_directory = true });
+
+    _ = try clearScratch(testing.allocator, testing.io, session_dir, null);
+
+    try testing.expect(fileSize(victim_file) == 7);
+}
+
+test "a sticky shared directory above the chock directory is accepted" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(testing.io, &path_buffer);
+    var shared = try std.Io.Dir.openDirAbsolute(testing.io, path_buffer[0..len], .{ .iterate = true });
+    defer shared.close(testing.io);
+    try shared.setPermissions(testing.io, .fromMode(0o1777));
+
+    var session_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const session_dir = try std.fmt.bufPrint(&session_buffer, "{s}/chock/01SESSION", .{path_buffer[0..len]});
+    try makeLayout(testing.io, session_dir, null);
+    try makeLayout(testing.io, session_dir, null);
+}
+
+test "a group writable parent is refused and nothing is made in it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(testing.io, &path_buffer);
+
+    var parent_path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const parent_path = try std.fmt.bufPrint(&parent_path_buffer, "{s}/chock", .{path_buffer[0..len]});
+    try std.Io.Dir.createDirAbsolute(testing.io, parent_path, .default_dir);
+    var parent = try std.Io.Dir.openDirAbsolute(testing.io, parent_path, .{ .iterate = true });
+    defer parent.close(testing.io);
+    try parent.setPermissions(testing.io, .fromMode(0o775));
+
+    var session_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const session_dir = try std.fmt.bufPrint(&session_buffer, "{s}/01SESSION", .{parent_path});
+    try testing.expect(std.meta.isError(makeLayout(testing.io, session_dir, null)));
+    try testing.expect(!exists(testing.io, session_dir));
+}
+
+test "a chock directory made by the layout is private to its owner" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(testing.io, &path_buffer);
+
+    var parent_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const parent_path = try std.fmt.bufPrint(&parent_buffer, "{s}/chock", .{path_buffer[0..len]});
+    var session_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const session_dir = try std.fmt.bufPrint(&session_buffer, "{s}/01SESSION", .{parent_path});
+    try makeLayout(testing.io, session_dir, null);
+
+    const stat = try std.Io.Dir.cwd().statFile(testing.io, parent_path, .{});
+    try testing.expect(stat.permissions.toMode() & 0o077 == 0);
 }

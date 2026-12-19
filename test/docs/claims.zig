@@ -733,13 +733,20 @@ test "every subcommand word the documentation shows is read by that command" {
         if (std.mem.startsWith(u8, word, "-")) continue;
         if (!isMadeOf(word, "-")) continue;
 
+        // A command is one file, and a directory of its own once that file grew
+        // too big. Either one can hold the word the command reads.
         const file = try std.fmt.allocPrint(arena, "src/{s}.zig", .{command});
-        const text = root.readFileAlloc(testing.io, file, arena, .limited(max_source_bytes)) catch {
+        const own = root.readFileAlloc(testing.io, file, arena, .limited(max_source_bytes)) catch {
             try wrong.print(arena, "{s}:{d}: chock {s} has no {s}\n", .{
                 span.doc, span.line, command, file,
             });
             continue;
         };
+        const subject_dir = try std.fmt.allocPrint(arena, "src/{s}", .{command});
+        const text = if (loadSources(arena, testing.io, &.{subject_dir})) |rest|
+            try std.mem.concat(arena, u8, &.{ own, "\n", rest })
+        else |_|
+            own;
         const literal = try std.fmt.allocPrint(arena, "\"{s}\"", .{word});
         checked += 1;
         if (std.mem.indexOf(u8, text, literal) != null) continue;
@@ -1809,4 +1816,40 @@ test "the microVM page's memory encryption claims are the ones the code makes" {
     }
 
     try testing.expectEqualStrings("", wrong.items);
+}
+
+test "the sandbox page names the Landlock floor the sandbox applies" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const docs = try loadDocs(arena, testing.io);
+    const sandbox = try docText(docs, "docs/security/sandbox.md");
+
+    const field = std.meta.fieldInfo(palisade.Sandbox.Config, .min_landlock_abi);
+    const floor = @as(*const i32, @ptrCast(@alignCast(field.attrs.default_value_ptr.?))).*;
+    const said = try std.fmt.allocPrint(arena, "ABI {d}", .{floor});
+
+    try testing.expect(std.mem.indexOf(u8, sandbox, said) != null);
+}
+
+test "the microVM page names the kernel the guest derivation builds" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const docs = try loadDocs(arena, testing.io);
+    const microvm = try docText(docs, "docs/security/microvm.md");
+
+    var root = try std.Io.Dir.openDirAbsolute(testing.io, repo_root, .{});
+    defer root.close(testing.io);
+    const guest = try root.readFileAlloc(testing.io, "pkgs/chock/guest.nix", arena, .limited(max_doc_bytes));
+
+    const attr = try textBetween(guest, "linuxKernel.kernels.linux_", ";");
+    const named = try arena.dupe(u8, attr);
+    for (named) |*one| {
+        if (one.* == '_') one.* = '.';
+    }
+    const said = try std.fmt.allocPrint(arena, "{s} kernel", .{named});
+
+    try testing.expect(std.mem.indexOf(u8, microvm, said) != null);
+    try testing.expect(std.mem.indexOf(u8, guest, said) != null);
 }

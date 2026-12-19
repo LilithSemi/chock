@@ -481,3 +481,64 @@ pub const Line = struct {
     /// is complete, so a tap never forks an unfinished transcript.
     fork_at: ?u64 = null,
 };
+
+/// What the edge says about the sandbox.
+///
+/// A count appears only when a layer is not on, because a person needs to know
+/// that something is missing and does not need to be told six times that
+/// nothing is.
+pub fn sandboxWord(arena: std.mem.Allocator, layers: []const Layer) std.mem.Allocator.Error![]const u8 {
+    var on: usize = 0;
+    for (layers) |one| {
+        if (one.state == .on) on += 1;
+    }
+    if (on == layers.len) return arena.dupe(u8, "sandbox");
+    return std.fmt.allocPrint(arena, "sandbox {d}/{d}", .{ on, layers.len });
+}
+
+/// The one dim line at the bottom: where you are and what is answering. The
+/// sandbox state is not on it, because a status surface says that beside the
+/// session's context usage.
+pub fn edgeText(arena: std.mem.Allocator, facts: Facts) std.mem.Allocator.Error![]const u8 {
+    if (facts.model.len == 0) return arena.dupe(u8, facts.project);
+    return std.fmt.allocPrint(arena, "{s}   {s}", .{ facts.project, facts.model });
+}
+
+test "the sandbox word is one word when every layer is on" {
+    const gpa = testing.allocator;
+    const all_on = [_]Layer{
+        .{ .name = "net", .state = .on },
+        .{ .name = "fs", .state = .on },
+    };
+    const word = try sandboxWord(gpa, &all_on);
+    defer gpa.free(word);
+    try testing.expectEqualStrings("sandbox", word);
+}
+
+test "the sandbox word counts the layers when one is not on" {
+    const gpa = testing.allocator;
+    const one_off = [_]Layer{
+        .{ .name = "net", .state = .on },
+        .{ .name = "landlock", .state = .unsupported },
+    };
+    const word = try sandboxWord(gpa, &one_off);
+    defer gpa.free(word);
+    try testing.expectEqualStrings("sandbox 1/2", word);
+}
+
+test "the edge line is where you are and what answers" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+
+    const line = try edgeText(arena.allocator(), .{
+        .project = "~/chock:master",
+        .model = "claude-opus-5",
+    });
+    try testing.expectEqualStrings("~/chock:master   claude-opus-5", line);
+
+    // A screen with no model yet, which is the first screen before a provider
+    // is chosen, says where it is and nothing it cannot answer for.
+    const bare = try edgeText(arena.allocator(), .{ .project = "~/chock:master" });
+    try testing.expectEqualStrings("~/chock:master", bare);
+}

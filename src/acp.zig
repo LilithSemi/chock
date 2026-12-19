@@ -804,7 +804,10 @@ const Agent = struct {
         const answered = self.ask(arena, .{ .prompt = .{
             .project = live.project,
             .session = &live.id,
-            .message = text,
+            .message = control.encodeMessage(arena, text) catch {
+                self.fail(arena, id, .internal_error, "the prompt could not be encoded");
+                return;
+            },
         } });
         if (answered.refusal()) |said| {
             self.fail(arena, id, .internal_error, said);

@@ -123,6 +123,7 @@ pkgs.testers.runNixOSTest {
       ];
       services.chock-daemon.web.enable = true;
       services.chock-daemon.web.externalUrl = "http://127.0.0.1:7374";
+      systemd.services.chock-web.environment.CHOCK_SETUP_TOKEN = "nixos-test-setup-token";
     };
 
   testScript = ''
@@ -196,7 +197,7 @@ pkgs.testers.runNixOSTest {
 
     command(
         "create first administrator",
-        f"{curl} --silent --fail --output /dev/null -c /tmp/chock-admin.cookies {socket} {origin} -H 'Content-Type: application/json' -H 'X-Chock-Phantom-Auth: true' --data '{{\"username\":\"forge-admin\",\"password\":\"correct horse battery staple\"}}' http://localhost/api/setup/local",
+        f"{curl} --silent --fail --output /dev/null -c /tmp/chock-admin.cookies {socket} {origin} -H 'Content-Type: application/json' -H 'X-Chock-Phantom-Auth: true' --data '{{\"username\":\"forge-admin\",\"password\":\"correct horse battery staple\"}}' -H 'X-Chock-Setup-Token: nixos-test-setup-token' http://localhost/api/setup/local",
     )
 
     before = project_store()

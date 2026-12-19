@@ -48,7 +48,7 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     const overlay_mount = switch (described[0]) {
         .overlay => |o| o,
         // `Overlay.mounts` always returns exactly one overlay entry.
-        .bind, .proc, .deny => unreachable,
+        .bind, .proc, .devpts, .deny => unreachable,
     };
 
     palisade.linux.namespace.mountOverlay(arena, .{

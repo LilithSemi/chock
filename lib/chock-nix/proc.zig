@@ -38,6 +38,7 @@ pub const Options = struct {
     cwd: ?[]const u8 = null,
     max_output_bytes: usize = 8 * 1024 * 1024,
     timeout_ns: ?u64 = null,
+    stdin: []const u8 = "",
     diag: ?diagnostic.Sink = null,
 };
 
@@ -49,7 +50,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: Options) Error!Out
         .argv = options.argv,
         .cwd = if (options.cwd) |dir| .{ .path = dir } else .inherit,
         .environ_map = options.env,
-        .stdin = .ignore,
+        .stdin = if (options.stdin.len == 0) .ignore else .pipe,
         .stdout = .pipe,
         .stderr = .pipe,
     }) catch |err| switch (err) {
@@ -62,6 +63,30 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: Options) Error!Out
         },
     };
     errdefer child.kill(io);
+
+    // The feeder takes the pipe, because `wait` and `kill` both close whatever
+    // the child still holds and a second close of the same descriptor can take
+    // down a file another fiber opened in between.
+    const to_feed = child.stdin;
+    child.stdin = null;
+
+    var feed_failed: std.atomic.Value(bool) = .init(false);
+    var feeder = if (to_feed) |file| io.concurrent(feedStdin, .{
+        io,
+        file,
+        options.stdin,
+        &feed_failed,
+    }) catch |err| switch (err) {
+        // Nothing holds the pipe now that the child does not, so it closes here
+        // or it leaks.
+        error.ConcurrencyUnavailable => {
+            file.close(io);
+            return error.Unexpected;
+        },
+    } else null;
+    defer {
+        if (feeder) |*future| future.cancel(io);
+    }
 
     var timed_out: std.atomic.Value(bool) = .init(false);
     var timer = if (options.timeout_ns) |timeout_ns|
@@ -92,7 +117,30 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: Options) Error!Out
         return error.Unexpected;
     };
 
+    // The flag is only true once the feeder has stopped, and a child that
+    // exited gives its writer EPIPE, so this await returns.
+    if (feeder) |*future| {
+        future.await(io);
+        feeder = null;
+    }
+
+    // A program that read only part of its input is a fault here, although a
+    // program that stops reading early is within its rights elsewhere: the one
+    // caller feeds a database dump, and a short dump loads as a working one.
+    if (feed_failed.load(.acquire)) {
+        try diagnostic.noteNamed(options.diag, .program_wait_failed, options.argv[0], error.WriteFailed);
+        return error.Unexpected;
+    }
+
     return .{ .term = term, .stdout = streams.stdout, .stderr = streams.stderr };
+}
+
+/// A closure's database dump runs to megabytes, which is over a pipe's buffer,
+/// so writing it before reading stdout would stop both sides. The close is the
+/// reader's end of input, and this fiber owns the pipe.
+fn feedStdin(io: std.Io, file: std.Io.File, bytes: []const u8, failed: *std.atomic.Value(bool)) void {
+    std.Io.File.writeStreamingAll(file, io, bytes) catch failed.store(true, .release);
+    file.close(io);
 }
 
 fn killAfter(
@@ -276,5 +324,52 @@ test "a host process is killed when its deadline expires" {
     try std.testing.expectError(error.TimedOut, run(allocator, std.testing.io, .{
         .argv = &.{ sleep, "10" },
         .timeout_ns = 10 * std.time.ns_per_ms,
+    }));
+}
+
+test "a program is fed more than a pipe holds, and reads all of it" {
+    const allocator = std.testing.allocator;
+    var env = try std.testing.environ.createMap(allocator);
+    defer env.deinit();
+
+    const cat = resolve(allocator, std.testing.io, &env, "cat") catch return error.SkipZigTest;
+    defer allocator.free(cat);
+
+    // Over any pipe buffer, so the writer blocks until the reader drains it.
+    // A feeder on the calling fiber would stop here for good. This host gives a
+    // pipe 1 MiB, and 64 KiB is the usual, so the size is above both.
+    const fed = try allocator.alloc(u8, 4 * 1024 * 1024);
+    defer allocator.free(fed);
+    for (fed, 0..) |*byte, index| byte.* = @truncate(index);
+
+    var output = try run(allocator, std.testing.io, .{
+        .argv = &.{cat},
+        .stdin = fed,
+        .timeout_ns = 30 * std.time.ns_per_s,
+    });
+    defer output.deinit(allocator);
+
+    try std.testing.expect(output.succeeded());
+    try std.testing.expectEqualSlices(u8, fed, output.stdout);
+}
+
+test "a program that reads none of its input is a fault, not a success" {
+    const allocator = std.testing.allocator;
+    var env = try std.testing.environ.createMap(allocator);
+    defer env.deinit();
+
+    const program = resolve(allocator, std.testing.io, &env, "true") catch return error.SkipZigTest;
+    defer allocator.free(program);
+
+    const fed = try allocator.alloc(u8, 4 * 1024 * 1024);
+    defer allocator.free(fed);
+    @memset(fed, 'x');
+
+    // Fail closed. The one caller feeds a database dump, and nix-store reads
+    // every byte of one, so a reader that takes none of it did not get a dump.
+    try std.testing.expectError(error.Unexpected, run(allocator, std.testing.io, .{
+        .argv = &.{program},
+        .stdin = fed,
+        .timeout_ns = 30 * std.time.ns_per_s,
     }));
 }

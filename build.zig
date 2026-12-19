@@ -5,7 +5,7 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    const gpu_drivers = b.option([]const u8, "gpu-drivers", "Specific GPU drivers to enable, defaults to Prism's choice.");
+    const gpu_drivers = b.option([]const []const u8, "gpu-drivers", "GPU driver to enable; repeat to select multiple drivers. Defaults to Prism's choice.");
     const version_text = b.option(
         []const u8,
         "version",
@@ -181,6 +181,7 @@ pub fn build(b: *std.Build) void {
     const run_proto_tests = b.addRunArtifact(proto_tests);
     run_proto_tests.skip_foreign_checks = true;
     test_step.dependOn(&run_proto_tests.step);
+    module_test_steps.add(b, "test-proto", "Run the event, log and shipping library tests only", &run_proto_tests.step);
 
     // A real second process for the log lock test: flock locks an open file
     // description, not a path, so proving a second process cannot take a lock the
@@ -333,6 +334,7 @@ pub fn build(b: *std.Build) void {
     // GIT_CEILING_DIRECTORIES for the git calls it makes, so this test run needs
     // nothing extra here: it behaves the same whether started from this build step
     // or from `zig test` directly.
+    module_test_steps.add(b, "test-workspace", "Run the worktree and overlay library tests only", &run_workspace_tests.step);
     test_step.dependOn(&run_workspace_tests.step);
 
     // Linux only, by `linux_only` above: every test in test/workspace/escape.zig
@@ -463,6 +465,7 @@ pub fn build(b: *std.Build) void {
     // Same reasoning as run_net_tests above.
     run_policy_tests.skip_foreign_checks = true;
     test_step.dependOn(&run_policy_tests.step);
+    module_test_steps.add(b, "test-policy", "Run the policy table and org bundle tests only", &run_policy_tests.step);
 
     // The udev client, for the device identity and hotplug events a later
     // milestone wires into `lib/chock-policy/devices.zig`. That file is pure
@@ -544,6 +547,7 @@ pub fn build(b: *std.Build) void {
     const run_broker_tests = b.addRunArtifact(broker_tests);
     // Same reasoning as run_net_tests above.
     run_broker_tests.skip_foreign_checks = true;
+    module_test_steps.add(b, "test-broker", "Run the arbitration library tests only", &run_broker_tests.step);
     test_step.dependOn(&run_broker_tests.step);
 
     // Linux only, by `linux_only` above: every test in test/sandbox/escape.zig
@@ -637,6 +641,7 @@ pub fn build(b: *std.Build) void {
             }),
         });
         const run_escape_tests = b.addRunArtifact(escape_tests);
+        module_test_steps.add(b, "test-sandbox", "Run the sandbox escape probe tests only", &run_escape_tests.step);
         run_escape_tests.skip_foreign_checks = true;
         test_step.dependOn(&run_escape_tests.step);
     }
@@ -990,6 +995,10 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "expr", .module = fix.module("expr") },
             .{ .name = "store", .module = fix.module("store") },
+            // For the ephemeral store, which gives a build phase its mount set
+            // and its Landlock rules. Neither library imports this one.
+            .{ .name = "chock-net", .module = chock_net },
+            .{ .name = "palisade", .module = palisade },
         },
     });
 
@@ -1006,6 +1015,11 @@ pub fn build(b: *std.Build) void {
     // Same reasoning as run_net_tests above.
     run_nix_tests.skip_foreign_checks = true;
     test_step.dependOn(&run_nix_tests.step);
+    // Kept as a local, and not folded into `module_test_steps.add`, because the
+    // real `nix` suite below adds to this same step: a top-level step can only
+    // be created once, and the helper's own call would be the second.
+    const test_nix_step = b.step("test-nix", "Run the nix evaluation and store library tests only");
+    test_nix_step.dependOn(&run_nix_tests.step);
 
     // A **real `nix`**, driven by the production argument vector. Every other
     // test of a build answers `nix` from a table, which is what
@@ -1040,6 +1054,7 @@ pub fn build(b: *std.Build) void {
     // machine has nothing it can run.
     run_nix_real_tests.skip_foreign_checks = true;
     test_step.dependOn(&run_nix_real_tests.step);
+    test_nix_step.dependOn(&run_nix_real_tests.step);
 
     // OCI image loading is package-owned. Chock keeps only the adapter that
     // reads the container block from chock.zon.
@@ -1255,6 +1270,7 @@ pub fn build(b: *std.Build) void {
     const core_tests = b.addTest(.{ .root_module = chock_core });
     const run_core_tests = b.addRunArtifact(core_tests);
     run_core_tests.skip_foreign_checks = true;
+    module_test_steps.add(b, "test-core", "Run the agent loop and tool library tests only", &run_core_tests.step);
     test_step.dependOn(&run_core_tests.step);
 
     // The proof and not a library test: `chock_core.devices.drainInto`
@@ -1340,6 +1356,7 @@ pub fn build(b: *std.Build) void {
             }),
         });
         const run_tools_tests = b.addRunArtifact(tools_tests);
+        module_test_steps.add(b, "test-core-tools", "Run the real tool call tests only", &run_tools_tests.step);
         run_tools_tests.skip_foreign_checks = true;
         // Same reasoning as run_workspace_tests above: each git test sets its
         // own GIT_CEILING_DIRECTORIES.
@@ -1717,7 +1734,9 @@ pub fn build(b: *std.Build) void {
         else => "mirage-arm64",
     }) else null;
 
-    const vmm_module = b.createModule(.{
+    // Published, not private: a program that composes Chock rather than running it
+    // boots its own guests through this, with the confinement Chock chose.
+    const vmm_module = b.addModule("chock-vmm", .{
         .root_source_file = b.path(if (can_run_a_guest) "src/vmm.zig" else "src/vmm_absent.zig"),
         .target = target,
         .optimize = optimize,
@@ -2459,6 +2478,46 @@ pub fn build(b: *std.Build) void {
             "Run the real git push tests only",
             &run_broker_push_tests.step,
         );
+
+        // test/nix/ephemeral.zig drives a **real nix** through the two phase
+        // build in `src/run/nix_build.zig`. Every other test of that path gives
+        // the runner its own `run_phase`, so none of them says whether a phase
+        // runs, whether the evaluation reads back what it wrote, or whether the
+        // inner sandbox is there at all.
+        //
+        // It sits here, beside the two suites above and after the binary
+        // exists, for the same reason they do: the eval phase runs `chock
+        // derive`, so the suite needs `chock_path_options`. It is also why the
+        // tests cannot live in `src/run/nix_build.zig`, which would put the
+        // binary's own path inside the binary.
+        //
+        // Linux only, by `linux_only` above: a session's own store is a mount
+        // namespace. An empty `nix_path` or a nix that cannot be run is a skip
+        // the suite reports, not a failure.
+        const nix_ephemeral_tests = b.addTest(.{
+            .use_llvm = evaluator_llvm,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("test/nix/ephemeral.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "chock-core", .module = chock_core },
+                    .{ .name = "chock-net", .module = chock_net },
+                    .{ .name = "chock-nix", .module = chock_nix },
+                    .{ .name = "chock-proto", .module = chock_proto },
+                    .{ .name = "palisade", .module = palisade },
+                    .{ .name = "chock_main", .module = chock_exe_module },
+                    .{ .name = "chock_path", .module = chock_path_options.createModule() },
+                    .{ .name = "nix_path", .module = nix_path_options.createModule() },
+                },
+            }),
+        });
+        const run_nix_ephemeral_tests = b.addRunArtifact(nix_ephemeral_tests);
+        // These spawn this machine's own nix and the binary that was just
+        // built, so a build for another machine has nothing it can run.
+        run_nix_ephemeral_tests.skip_foreign_checks = true;
+        test_step.dependOn(&run_nix_ephemeral_tests.step);
+        test_nix_step.dependOn(&run_nix_ephemeral_tests.step);
     }
 
     // The guest half: what a plugin author imports. It reads the author's own

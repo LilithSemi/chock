@@ -63,6 +63,20 @@ pub const Variable = struct {
     value: []const u8,
 };
 
+/// Which of nix's names to run under. The binary is the same one, and it reads
+/// `argv[0]` to decide what it is, so this is a name and never a path.
+pub const Program = enum { nix, nix_store };
+
+pub const Invocation = struct {
+    program: Program = .nix,
+    args: []const []const u8,
+    pins: []const Variable = &.{},
+    /// Fed to the program on stdin. `nix-store --load-db` with nothing on
+    /// stdin loads nothing and still reports success, which leaves an empty
+    /// database that reads as a working one.
+    stdin: []const u8 = "",
+};
+
 pub const Runner = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
@@ -72,8 +86,7 @@ pub const Runner = struct {
             ptr: *anyopaque,
             allocator: std.mem.Allocator,
             io: std.Io,
-            args: []const []const u8,
-            pins: []const Variable,
+            call: Invocation,
         ) Error!proc.Output,
     };
 
@@ -83,7 +96,7 @@ pub const Runner = struct {
         io: std.Io,
         args: []const []const u8,
     ) Error!proc.Output {
-        return self.vtable.run(self.ptr, allocator, io, args, &.{});
+        return self.vtable.run(self.ptr, allocator, io, .{ .args = args });
     }
 
     pub fn runPinned(
@@ -93,7 +106,16 @@ pub const Runner = struct {
         args: []const []const u8,
         pins: []const Variable,
     ) Error!proc.Output {
-        return self.vtable.run(self.ptr, allocator, io, args, pins);
+        return self.vtable.run(self.ptr, allocator, io, .{ .args = args, .pins = pins });
+    }
+
+    pub fn runInvocation(
+        self: Runner,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        call: Invocation,
+    ) Error!proc.Output {
+        return self.vtable.run(self.ptr, allocator, io, call);
     }
 };
 
@@ -113,8 +135,7 @@ pub const Host = struct {
         ptr: *anyopaque,
         allocator: std.mem.Allocator,
         io: std.Io,
-        args: []const []const u8,
-        pins: []const Variable,
+        call: Invocation,
     ) Error!proc.Output {
         const self: *Host = @ptrCast(@alignCast(ptr));
 
@@ -122,14 +143,25 @@ pub const Host = struct {
 
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(allocator);
-        try argv.append(allocator, self.nix_program);
-        try argv.appendSlice(allocator, args);
+        const program = switch (call.program) {
+            .nix => self.nix_program,
+            // The same binary under another name, so it has to be the one
+            // beside nix and not whatever a PATH search finds.
+            .nix_store => try std.fs.path.join(allocator, &.{
+                std.fs.path.dirname(self.nix_program) orelse ".",
+                "nix-store",
+            }),
+        };
+        defer if (call.program == .nix_store) allocator.free(program);
+
+        try argv.append(allocator, program);
+        try argv.appendSlice(allocator, call.args);
 
         // The host's own environment stays whole, so nix still reads the user's configuration and registry. A pin is added on top of it and lives only as long as this one call.
-        var pinned: ?std.process.Environ.Map = if (pins.len == 0) null else try pinnedEnv(
+        var pinned: ?std.process.Environ.Map = if (call.pins.len == 0) null else try pinnedEnv(
             allocator,
             self.env,
-            pins,
+            call.pins,
         );
         defer if (pinned) |*one| one.deinit();
 
@@ -139,6 +171,7 @@ pub const Host = struct {
             // The same bound store.closureOf gives its own nix path-info: a closure of thirty thousand paths sits far below this, and a nix that writes without end must not take the session's memory with it.
             .max_output_bytes = 10 * 1024 * 1024,
             .timeout_ns = self.timeout_ns,
+            .stdin = call.stdin,
             .diag = sink,
         }) catch |err| switch (err) {
             error.OutOfMemory => error.OutOfMemory,
@@ -454,13 +487,13 @@ const FakeRunner = struct {
         ptr: *anyopaque,
         allocator: std.mem.Allocator,
         io: std.Io,
-        args: []const []const u8,
-        pins: []const Variable,
+        call: Invocation,
     ) Error!proc.Output {
+        const args = call.args;
         _ = io;
         const self: *FakeRunner = @ptrCast(@alignCast(ptr));
         std.debug.assert(self.calls < self.replies.len);
-        self.last_pins = pins.len;
+        self.last_pins = call.pins.len;
 
         const copy = try self.gpa.alloc([]const u8, args.len);
         for (args, copy) |from, *to| to.* = try self.gpa.dupe(u8, from);

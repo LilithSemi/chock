@@ -524,7 +524,24 @@ written, one file per session, byte for byte, so `chock sessions verify` reads
 it there too. `--export-syslog <path>` sends each line to a unix datagram socket
 as an RFC 5424 message. A syslog message is not a copy of the log: use
 `--export-dir` for one that verifies. An org policy bundle can require a sink of
-either kind, which [org.md](configure/org.md) describes.
+any of these kinds, which [org.md](configure/org.md) describes.
+
+`chock run --export-url <url>` ships each line to a platform as it is written,
+over https, with the token of the login this machine holds there. The platform
+keeps what it took, so a session that is taken up again sends only the lines
+that are missing. A refusal that platform calls permanent stops the shipping
+for that session alone, and the log on this machine still holds every line. Set
+`audit.sink` in `config.zon` to ship every session there without the flag:
+
+```zon
+.{
+    .audit = .{ .sink = "https://platform.example" },
+}
+```
+
+`chock sessions seal` also puts the seal beside the copy a platform holds, when
+it holds that session. A failure there is said and leaves the seal on this
+machine.
 
 ## Whether this machine can run a session
 

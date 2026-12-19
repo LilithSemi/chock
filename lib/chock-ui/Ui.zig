@@ -14,7 +14,20 @@ const layout = @import("layout.zig");
 const model = @import("model.zig");
 const text_mod = @import("text.zig");
 const source_mod = @import("source.zig");
+const start = @import("start.zig");
 
+const ui_text = @import("Ui/text.zig");
+pub const safeText = ui_text.safeText;
+pub const escapeLength = ui_text.escapeLength;
+pub const completions = ui_text.completions;
+pub const countLines = ui_text.countLines;
+pub const keepText = ui_text.keepText;
+pub const markFor = ui_text.markFor;
+pub const readable_columns = ui_text.readable_columns;
+pub const wrapText = ui_text.wrapText;
+pub const Rows = ui_text.Rows;
+pub const SpanRoom = ui_text.SpanRoom;
+pub const Shown = ui_text.Shown;
 const Host = host_mod.Host;
 
 pub const approval_keys = " [y] approve  [n] refuse  [d] diff  [w] why";
@@ -32,24 +45,6 @@ pub fn elsewhereText(
     return if (room.holds(whole)) whole else short;
 }
 
-fn safeText(
-    arena: std.mem.Allocator,
-    raw: []const u8,
-) std.mem.Allocator.Error![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    var index: usize = 0;
-    while (index < raw.len) {
-        const one = layout.drawnAt(raw, index);
-        if (one.whole) {
-            try out.appendSlice(arena, raw[index..][0..one.length]);
-        } else {
-            try out.append(arena, @intCast(one.point));
-        }
-        index += one.length;
-    }
-    return out.items;
-}
-
 pub const Answer = union(enum) {
     nothing,
     command: model.Command,
@@ -58,28 +53,6 @@ pub const Answer = union(enum) {
 
 pub fn approvalKeys(room: layout.Room) []const u8 {
     return if (room.isNarrow()) approval_keys_narrow else approval_keys;
-}
-
-fn escapeLength(text: []const u8) usize {
-    if (text.len < 2) return text.len;
-    switch (text[1]) {
-        '[' => {
-            var at: usize = 2;
-            while (at < text.len) : (at += 1) {
-                if (text[at] >= 0x40 and text[at] <= 0x7e) return at + 1;
-            }
-            return text.len;
-        },
-        ']' => {
-            var at: usize = 2;
-            while (at < text.len) : (at += 1) {
-                if (text[at] == 0x07) return at + 1;
-                if (text[at] == 0x1b and at + 1 < text.len and text[at + 1] == '\\') return at + 2;
-            }
-            return text.len;
-        },
-        else => return 2,
-    }
 }
 
 pub fn answerFor(line: []const u8) Answer {
@@ -94,25 +67,6 @@ pub fn backOne(text: []const u8) usize {
     var at = text.len - 1;
     while (at != 0 and text[at] & 0b1100_0000 == 0b1000_0000) at -= 1;
     return at;
-}
-
-pub fn completions(line: []const u8, into: []model.Command) []const model.Command {
-    const trimmed = std.mem.trim(u8, line, " \t\r\n");
-    if (trimmed.len == 0 or trimmed[0] != '/') return into[0..0];
-    if (std.mem.indexOfScalar(u8, trimmed, ' ') != null) return into[0..0];
-
-    var found: usize = 0;
-    for (model.Command.all) |one| {
-        if (found == into.len) break;
-        if (!std.mem.startsWith(u8, one.typed(), trimmed)) continue;
-        into[found] = one;
-        found += 1;
-    }
-    return into[0..found];
-}
-
-pub fn countLines(text: []const u8) usize {
-    return 1 + std.mem.count(u8, text, "\n");
 }
 
 pub fn countdownText(arena: std.mem.Allocator, left_ms: i64) std.mem.Allocator.Error![]const u8 {
@@ -130,87 +84,7 @@ fn dupeOptions(arena: std.mem.Allocator, options: []const []const u8) []const []
     return kept.items;
 }
 
-pub fn keepText(gpa: std.mem.Allocator, into: *std.ArrayList(u8), text: []const u8) void {
-    var at: usize = 0;
-    while (at < text.len) {
-        // A whole escape sequence goes, and never its first byte alone: keeping the rest turns a colour code into a literal [0m.
-        if (text[at] == 0x1b) {
-            at += escapeLength(text[at..]);
-            continue;
-        }
-        const length = std.unicode.utf8ByteSequenceLength(text[at]) catch {
-            at += 1;
-            continue;
-        };
-        if (at + length > text.len) return;
-        const scalar = text[at..][0..length];
-        _ = std.unicode.utf8Decode(scalar) catch {
-            at += 1;
-            continue;
-        };
-        at += length;
-        if (length == 1) {
-            const byte = scalar[0];
-            if (byte < 0x20 and byte != '\n' and byte != '\t') continue;
-            if (byte == 0x7f) continue;
-        }
-        into.appendSlice(gpa, scalar) catch return;
-    }
-}
-
-pub fn markFor(point: u21) ?Mark {
-    return switch (point) {
-        '\u{2713}' => .{ .id = .check, .label = "ok" },
-        '\u{2717}' => .{ .id = .cross, .label = "not ok" },
-        '\u{2502}' => .{ .id = .rule_vertical, .label = null },
-        '\u{2500}' => .{ .id = .rule_horizontal, .label = null },
-        '\u{25b8}' => .{ .id = .chevron_right, .label = null },
-        '\u{25be}' => .{ .id = .chevron_down, .label = null },
-        '\u{22ef}' => .{ .id = .ellipsis, .label = "running" },
-        else => null,
-    };
-}
-
-pub const readable_columns: u16 = 80;
-
 pub const settle_looks: u8 = 3;
-
-pub fn wrapText(
-    arena: std.mem.Allocator,
-    raw: []const u8,
-    room: layout.Room,
-) std.mem.Allocator.Error![]const []const u8 {
-    var out: std.ArrayList([]const u8) = .empty;
-    if (!(room.width > 0)) {
-        try out.append(arena, "");
-        return out.items;
-    }
-
-    const safe = try safeText(arena, raw);
-    const broken = phantom.text.layout.layoutParagraph(
-        arena,
-        room.measure.font,
-        safe,
-        room.measure.size,
-        room.measure.logicalMetrics(),
-        room.width,
-    ) catch {
-        try out.append(arena, safe);
-        return out.items;
-    };
-
-    for (broken.lines) |line| {
-        var words: std.ArrayList(u8) = .empty;
-        for (line.glyphs) |one| {
-            var bytes: [4]u8 = undefined;
-            const length = std.unicode.utf8Encode(one.cp, &bytes) catch continue;
-            try words.appendSlice(arena, bytes[0..length]);
-        }
-        try out.append(arena, words.items);
-    }
-    if (out.items.len == 0) try out.append(arena, "");
-    return out.items;
-}
 
 pub const ReviewAction = enum { open, apply, undo };
 
@@ -222,70 +96,12 @@ pub const Ask = union(enum) {
     review: ReviewAction,
 };
 
-const Mark = struct {
+pub const Mark = struct {
     id: phantom.icon.Id,
     label: ?[]const u8,
 };
 
-pub const Rows = struct {
-    into: std.ArrayList(phantom.Widget) = .empty,
-    left: u16,
-
-    pub fn add(self: *Rows, arena: std.mem.Allocator, one: phantom.Widget) void {
-        if (self.left == 0) return;
-        self.left -= 1;
-        self.into.append(arena, one) catch {};
-    }
-
-    pub fn items(self: Rows) []const phantom.Widget {
-        return self.into.items;
-    }
-};
-
-/// What `markdown.wrapSpans` needs to fit one logical line.
-///
-/// Every style measures the same in a terminal and not in a window, where a
-/// bold face is wider, so the measure is asked for per style rather than taken
-/// once. Row zero is narrower wherever something is pinned to its right.
-const SpanRoom = struct {
-    measure: layout.Measure,
-    rest: f32,
-    first: f32,
-
-    fn wrap(self: *const SpanRoom) phantom.text.markdown.Wrap {
-        return .{ .ctx = @constCast(self), .measure_for = measureFor, .width_of = widthOf };
-    }
-
-    fn measureFor(ctx: ?*anyopaque, _: phantom.text.markdown.Style) phantom.text.fit.Measure {
-        const self: *const SpanRoom = @ptrCast(@alignCast(ctx.?));
-        return .{
-            .font = self.measure.font,
-            .size = self.measure.size,
-            .metrics = self.measure.logicalMetrics(),
-        };
-    }
-
-    fn widthOf(ctx: ?*anyopaque, at: usize) f32 {
-        const self: *const SpanRoom = @ptrCast(@alignCast(ctx.?));
-        return if (at == 0) self.first else self.rest;
-    }
-};
-
-const Shown = struct {
-    voice: model.Voice,
-    text: []const u8,
-    /// The runs this row is made of. Empty for a row that carries no style,
-    /// which is drawn as plain text.
-    spans: []const phantom.text.markdown.Span = &.{},
-    pinned: []const u8 = "",
-    fold_at: ?usize = null,
-    open: bool = false,
-    gap: bool = false,
-    fork_at: ?u64 = null,
-    show_fork: bool = false,
-};
-
-const Screen = struct {
+pub const Screen = struct {
     ui: *Ui,
     scaffold: bool = true,
 
@@ -312,6 +128,74 @@ pub const answer_prompt = " > ";
 pub const question_unanswerable = " nobody can answer here. The agent is told so when the time runs out.";
 
 pub const Ui = struct {
+    const ui_reading = @import("Ui/reading.zig");
+    pub const questionRows = ui_reading.questionRows;
+    pub const panelRows = ui_reading.panelRows;
+    pub const approvalRows = ui_reading.approvalRows;
+    pub const screenRoom = ui_reading.screenRoom;
+    pub const transcriptRoom = ui_reading.transcriptRoom;
+    pub const sidebarWidth = ui_reading.sidebarWidth;
+    pub const fitsSidebar = ui_reading.fitsSidebar;
+    pub const transcriptBandRoom = ui_reading.transcriptBandRoom;
+    pub const sidebarRoom = ui_reading.sidebarRoom;
+    pub const roomFor = ui_reading.roomFor;
+    pub const agentRoom = ui_reading.agentRoom;
+    pub const middleRegions = ui_reading.middleRegions;
+    pub const sessionRow = ui_reading.sessionRow;
+    pub const transcriptBand = ui_reading.transcriptBand;
+    pub const paneOver = ui_reading.paneOver;
+    pub const headerRows = ui_reading.headerRows;
+    pub const approvalRegion = ui_reading.approvalRegion;
+    pub const questionRegion = ui_reading.questionRegion;
+    pub const regionRow = ui_reading.regionRow;
+    pub const pickerFirst = ui_reading.pickerFirst;
+    pub const pickerCount = ui_reading.pickerCount;
+    pub const opensGroup = ui_reading.opensGroup;
+    pub const groupRow = ui_reading.groupRow;
+    pub const pickerRow = ui_reading.pickerRow;
+    pub const ruleRow = ui_reading.ruleRow;
+    pub const inputRows = ui_reading.inputRows;
+    pub const joinSpans = ui_reading.joinSpans;
+    pub const voicedRow = ui_reading.voicedRow;
+    pub const messageRow = ui_reading.messageRow;
+    pub const voicedText = ui_reading.voicedText;
+    pub const anyStyled = ui_reading.anyStyled;
+    pub const isStyled = ui_reading.isStyled;
+    pub const styledRow = ui_reading.styledRow;
+    pub const pinnedRow = ui_reading.pinnedRow;
+    pub const row = ui_reading.row;
+    pub const plainRow = ui_reading.plainRow;
+    pub const marked = ui_reading.marked;
+    pub const markBox = ui_reading.markBox;
+    pub const isRule = ui_reading.isRule;
+
+    pub const look_ms: u32 = @intCast(chock_core.idle.slice_ms);
+    pub const navigation_width: f32 = 256;
+    const ui_view = @import("Ui/view.zig");
+    pub const draw = ui_view.draw;
+    pub const followSize = ui_view.followSize;
+    pub const paint = ui_view.paint;
+    pub const lookWait = ui_view.lookWait;
+    pub const paintWaiting = ui_view.paintWaiting;
+    pub const composerHeight = ui_view.composerHeight;
+    pub const view = ui_view.view;
+    pub const scaffoldView = ui_view.scaffoldView;
+    pub const rootWithBody = ui_view.rootWithBody;
+    pub const buildBody = ui_view.buildBody;
+    pub const buildNavigation = ui_view.buildNavigation;
+    pub const buildTitle = ui_view.buildTitle;
+    pub const navigationView = ui_view.navigationView;
+    pub const navigationRows = ui_view.navigationRows;
+    pub const bodyView = ui_view.bodyView;
+    pub const firstScreenView = ui_view.firstScreenView;
+    pub const sessionLandingView = ui_view.sessionLandingView;
+    pub const contentSplit = ui_view.contentSplit;
+    pub const resize = ui_view.resize;
+    pub const band = ui_view.band;
+    pub const bandHeight = ui_view.bandHeight;
+    pub const rootOf = ui_view.rootOf;
+    pub const bodyRootOf = ui_view.bodyRootOf;
+
     pub const composer_focus_id = "chock-composer";
 
     gpa: std.mem.Allocator,
@@ -335,6 +219,13 @@ pub const Ui = struct {
     /// a local, because a tap arrives after the frame that drew it is gone and
     /// the gesture holds this address.
     picker_taps: [max_picker_taps]Tap = @splat(.{}),
+    /// The first screen's rows while it is open. Null once it is closed, so the
+    /// session view draws again.
+    first_rows: ?[]const start.Row = null,
+    first_picked: usize = 0,
+    first_taps: [max_picker_taps]Tap = @splat(.{}),
+    first_chosen: ?usize = null,
+    first_left: bool = false,
     sessions_dir: []const u8 = "",
     current_session: []const u8 = "",
     taken: ?[]const u8 = null,
@@ -439,8 +330,8 @@ pub const Ui = struct {
 
     /// The most picker rows a tap can reach. A longer list still draws and still
     /// answers the arrow keys; only the rows past this are keyboard only.
-    const max_picker_taps = 256;
-    const max_message_taps = 256;
+    pub const max_picker_taps = 256;
+    pub const max_message_taps = 256;
     const max_review_taps = 512;
 
     const ForkRequest = struct { at: ?u64 };
@@ -473,9 +364,9 @@ pub const Ui = struct {
         const self = tap.ui orelse return;
         if (tap.first + tap.len > self.review_choices.len) return;
         const choices = self.review_choices[tap.first .. tap.first + tap.len];
-        var all_accepted = true;
-        for (choices) |choice| all_accepted = all_accepted and choice.accepted;
-        for (choices) |*choice| choice.accepted = !all_accepted;
+        var any_accepted = false;
+        for (choices) |choice| any_accepted = any_accepted or choice.accepted;
+        for (choices) |*choice| choice.accepted = !any_accepted;
         self.host.invalidate();
     }
 
@@ -486,7 +377,7 @@ pub const Ui = struct {
         self.host.invalidate();
     }
 
-    fn onReviewOpen(ctx: *anyopaque) void {
+    pub fn onReviewOpen(ctx: *anyopaque) void {
         const self: *Ui = @ptrCast(@alignCast(ctx));
         self.review_requested = .open;
         self.submitted = true;
@@ -500,7 +391,7 @@ pub const Ui = struct {
         self.host.invalidate();
     }
 
-    fn onMessageTap(ctx: *anyopaque) void {
+    pub fn onMessageTap(ctx: *anyopaque) void {
         const tap: *MessageTap = @ptrCast(@alignCast(ctx));
         const self = tap.ui orelse return;
         // Zero is the unwritten-envelope sentinel, never a log event offset.
@@ -523,7 +414,7 @@ pub const Ui = struct {
         self.host.invalidate();
     }
 
-    fn onMessageSubmit(ctx: *anyopaque) void {
+    pub fn onMessageSubmit(ctx: *anyopaque) void {
         const self: *Ui = @ptrCast(@alignCast(ctx));
         self.submitMessage();
     }
@@ -533,12 +424,90 @@ pub const Ui = struct {
         index: usize = 0,
     };
 
-    fn onPickerTap(ctx: *anyopaque) void {
+    pub fn onPickerTap(ctx: *anyopaque) void {
         const tap: *Tap = @ptrCast(@alignCast(ctx));
         const self = tap.ui orelse return;
         self.picked = tap.index;
         self.takePicked();
         self.host.invalidate();
+    }
+
+    pub fn onFirstTap(ctx: *anyopaque) void {
+        const tap: *Tap = @ptrCast(@alignCast(ctx));
+        const self = tap.ui orelse return;
+        // A tap arrives after the frame that drew it is gone, so the screen
+        // may already have closed.
+        const rows = self.first_rows orelse return;
+        if (tap.index >= rows.len) return;
+        self.first_picked = tap.index;
+        self.first_chosen = tap.index;
+        self.host.invalidate();
+    }
+
+    pub fn onFirstKey(context: *anyopaque, event: phantom.input.KeyEvent) bool {
+        if (event.action == .release) return false;
+        const self: *Ui = @ptrCast(@alignCast(context));
+        const rows = self.first_rows orelse return false;
+
+        switch (event.keysym) {
+            // Leaving needs no row to leave from, because a source that offers
+            // nothing gives an empty list and no screen may trap a person.
+            .escape => self.first_left = true,
+            .up => {
+                if (rows.len == 0) return false;
+                self.first_picked -|= 1;
+            },
+            .down => {
+                if (rows.len == 0) return false;
+                self.first_picked = @min(self.first_picked + 1, rows.len - 1);
+            },
+            .enter => {
+                if (rows.len == 0) return false;
+                self.first_chosen = self.first_picked;
+            },
+            else => return false,
+        }
+        self.host.invalidate();
+        return true;
+    }
+
+    /// Open the first screen over `rows`, which the caller keeps alive until
+    /// the await returns. The row for the current workspace starts selected.
+    pub fn openFirstScreen(self: *Ui, rows: []const start.Row) void {
+        self.first_rows = rows;
+        self.first_picked = 0;
+        for (rows, 0..) |one, at| {
+            if (one.current) self.first_picked = at;
+        }
+        self.first_chosen = null;
+        self.first_left = false;
+        self.host.invalidate();
+    }
+
+    /// True while the first screen holds the window. It then draws alone,
+    /// without the application navigation.
+    pub fn firstScreenOpen(self: *const Ui) bool {
+        return self.first_rows != null and self.first_chosen == null and !self.first_left;
+    }
+
+    /// The row index the person chose, once. Null when none is waiting.
+    pub fn takeFirstChoice(self: *Ui) ?usize {
+        const chosen = self.first_chosen orelse return null;
+        self.first_chosen = null;
+        return chosen;
+    }
+
+    /// Run the first screen until a row is chosen or the person leaves. Returns
+    /// the chosen row index, or null when they left. The screen is closed on return.
+    pub fn awaitFirstChoice(self: *Ui) ?usize {
+        while (self.first_chosen == null and !self.first_left) {
+            if (!self.paintWaiting(look_ms)) self.first_left = true;
+            if (!self.host.hasFocus()) self.host.focusLast();
+            _ = self.host.pumpKeys();
+        }
+        self.first_rows = null;
+        self.host.invalidate();
+        return self.takeFirstChoice();
     }
 
     const Running = struct {
@@ -1272,32 +1241,6 @@ pub const Ui = struct {
         };
     }
 
-    pub fn questionRows(self: *const Ui) u16 {
-        const one = self.question orelse return 0;
-        var wanted: usize = 3 + countLines(one.text) + one.options.len;
-        if (one.options.len != 0) wanted += 1; // the blank row before the list
-        const half: u16 = @max(question_rows_min, self.rows / 2);
-        const asked: u16 = @intCast(@min(wanted, std.math.maxInt(u16)));
-        return @min(@max(question_rows_min, asked), half);
-    }
-
-    const question_rows_min: u16 = 4;
-
-    pub fn panelRows(self: *const Ui) u16 {
-        if (self.approval != null) return self.approvalRows();
-        return self.questionRows();
-    }
-
-    pub fn approvalRows(self: *const Ui) u16 {
-        const one = self.approval orelse return 0;
-        return switch (one.view) {
-            .question => question_rows,
-            .diff, .why => @max(question_rows, self.rows / 2),
-        };
-    }
-
-    const question_rows: u16 = 6;
-
     pub fn wrap(self: *Ui, inner: chock_core.Loop.Observer) void {
         self.inner = inner;
     }
@@ -1726,40 +1669,6 @@ pub const Ui = struct {
 
     const open_body_rows = 200;
 
-    pub fn screenRoom(self: *const Ui) layout.Room {
-        return .{ .measure = self.measure, .width = self.width };
-    }
-
-    pub fn transcriptRoom(self: *const Ui) layout.Room {
-        return self.transcriptBandRoom().upTo(@as(f32, readable_columns) * self.measure.step());
-    }
-
-    pub fn sidebarWidth(self: *const Ui) f32 {
-        if (self.sidebar == .none) return 0;
-        if (!self.fitsSidebar()) return 0;
-        return @as(f32, self.sidebar.columns()) * self.measure.step();
-    }
-
-    pub fn fitsSidebar(self: *const Ui) bool {
-        return self.width >= @as(f32, model.sidebar_needs_columns) * self.measure.step();
-    }
-
-    pub fn transcriptBandRoom(self: *const Ui) layout.Room {
-        return self.screenRoom();
-    }
-
-    fn sidebarRoom(self: *const Ui) layout.Room {
-        return .{ .measure = self.measure, .width = navigation_width - 24 };
-    }
-
-    pub fn roomFor(self: *const Ui, voice: model.Voice) layout.Room {
-        return self.transcriptRoom().less(voice.prefix());
-    }
-
-    pub fn agentRoom(self: *const Ui) layout.Room {
-        return self.roomFor(.agent);
-    }
-
     pub fn endLine(self: *Ui) void {
         if (self.pending.items.len == 0) return;
         self.endRow();
@@ -1879,7 +1788,7 @@ pub const Ui = struct {
     pub const stopping_text = "stopping at the next safe point, and writing the session end. " ++
         "Press Ctrl-C again to stop now.";
 
-    fn noteStopping(self: *Ui) void {
+    pub fn noteStopping(self: *Ui) void {
         if (self.said_stopping) return;
         if (!self.host.stopRequested()) return;
         self.said_stopping = true;
@@ -1888,578 +1797,64 @@ pub const Ui = struct {
         self.endLine();
     }
 
-    fn draw(self: *Ui) void {
-        if (self.replaying) return;
-        if (!self.running) return;
-        self.noteStopping();
-        if (self.paint()) return;
-
-        self.running = false;
-        self.host.requestStop();
-    }
-
-    fn followSize(self: *Ui) void {
-        if (self.fixed_size) return;
-        self.host.followSize();
-    }
-
-    pub fn paint(self: *Ui) bool {
-        return self.paintWaiting(0);
-    }
-
-    pub const look_ms: u32 = @intCast(chock_core.idle.slice_ms);
-
-    pub fn lookWait(budget_ms: u64) u32 {
-        return @intCast(@min(budget_ms, @as(u64, look_ms)));
-    }
-
-    pub fn paintWaiting(self: *Ui, wait_ms: u32) bool {
-        const scrolls: u32 = @intCast(self.host.scrollCount());
-        if (scrolls != self.seen_scrolls) {
-            self.seen_scrolls = scrolls;
-            self.host.invalidate();
-        }
-
-        self.followSize();
-
-        if (self.screen) |one| phantom.markNeedsBuild(one);
-        const carry_on = self.host.step(wait_ms);
-        self.host.flushOut();
-        return carry_on;
-    }
-
-    const navigation_breakpoint: f32 = 720;
-    const navigation_width: f32 = 256;
-    const app_bar_height: f32 = 56;
-
-    fn composerHeight(measure: layout.Measure) f32 {
-        return 3 * measure.height();
-    }
-
-    fn view(self: *Ui, ctx: *phantom.BuildContext) phantom.Widget {
-        return self.scaffoldView(ctx);
-    }
-
-    fn scaffoldView(self: *Ui, ctx: *phantom.BuildContext) phantom.Widget {
-        return rootWithBody(ctx, self, .{ .ctx = self, .build = buildBody });
-    }
-
-    /// Build the shared application navigation around a caller-owned route.
-    /// The caller's builder is retained by Phantom's scaffold and must point
-    /// at state that outlives the scaffold.
-    pub fn rootWithBody(
-        ctx: *phantom.BuildContext,
-        self: *Ui,
-        body: phantom.NavigationScaffold.Builder,
-    ) phantom.Widget {
-        const colors = phantom.ColorScheme.tokyoNight();
-        const scaffold = ctx.new(phantom.NavigationScaffold{
-            .body = body,
-            .navigation = .{ .ctx = self, .build = buildNavigation },
-            .title = .{ .ctx = self, .build = buildTitle },
-            .breakpoint = navigation_breakpoint,
-            .navigation_width = navigation_width,
-            .app_bar_height = app_bar_height,
-        });
-        return ctx.new(phantom.DecoratedBox{
-            .color = colors.bg,
-            .child = scaffold.widget(),
-        }).widget();
-    }
-
-    fn buildBody(ptr: ?*anyopaque, ctx: *phantom.BuildContext) phantom.Widget {
-        const self: *Ui = @ptrCast(@alignCast(ptr.?));
-        return self.bodyView(ctx);
-    }
-
-    fn buildNavigation(ptr: ?*anyopaque, ctx: *phantom.BuildContext) phantom.Widget {
-        const self: *Ui = @ptrCast(@alignCast(ptr.?));
-        return self.navigationView(ctx);
-    }
-
-    fn buildTitle(_: ?*anyopaque, ctx: *phantom.BuildContext) phantom.Widget {
-        const theme = phantom.Theme.of(ctx);
-        return ctx.new(phantom.Text{
-            .text = "Chock",
-            .font = theme.body_bold_font,
-            .size = 20,
-            .color = theme.colors.fg_primary,
-        }).widget();
-    }
-
-    fn navigationView(self: *Ui, ctx: *phantom.BuildContext) phantom.Widget {
-        const theme = phantom.Theme.of(ctx);
-        const colors = phantom.ColorScheme.tokyoNight();
-
-        const heading = ctx.new(phantom.Padding{
-            .insets = .{ .left = 4, .top = 4, .right = 4, .bottom = 12 },
-            .child = ctx.new(phantom.Text{
-                .text = "Chock",
-                .font = theme.heading_font,
-                .size = 22,
-                .color = theme.accent,
-            }).widget(),
-        }).widget();
-
-        const new_session = ctx.new(phantom.Button{
-            .variant = .primary,
-            .padding = .symmetric(12, 8),
-            .on_tap = onNavigationNew,
-            .ctx = self,
-            .child = ctx.new(phantom.Text{ .text = "New session" }).widget(),
-        }).widget();
-        const new_client_session = ctx.new(phantom.Button{
-            .variant = .secondary,
-            .padding = .symmetric(12, 8),
-            .on_tap = onNavigationNewClient,
-            .ctx = self,
-            .child = ctx.new(phantom.Text{ .text = "New client-hosted session" }).widget(),
-        }).widget();
-
-        const projects = ctx.new(phantom.Button{
-            .variant = .secondary,
-            .padding = .symmetric(12, 8),
-            .on_tap = onNavigationProjects,
-            .ctx = self,
-            .child = ctx.new(phantom.Text{ .text = "Projects" }).widget(),
-        }).widget();
-
-        const teams = ctx.new(phantom.Button{
-            .variant = .secondary,
-            .padding = .symmetric(12, 8),
-            .on_tap = onNavigationTeams,
-            .ctx = self,
-            .child = ctx.new(phantom.Text{ .text = "Teams" }).widget(),
-        }).widget();
-        const providers = ctx.new(phantom.Button{
-            .variant = .secondary,
-            .padding = .symmetric(12, 8),
-            .on_tap = onNavigationProviders,
-            .ctx = self,
-            .child = ctx.new(phantom.Text{ .text = "Providers" }).widget(),
-        }).widget();
-        const people = ctx.new(phantom.Button{
-            .variant = .secondary,
-            .padding = .symmetric(12, 8),
-            .on_tap = onNavigationPeople,
-            .ctx = self,
-            .child = ctx.new(phantom.Text{ .text = "People" }).widget(),
-        }).widget();
-
-        const sessions = ctx.new(phantom.Button{
-            .variant = if (self.sidebar == .plan) .secondary else .primary,
-            .padding = .symmetric(12, 8),
-            .on_tap = onNavigationSessions,
-            .ctx = self,
-            .child = ctx.new(phantom.Text{ .text = "Sessions" }).widget(),
-        }).widget();
-        const plan = ctx.new(phantom.Button{
-            .variant = if (self.sidebar == .plan) .primary else .secondary,
-            .padding = .symmetric(12, 8),
-            .on_tap = onNavigationPlan,
-            .ctx = self,
-            .child = ctx.new(phantom.Text{ .text = "Plan" }).widget(),
-        }).widget();
-        const choices = ctx.new(phantom.Row(.{
-            .children = ctx.newSlice(phantom.Widget, &.{
-                ctx.new(phantom.Expanded(.{ .child = sessions })).widget(),
-                ctx.new(phantom.Expanded(.{
-                    .child = ctx.new(phantom.Padding{
-                        .insets = .{ .left = 8 },
-                        .child = plan,
-                    }).widget(),
-                })).widget(),
-            }),
-        })).widget();
-
-        const rows = self.navigationRows(ctx, colors, navigation_width - 24);
-        var navigation_children: std.ArrayList(phantom.Widget) = .empty;
-        navigation_children.append(ctx.arena, heading) catch {};
-        navigation_children.append(ctx.arena, projects) catch {};
-        navigation_children.append(ctx.arena, teams) catch {};
-        navigation_children.append(ctx.arena, people) catch {};
-        navigation_children.append(ctx.arena, providers) catch {};
-        navigation_children.append(ctx.arena, new_session) catch {};
-        navigation_children.append(ctx.arena, new_client_session) catch {};
-        navigation_children.append(ctx.arena, ctx.new(phantom.Padding{
-            .insets = .{ .top = 8 },
-            .child = ctx.new(phantom.Text{ .text = "" }).widget(),
-        }).widget()) catch {};
-        navigation_children.append(ctx.arena, choices) catch {};
-        navigation_children.append(ctx.arena, ctx.new(phantom.Padding{
-            .insets = .{ .top = 12 },
-            .child = ctx.new(phantom.Text{ .text = "" }).widget(),
-        }).widget()) catch {};
-        navigation_children.appendSlice(ctx.arena, rows) catch {};
-        const content = ctx.new(phantom.Padding{
-            .insets = .all(12),
-            .child = ctx.new(phantom.ScrollView{
-                .child = ctx.new(phantom.Column(.{
-                    .children = navigation_children.items,
-                })).widget(),
-            }).widget(),
-        }).widget();
-        return ctx.new(phantom.DecoratedBox{
-            .color = colors.bg_dark,
-            .child = content,
-        }).widget();
-    }
-
-    fn navigationRows(
-        self: *Ui,
-        ctx: *phantom.BuildContext,
-        colors: phantom.ColorScheme,
-        item_width: f32,
-    ) []const phantom.Widget {
-        if (self.sidebar == .plan) {
-            const said = model.planRows(ctx.arena, self.plan, std.math.maxInt(u16)) catch return &.{};
-            var items: std.ArrayList(phantom.Widget) = .empty;
-            for (said) |one| {
-                const text = ctx.new(phantom.Text{
-                    .text = one.text,
-                    .wrap = true,
-                    .color = switch (one.tone) {
-                        .title => colors.blue_light,
-                        .now => colors.green,
-                        .step => colors.fg,
-                        .aside => colors.fg_muted,
-                    },
-                }).widget();
-                items.append(ctx.arena, ctx.new(phantom.Padding{
-                    .insets = .symmetric(8, 6),
-                    .child = text,
-                }).widget()) catch return items.items;
-            }
-            return items.items;
-        }
-
-        const offered = self.picker orelse &[_]model.Resumable{};
-        var items: std.ArrayList(phantom.Widget) = .empty;
-        const theme = phantom.Theme.of(ctx);
-        if (offered.len == 0) {
-            items.append(ctx.arena, ctx.new(phantom.Padding{
-                .insets = .all(8),
-                .child = ctx.new(phantom.Text{
-                    .text = if (self.sessions_failed)
-                        "Sessions could not be loaded. Check the server address and try again."
-                    else
-                        "No sessions found.",
-                    .wrap = true,
-                    .color = if (self.sessions_failed) colors.red else colors.fg_muted,
-                }).widget(),
-            }).widget()) catch return items.items;
-            if (self.sessions_failed) {
-                items.append(ctx.arena, ctx.new(phantom.Button{
-                    .variant = .secondary,
-                    .padding = .symmetric(12, 8),
-                    .on_tap = onNavigationRetry,
-                    .ctx = self,
-                    .child = ctx.new(phantom.Text{ .text = "Retry" }).widget(),
-                }).widget()) catch return items.items;
-            }
-            return items.items;
-        }
-        for (offered, 0..) |one, at| {
-            if (self.opensGroup(at)) {
-                items.append(ctx.arena, ctx.new(phantom.Padding{
-                    .insets = .{ .left = 8, .top = 12, .right = 8, .bottom = 4 },
-                    .child = ctx.new(phantom.Text{
-                        .text = one.group,
-                        .font = theme.body_bold_font,
-                        .color = colors.fg_muted,
-                        .wrap = true,
-                    }).widget(),
-                }).widget()) catch return items.items;
-            }
-
-            const chosen = at == self.picked;
-            const label = ctx.new(phantom.Text{
-                .text = one.words,
-                .wrap = true,
-                .color = if (one.refusal.len != 0)
-                    colors.red
-                else if (chosen)
-                    colors.blue_light
-                else
-                    colors.fg,
-            }).widget();
-            const card = ctx.new(phantom.SizedBox{
-                .width = item_width,
-                .child = ctx.new(phantom.DecoratedBox{
-                    .color = if (chosen) colors.bg_medium else null,
-                    .radius = 6,
-                    .child = ctx.new(phantom.Padding{
-                        .insets = .symmetric(8, 8),
-                        .child = label,
-                    }).widget(),
-                }).widget(),
-            }).widget();
-            if (one.refusal.len != 0 or at >= max_picker_taps) {
-                items.append(ctx.arena, card) catch return items.items;
-                continue;
-            }
-            self.picker_taps[at] = .{ .ui = self, .index = at };
-            items.append(ctx.arena, ctx.new(phantom.GestureDetector{
-                .child = card,
-                .on_tap = onPickerTap,
-                .ctx = &self.picker_taps[at],
-            }).widget()) catch return items.items;
-        }
-        return items.items;
-    }
-
-    fn onNavigationSessions(ptr: *anyopaque) void {
+    pub fn onNavigationSessions(ptr: *anyopaque) void {
         const self: *Ui = @ptrCast(@alignCast(ptr));
         self.sessions_requested = true;
         self.toggleSessions();
         self.host.invalidate();
     }
 
-    fn onNavigationNew(ptr: *anyopaque) void {
+    pub fn onNavigationNew(ptr: *anyopaque) void {
         const self: *Ui = @ptrCast(@alignCast(ptr));
         self.requestNewSession();
     }
 
-    fn onNavigationNewClient(ptr: *anyopaque) void {
+    pub fn onNavigationNewClient(ptr: *anyopaque) void {
         const self: *Ui = @ptrCast(@alignCast(ptr));
         self.requestClientSession();
     }
 
-    fn onNavigationProjects(ptr: *anyopaque) void {
+    pub fn onNavigationProjects(ptr: *anyopaque) void {
         const self: *Ui = @ptrCast(@alignCast(ptr));
         self.projects_requested = true;
         self.host.invalidate();
     }
 
-    fn onNavigationTeams(ptr: *anyopaque) void {
+    pub fn onNavigationTeams(ptr: *anyopaque) void {
         const self: *Ui = @ptrCast(@alignCast(ptr));
         self.teams_requested = true;
         self.host.invalidate();
     }
 
-    fn onNavigationProviders(ptr: *anyopaque) void {
+    pub fn onNavigationProviders(ptr: *anyopaque) void {
         const self: *Ui = @ptrCast(@alignCast(ptr));
         self.providers_requested = true;
         self.host.invalidate();
     }
 
-    fn onNavigationPeople(ptr: *anyopaque) void {
+    pub fn onNavigationPeople(ptr: *anyopaque) void {
         const self: *Ui = @ptrCast(@alignCast(ptr));
         self.people_requested = true;
         self.host.invalidate();
     }
 
-    fn onShareSession(ptr: *anyopaque) void {
+    pub fn onShareSession(ptr: *anyopaque) void {
         const self: *Ui = @ptrCast(@alignCast(ptr));
         self.share_requested = true;
         self.host.invalidate();
     }
 
-    fn onNavigationPlan(ptr: *anyopaque) void {
+    pub fn onNavigationPlan(ptr: *anyopaque) void {
         const self: *Ui = @ptrCast(@alignCast(ptr));
         self.sessions_open = false;
         self.sidebar = .plan;
         self.host.invalidate();
     }
 
-    fn onNavigationRetry(ptr: *anyopaque) void {
+    pub fn onNavigationRetry(ptr: *anyopaque) void {
         const self: *Ui = @ptrCast(@alignCast(ptr));
         self.refreshSessions();
         self.host.invalidate();
-    }
-
-    fn bodyView(self: *Ui, ctx: *phantom.BuildContext) phantom.Widget {
-        const colors = phantom.ColorScheme.tokyoNight();
-        const measure = self.resize(ctx);
-        if (self.current_session.len == 0 and
-            phantom.MediaQuery.of(ctx).size.width < navigation_breakpoint)
-        {
-            return self.sessionLandingView(ctx, colors);
-        }
-        const parts = contentSplit(self.rows, self.panelRows());
-        const composer_height = composerHeight(measure);
-
-        var regions: std.ArrayList(phantom.Widget) = .empty;
-        if (parts.header != 0) {
-            regions.append(ctx.arena, band(
-                ctx,
-                measure,
-                parts.header,
-                colors.bg_dark,
-                self.headerRows(ctx, colors),
-            )) catch {};
-        }
-        regions.append(ctx.arena, self.middleRegions(
-            ctx,
-            measure,
-            parts.transcript,
-            colors,
-        )) catch {};
-        if (parts.approval != 0) {
-            const approving = self.approval != null;
-            regions.append(ctx.arena, ctx.new(phantom.Focus{
-                .child = band(
-                    ctx,
-                    measure,
-                    parts.approval,
-                    colors.bg_medium,
-                    if (approving)
-                        self.approvalRegion(ctx, parts.approval, colors)
-                    else
-                        self.questionRegion(ctx, parts.approval, colors),
-                ),
-                .on_key = if (approving) onApprovalKey else onQuestionKey,
-                .on_focus_change = if (approving) onApprovalFocus else onQuestionFocus,
-                .ctx = self,
-            }).widget()) catch {};
-        }
-        regions.append(ctx.arena, ctx.new(phantom.SizedBox{
-            .height = composer_height,
-            .child = ctx.new(phantom.DecoratedBox{
-                .color = colors.bg_dark,
-                .child = ctx.new(phantom.Padding{
-                    .insets = .symmetric(8, 8),
-                    .child = ctx.new(phantom.Column(.{
-                        .children = self.inputRows(ctx, colors),
-                    })).widget(),
-                }).widget(),
-            }).widget(),
-        }).widget()) catch {};
-
-        const screen = ctx.new(phantom.Column(.{ .children = regions.items })).widget();
-        return ctx.new(phantom.KeyboardListener{
-            .child = screen,
-            .on_key = onSessionKey,
-            .ctx = self,
-        }).widget();
-    }
-
-    fn sessionLandingView(
-        self: *Ui,
-        ctx: *phantom.BuildContext,
-        colors: phantom.ColorScheme,
-    ) phantom.Widget {
-        const theme = phantom.Theme.of(ctx);
-        const title = ctx.new(phantom.Text{
-            .text = "Sessions",
-            .font = theme.heading_font,
-            .size = 28,
-            .color = theme.colors.fg_primary,
-        }).widget();
-        const new_session = ctx.new(phantom.Button{
-            .variant = .primary,
-            .padding = .symmetric(12, 8),
-            .on_tap = onNavigationNew,
-            .ctx = self,
-            .child = ctx.new(phantom.Text{ .text = "New session" }).widget(),
-        }).widget();
-        const new_client_session = ctx.new(phantom.Button{
-            .variant = .secondary,
-            .padding = .symmetric(12, 8),
-            .on_tap = onNavigationNewClient,
-            .ctx = self,
-            .child = ctx.new(phantom.Text{ .text = "New client session" }).widget(),
-        }).widget();
-        const rows = self.navigationRows(ctx, colors, @max(0, self.width - 32));
-        var children: std.ArrayList(phantom.Widget) = .empty;
-        children.append(ctx.arena, ctx.new(phantom.Padding{
-            .insets = .{ .bottom = 12 },
-            .child = title,
-        }).widget()) catch {};
-        children.append(ctx.arena, ctx.new(phantom.Padding{
-            .insets = .{ .bottom = 16 },
-            .child = ctx.new(phantom.Row(.{
-                .children = ctx.newSlice(phantom.Widget, &.{
-                    ctx.new(phantom.Expanded(.{ .child = new_session })).widget(),
-                    ctx.new(phantom.Expanded(.{
-                        .child = ctx.new(phantom.Padding{
-                            .insets = .{ .left = 8 },
-                            .child = new_client_session,
-                        }).widget(),
-                    })).widget(),
-                }),
-            })).widget(),
-        }).widget()) catch {};
-        children.appendSlice(ctx.arena, rows) catch {};
-        return ctx.new(phantom.DecoratedBox{
-            .color = colors.bg,
-            .child = ctx.new(phantom.ScrollView{
-                .child = ctx.new(phantom.Padding{
-                    .insets = .all(16),
-                    .child = ctx.new(phantom.Column(.{ .children = children.items })).widget(),
-                }).widget(),
-            }).widget(),
-        }).widget();
-    }
-
-    fn contentSplit(rows: u16, wanted: u16) layout.Split {
-        const asked = @min(wanted, rows);
-        return .{
-            .header = 0,
-            .transcript = rows - asked,
-            .approval = asked,
-            .input = 0,
-        };
-    }
-
-    fn resize(self: *Ui, ctx: *phantom.BuildContext) layout.Measure {
-        const measure = layout.Measure.of(ctx);
-        self.measure = measure;
-        _ = ctx.owner.activeView() orelse return measure;
-        const media = phantom.MediaQuery.of(ctx);
-        var width = media.size.width;
-        var height = media.size.height;
-        const safe = media.view_padding;
-        if (width >= navigation_breakpoint) {
-            width = @max(0, width - navigation_width - safe.right);
-            height = @max(0, height - safe.top - safe.bottom);
-        } else {
-            width = @max(0, width - safe.left - safe.right);
-            height = @max(0, height - app_bar_height - safe.top - safe.bottom);
-        }
-        self.rows = measure.rowsIn(@max(0, height - composerHeight(measure)));
-        self.width = width;
-        if (self.sessions_open) self.sidebar = .sessions;
-        return measure;
-    }
-
-    fn band(
-        ctx: *phantom.BuildContext,
-        measure: layout.Measure,
-        rows: u16,
-        color: phantom.Color,
-        contents: []const phantom.Widget,
-    ) phantom.Widget {
-        const inside = ctx.new(phantom.Column(.{ .children = contents })).widget();
-        const painted = ctx.new(phantom.DecoratedBox{ .color = color, .child = inside }).widget();
-        return ctx.new(phantom.SizedBox{
-            .height = bandHeight(measure, rows),
-            .child = painted,
-        }).widget();
-    }
-
-    fn bandHeight(measure: layout.Measure, rows: u16) f32 {
-        return @as(f32, @floatFromInt(rows)) * measure.height();
-    }
-
-    fn middleRegions(
-        self: *Ui,
-        ctx: *phantom.BuildContext,
-        measure: layout.Measure,
-        rows: u16,
-        colors: phantom.ColorScheme,
-    ) phantom.Widget {
-        const focused = ctx.new(phantom.Focus{
-            .child = self.transcriptBand(ctx, measure, rows, colors),
-            .on_key = onTranscriptKey,
-            .on_focus_change = onTranscriptFocus,
-            .ctx = self,
-        }).widget();
-
-        return ctx.new(phantom.SizedBox{
-            .height = bandHeight(measure, rows),
-            .child = focused,
-        }).widget();
     }
 
     fn sidebarRows(
@@ -2518,83 +1913,7 @@ pub const Ui = struct {
         return lines.items();
     }
 
-    fn sessionRow(
-        self: *Ui,
-        ctx: *phantom.BuildContext,
-        one: model.Resumable,
-        at: usize,
-        colors: phantom.ColorScheme,
-    ) phantom.Widget {
-        const chosen = at == self.picked;
-        const said = std.fmt.allocPrint(ctx.arena, "{s} {s}", .{
-            if (chosen) "\u{25b8}" else " ",
-            one.words,
-        }) catch one.words;
-
-        const drawn = row(
-            ctx,
-            self.measure,
-            layout.visibleLine(ctx.arena, said, self.sidebarRoom()) catch "",
-            if (one.refusal.len != 0)
-                colors.fg_muted
-            else if (chosen)
-                colors.blue_light
-            else
-                colors.fg,
-        );
-
-        if (one.refusal.len != 0 or at >= max_picker_taps) return drawn;
-        self.picker_taps[at] = .{ .ui = self, .index = at };
-        return ctx.new(phantom.GestureDetector{
-            .child = drawn,
-            .on_tap = onPickerTap,
-            .ctx = &self.picker_taps[at],
-        }).widget();
-    }
-
-    fn transcriptBand(
-        self: *Ui,
-        ctx: *phantom.BuildContext,
-        measure: layout.Measure,
-        rows: u16,
-        colors: phantom.ColorScheme,
-    ) phantom.Widget {
-        const under = band(
-            ctx,
-            measure,
-            rows,
-            colors.bg,
-            self.transcriptRows(ctx, measure, rows, colors),
-        );
-        const over = self.paneOver(ctx, rows, colors) orelse return under;
-        return ctx.new(phantom.Stack{
-            .children = ctx.newSlice(phantom.Widget, &.{ under, over }),
-        }).widget();
-    }
-
-    fn paneOver(
-        self: *Ui,
-        ctx: *phantom.BuildContext,
-        rows: u16,
-        colors: phantom.ColorScheme,
-    ) ?phantom.Widget {
-        if (self.pane == null) return null;
-        const contents = self.paneRows(ctx, rows, colors);
-        const inside = ctx.new(phantom.Column(.{ .children = contents })).widget();
-        const painted = ctx.new(phantom.DecoratedBox{
-            .color = colors.bg_medium,
-            .child = inside,
-        }).widget();
-        return ctx.new(phantom.Positioned{
-            .top = 0,
-            .right = 0,
-            .bottom = 0,
-            .left = 0,
-            .child = painted,
-        }).widget();
-    }
-
-    fn paneRows(
+    pub fn paneRows(
         self: *Ui,
         ctx: *phantom.BuildContext,
         rows: u16,
@@ -2771,36 +2090,7 @@ pub const Ui = struct {
         return @intCast(@min(total, std.math.maxInt(u16)));
     }
 
-    fn headerRows(
-        self: *Ui,
-        ctx: *phantom.BuildContext,
-        colors: phantom.ColorScheme,
-    ) []const phantom.Widget {
-        var said: std.ArrayList(model.HeaderPiece) = .empty;
-        model.headerPieces(ctx.arena, self.facts, self.screenRoom(), &said) catch {};
-
-        var pieces: std.ArrayList(phantom.Widget) = .empty;
-        for (said.items) |one| {
-            pieces.append(ctx.arena, row(ctx, self.measure, one.text, switch (one.tone) {
-                .name => colors.fg,
-                .context => colors.fg_muted,
-                .on => colors.green,
-                .off => colors.red,
-            })) catch {};
-        }
-        if (self.current_session.len != 0) pieces.append(ctx.arena, ctx.new(phantom.Button{
-            .variant = .secondary,
-            .padding = .symmetric(8, 4),
-            .on_tap = onShareSession,
-            .ctx = self,
-            .child = ctx.new(phantom.Text{ .text = "Share" }).widget(),
-        }).widget()) catch {};
-
-        const line = ctx.new(phantom.Row(.{ .children = pieces.items })).widget();
-        return ctx.newSlice(phantom.Widget, &.{line});
-    }
-
-    fn transcriptRows(
+    pub fn transcriptRows(
         self: *Ui,
         ctx: *phantom.BuildContext,
         measure: layout.Measure,
@@ -2857,187 +2147,7 @@ pub const Ui = struct {
         return lines.items();
     }
 
-    fn approvalRegion(
-        self: *const Ui,
-        ctx: *phantom.BuildContext,
-        rows: u16,
-        colors: phantom.ColorScheme,
-    ) []const phantom.Widget {
-        const one = self.approval orelse return &.{};
-        var lines = Rows{ .left = rows };
-
-        if (rows == 0) return &.{};
-        var room = rows - 1;
-
-        if (room != 0) {
-            room -= 1;
-            const left = countdownText(ctx.arena, one.left_ms) catch "";
-            lines.add(ctx.arena, self.regionRow(ctx, std.fmt.allocPrint(
-                ctx.arena,
-                " APPROVAL  {s}   {s}",
-                .{ one.action, left },
-            ) catch " APPROVAL", colors.blue_light));
-        }
-        switch (one.view) {
-            .question => {
-                const middle = [_][]const u8{
-                    std.fmt.allocPrint(ctx.arena, " {s}  depth {d}", .{
-                        one.chain,
-                        one.depth,
-                    }) catch " ",
-                    std.fmt.allocPrint(ctx.arena, "   \"{s}\"", .{one.reason}) catch " ",
-                    std.fmt.allocPrint(ctx.arena, "   {s}", .{one.summary}) catch " ",
-                    if (one.review.len != 0)
-                        std.fmt.allocPrint(ctx.arena, "   review: {s}", .{one.review}) catch " "
-                    else
-                        std.fmt.allocPrint(ctx.arena, "   {d} bytes of effect. [d] shows them.", .{
-                            one.detail.len,
-                        }) catch " ",
-                };
-                const tones = [middle.len]phantom.Color{
-                    colors.fg_muted,
-                    colors.fg,
-                    colors.fg,
-                    colors.fg_muted,
-                };
-                for (middle, tones) |text, tone| {
-                    if (room == 0) break;
-                    room -= 1;
-                    lines.add(ctx.arena, self.regionRow(ctx, text, tone));
-                }
-            },
-            .diff => {
-                var rest = one.detail;
-                while (room > 0) : (room -= 1) {
-                    const at = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
-                    lines.add(ctx.arena, self.regionRow(ctx, std.fmt.allocPrint(
-                        ctx.arena,
-                        "   {s}",
-                        .{rest[0..at]},
-                    ) catch " ", colors.fg));
-                    if (at == rest.len) break;
-                    rest = rest[at + 1 ..];
-                }
-            },
-            .why => {
-                const middle = [_][]const u8{
-                    std.fmt.allocPrint(ctx.arena, " {s}  depth {d}", .{
-                        one.chain,
-                        one.depth,
-                    }) catch " ",
-                    std.fmt.allocPrint(ctx.arena, "   \"{s}\"", .{one.reason}) catch " ",
-                };
-                for (middle) |text| {
-                    if (room == 0) break;
-                    room -= 1;
-                    lines.add(ctx.arena, self.regionRow(ctx, text, colors.fg));
-                }
-            },
-        }
-
-        while (lines.left > 1) {
-            lines.add(ctx.arena, plainRow(ctx, "", colors.fg));
-        }
-        lines.add(ctx.arena, self.regionRow(
-            ctx,
-            if (self.host.answersKeys())
-                approvalKeys(self.screenRoom())
-            else
-                elsewhereText(ctx.arena, self.current_session, self.screenRoom()),
-            colors.blue_light,
-        ));
-        return lines.items();
-    }
-
-    fn questionRegion(
-        self: *const Ui,
-        ctx: *phantom.BuildContext,
-        rows: u16,
-        colors: phantom.ColorScheme,
-    ) []const phantom.Widget {
-        const one = self.question orelse return &.{};
-        var lines = Rows{ .left = rows };
-
-        if (rows == 0) return &.{};
-        if (rows < 3) return &.{};
-        var room = rows - 3;
-
-        const left = countdownText(ctx.arena, one.left_ms) catch "";
-        lines.add(ctx.arena, self.regionRow(ctx, std.fmt.allocPrint(
-            ctx.arena,
-            " QUESTION from {s}   {s}",
-            .{ if (one.agent_kind.len == 0) "the agent" else one.agent_kind, left },
-        ) catch " QUESTION", colors.blue_light));
-
-        var body = std.mem.splitScalar(u8, one.text, '\n');
-        while (body.next()) |line| {
-            if (room == 0) break;
-            room -= 1;
-            lines.add(ctx.arena, self.regionRow(ctx, std.fmt.allocPrint(
-                ctx.arena,
-                chock_core.ask.question_marker ++ "{s}",
-                .{line},
-            ) catch chock_core.ask.question_marker, colors.fg));
-        }
-
-        if (one.options.len != 0 and room != 0) {
-            room -= 1;
-            lines.add(ctx.arena, plainRow(ctx, "", colors.fg));
-            for (one.options, 1..) |option, number| {
-                if (room == 0) break;
-                room -= 1;
-                lines.add(ctx.arena, self.regionRow(ctx, std.fmt.allocPrint(
-                    ctx.arena,
-                    chock_core.ask.question_marker ++ "{d}) {s}",
-                    .{ number, option },
-                ) catch chock_core.ask.question_marker, colors.fg_muted));
-            }
-        }
-
-        while (lines.left > 2) {
-            lines.add(ctx.arena, plainRow(ctx, "", colors.fg));
-        }
-
-        const shown: []const u8 = switch (one.echo) {
-            .on => self.question_typed[0..self.question_filled],
-            .masked => marks: {
-                const cells = ctx.arena.alloc(u8, self.question_filled) catch break :marks "";
-                @memset(cells, '*');
-                break :marks cells;
-            },
-        };
-        lines.add(ctx.arena, self.regionRow(ctx, std.fmt.allocPrint(
-            ctx.arena,
-            answer_prompt ++ "{s}\u{2588}",
-            .{shown},
-        ) catch answer_prompt, colors.fg));
-
-        lines.add(ctx.arena, self.regionRow(
-            ctx,
-            if (self.host.answersKeys())
-                model.questionKeys(self.screenRoom(), one.options.len != 0)
-            else
-                question_unanswerable,
-            colors.blue_light,
-        ));
-        return lines.items();
-    }
-
-    fn regionRow(
-        self: *const Ui,
-        ctx: *phantom.BuildContext,
-        text: []const u8,
-        color: phantom.Color,
-    ) phantom.Widget {
-        return row(
-            ctx,
-            self.measure,
-            layout.visibleLine(ctx.arena, text, self.screenRoom()) catch "",
-            color,
-        );
-    }
-
-    fn bandRow(
+    pub fn bandRow(
         self: *const Ui,
         ctx: *phantom.BuildContext,
         text: []const u8,
@@ -3049,165 +2159,6 @@ pub const Ui = struct {
             layout.visibleLine(ctx.arena, text, self.transcriptBandRoom()) catch "",
             color,
         );
-    }
-
-    /// The first picker row to draw, so the chosen one stays in view and the
-    /// heading it sits under fits beside it.
-    ///
-    /// Walks back from the chosen row, paying for a heading wherever the project
-    /// changes, until the seats run out.
-    fn pickerFirst(self: *const Ui, seats: u16) usize {
-        const offered = self.picker orelse return 0;
-        if (offered.len == 0 or seats == 0) return 0;
-
-        const chosen = @min(self.picked, offered.len - 1);
-        var at = chosen;
-        var used: u16 = 0;
-        while (true) {
-            const cost: u16 = if (self.opensGroup(at)) 2 else 1;
-            if (used + cost > seats) {
-                at += 1;
-                break;
-            }
-            used += cost;
-            if (at == 0) break;
-            at -= 1;
-        }
-        return @min(at, chosen);
-    }
-
-    /// How many picker rows fit from `first`, counting the headings they need.
-    fn pickerCount(self: *const Ui, first: usize, seats: u16) usize {
-        const offered = self.picker orelse return 0;
-        var at = first;
-        var used: u16 = 0;
-        while (at < offered.len) : (at += 1) {
-            const cost: u16 = if (self.opensGroup(at)) 2 else 1;
-            if (used + cost > seats) break;
-            used += cost;
-        }
-        return at - first;
-    }
-
-    /// Whether this row starts a run of rows from one project. The first row
-    /// always does, and after that only a row whose project differs from the
-    /// one above it.
-    fn opensGroup(self: *const Ui, at: usize) bool {
-        const offered = self.picker orelse return false;
-        if (at >= offered.len) return false;
-        if (offered[at].group.len == 0) return false;
-        if (at == 0) return true;
-        return !std.mem.eql(u8, offered[at].group, offered[at - 1].group);
-    }
-
-    fn groupRow(
-        self: *Ui,
-        ctx: *phantom.BuildContext,
-        said: []const u8,
-        colors: phantom.ColorScheme,
-    ) phantom.Widget {
-        return self.bandRow(ctx, said, colors.fg_dim);
-    }
-
-    fn pickerRow(
-        self: *Ui,
-        ctx: *phantom.BuildContext,
-        one: model.Resumable,
-        index: usize,
-        colors: phantom.ColorScheme,
-    ) phantom.Widget {
-        const chosen = index == self.picked;
-        const words = if (one.refusal.len == 0)
-            std.fmt.allocPrint(ctx.arena, "{s} {s}", .{
-                if (chosen) "\u{25b8}" else " ",
-                one.words,
-            }) catch one.words
-        else
-            std.fmt.allocPrint(ctx.arena, "{s} {s}  {s}", .{
-                if (chosen) "\u{25b8}" else " ",
-                one.words,
-                one.refusal,
-            }) catch one.words;
-
-        const drawn = self.bandRow(ctx, words, if (one.refusal.len != 0)
-            colors.red
-        else if (chosen)
-            colors.blue_light
-        else
-            colors.fg_muted);
-
-        // A row a refusal covers cannot be taken up, so it does not answer a
-        // tap either. A gesture and not a `Button`: a button paints a filled
-        // shape sized to its own text, which turns a list into ragged blocks.
-        if (one.refusal.len != 0 or index >= max_picker_taps) return drawn;
-        self.picker_taps[index] = .{ .ui = self, .index = index };
-        return ctx.new(phantom.GestureDetector{
-            .child = drawn,
-            .on_tap = onPickerTap,
-            .ctx = &self.picker_taps[index],
-        }).widget();
-    }
-
-    fn ruleRow(
-        self: *const Ui,
-        ctx: *phantom.BuildContext,
-        colors: phantom.ColorScheme,
-    ) phantom.Widget {
-        const words = std.fmt.allocPrint(
-            ctx.arena,
-            "\u{2500}\u{2500} {d} rows above. The log keeps them. \u{2500}\u{2500}",
-            .{self.scroll_back},
-        ) catch "\u{2500}\u{2500}";
-        return self.bandRow(ctx, words, if (self.transcript_focused)
-            colors.blue_light
-        else
-            colors.fg_dim);
-    }
-
-    fn inputRows(
-        self: *Ui,
-        ctx: *phantom.BuildContext,
-        colors: phantom.ColorScheme,
-    ) []const phantom.Widget {
-        var pieces: std.ArrayList(phantom.Widget) = .empty;
-
-        if (self.phase == .message) {
-            pieces.append(ctx.arena, ctx.new(phantom.Button{
-                .variant = .secondary,
-                .padding = .symmetric(8, 8),
-                .on_tap = onMessageSubmit,
-                .ctx = self,
-                .child = ctx.new(phantom.Text{
-                    .text = ">",
-                    .color = if (self.transcript_focused) colors.fg_dim else colors.blue_light,
-                }).widget(),
-            }).widget()) catch {};
-            const field = ctx.new(phantom.TextField{
-                .id = composer_focus_id,
-                .color = colors.fg,
-                .caret_color = colors.blue_light,
-                .on_change = onTyped,
-                .on_key = onMessageKey,
-                .controller = &self.composer,
-                .ctx = self,
-            });
-            pieces.append(ctx.arena, ctx.new(phantom.Expanded(.{
-                .child = field.widget(),
-            })).widget()) catch {};
-            pieces.append(ctx.arena, ctx.new(phantom.Button{
-                .variant = .secondary,
-                .padding = .symmetric(12, 8),
-                .on_tap = onReviewOpen,
-                .ctx = self,
-                .child = ctx.new(phantom.Text{
-                    .text = "Review",
-                    .color = colors.fg_muted,
-                }).widget(),
-            }).widget()) catch {};
-        }
-
-        const line = ctx.new(phantom.Row(.{ .children = pieces.items })).widget();
-        return ctx.newSlice(phantom.Widget, &.{line});
     }
 
     pub fn openCompletions(self: *const Ui, into: []model.Command) []const model.Command {
@@ -3238,14 +2189,14 @@ pub const Ui = struct {
         return rows.items;
     }
 
-    fn onTyped(context: *anyopaque, text: []const u8) void {
+    pub fn onTyped(context: *anyopaque, text: []const u8) void {
         const self: *Ui = @ptrCast(@alignCast(context));
         self.completion_selected = 0;
         self.typed.clearRetainingCapacity();
         keepText(self.gpa, &self.typed, text);
     }
 
-    fn onMessageKey(context: *anyopaque, event: phantom.input.KeyEvent) bool {
+    pub fn onMessageKey(context: *anyopaque, event: phantom.input.KeyEvent) bool {
         if (event.action == .release) return false;
         if (event.keysym != .enter) return false;
         const self: *Ui = @ptrCast(@alignCast(context));
@@ -3269,18 +2220,6 @@ pub const Ui = struct {
             into.* = one;
         }
         return out;
-    }
-
-    /// The words of a row, for the parts of the interface that read text rather
-    /// than draw it.
-    fn joinSpans(
-        arena: std.mem.Allocator,
-        spans: []const phantom.text.markdown.Span,
-    ) std.mem.Allocator.Error![]const u8 {
-        if (spans.len == 1) return spans[0].text;
-        var out: std.ArrayList(u8) = .empty;
-        for (spans) |one| try out.appendSlice(arena, one.text);
-        return out.items;
     }
 
     pub fn showRows(self: *const Ui, arena: std.mem.Allocator) []const Shown {
@@ -3474,7 +2413,7 @@ pub const Ui = struct {
         self.showCursor();
     }
 
-    fn onTranscriptKey(context: *anyopaque, event: phantom.input.KeyEvent) bool {
+    pub fn onTranscriptKey(context: *anyopaque, event: phantom.input.KeyEvent) bool {
         if (event.action == .release) return false;
         const self: *Ui = @ptrCast(@alignCast(context));
         if (self.pane != null and self.onPaneKey(event)) return true;
@@ -3566,12 +2505,12 @@ pub const Ui = struct {
         }
     }
 
-    fn onTranscriptFocus(context: *anyopaque, focused: bool) void {
+    pub fn onTranscriptFocus(context: *anyopaque, focused: bool) void {
         const self: *Ui = @ptrCast(@alignCast(context));
         self.transcript_focused = focused;
     }
 
-    fn onApprovalKey(context: *anyopaque, event: phantom.input.KeyEvent) bool {
+    pub fn onApprovalKey(context: *anyopaque, event: phantom.input.KeyEvent) bool {
         if (event.action == .release) return false;
         const self: *Ui = @ptrCast(@alignCast(context));
         if (self.approval == null) return false;
@@ -3597,12 +2536,12 @@ pub const Ui = struct {
         return false;
     }
 
-    fn onApprovalFocus(context: *anyopaque, focused: bool) void {
+    pub fn onApprovalFocus(context: *anyopaque, focused: bool) void {
         const self: *Ui = @ptrCast(@alignCast(context));
         self.approval_focused = focused;
     }
 
-    fn onQuestionKey(context: *anyopaque, event: phantom.input.KeyEvent) bool {
+    pub fn onQuestionKey(context: *anyopaque, event: phantom.input.KeyEvent) bool {
         if (event.action == .release) return false;
         const self: *Ui = @ptrCast(@alignCast(context));
         const one = self.question orelse return false;
@@ -3648,12 +2587,12 @@ pub const Ui = struct {
         return true;
     }
 
-    fn onQuestionFocus(context: *anyopaque, focused: bool) void {
+    pub fn onQuestionFocus(context: *anyopaque, focused: bool) void {
         const self: *Ui = @ptrCast(@alignCast(context));
         self.question_focused = focused;
     }
 
-    fn onSessionKey(context: *anyopaque, event: phantom.input.KeyEvent) bool {
+    pub fn onSessionKey(context: *anyopaque, event: phantom.input.KeyEvent) bool {
         if (event.action == .release) return false;
         const self: *Ui = @ptrCast(@alignCast(context));
 
@@ -3701,272 +2640,6 @@ pub const Ui = struct {
             },
             else => return false,
         }
-    }
-
-    fn voicedRow(
-        self: *const Ui,
-        ctx: *phantom.BuildContext,
-        measure: layout.Measure,
-        line: Shown,
-        colors: phantom.ColorScheme,
-    ) phantom.Widget {
-        if (line.gap) return plainRow(ctx, "", colors.fg);
-
-        const focused = line.fold_at != null and
-            self.transcript_focused and
-            self.cursor != null and
-            self.cursor.? == line.fold_at.?;
-        const marker = if (line.fold_at == null) "" else model.markerText(line.open, focused);
-        const right = if (marker.len != 0) marker else line.pinned;
-
-        const tone = switch (line.voice) {
-            .chock => colors.blue_light,
-            .agent => colors.fg,
-        };
-
-        if (isStyled(line)) {
-            // Row zero already gave up the room beside `right` when it wrapped,
-            // so nothing is cut back off here.
-            const rich = self.voicedText(ctx, measure, line, tone);
-            if (right.len == 0) return rich;
-            return pinnedRow(ctx, measure, self.transcriptRoom().width, rich, row(ctx, measure, right, tone));
-        }
-
-        const words = layout.spread(ctx.arena, line.text, right, self.roomFor(line.voice)) catch "";
-        const cut = std.mem.trimEnd(u8, words, " ");
-        const pinned = right.len != 0 and std.mem.endsWith(u8, cut, right);
-        const left = if (!pinned)
-            cut
-        else
-            std.mem.trimEnd(u8, cut[0 .. cut.len - right.len], " ");
-
-        const said = self.voicedText(ctx, measure, .{
-            .voice = line.voice,
-            .text = left,
-        }, tone);
-        if (!pinned) return said;
-        return pinnedRow(
-            ctx,
-            measure,
-            self.transcriptRoom().width,
-            said,
-            row(ctx, measure, right, tone),
-        );
-    }
-
-    fn messageRow(
-        self: *Ui,
-        ctx: *phantom.BuildContext,
-        measure: layout.Measure,
-        line: Shown,
-        index: usize,
-        colors: phantom.ColorScheme,
-    ) phantom.Widget {
-        var reserved = line;
-        // Give wrapping the button's cells without drawing a second copy of
-        // its label underneath the real Phantom button.
-        if (line.show_fork) reserved.pinned = "      ";
-        const drawn = self.voicedRow(ctx, measure, reserved, colors);
-        const at = line.fork_at orelse return drawn;
-        if (index >= max_message_taps) return drawn;
-        self.message_taps[index] = .{ .ui = self, .at = at };
-        if (!line.show_fork) return drawn;
-
-        const button = ctx.new(phantom.Button{
-            .variant = .secondary,
-            .on_tap = onMessageTap,
-            .ctx = &self.message_taps[index],
-            .child = row(ctx, measure, " fork ", colors.fg_muted),
-        }).widget();
-        return pinnedRow(ctx, measure, self.transcriptRoom().width, drawn, button);
-    }
-
-    fn voicedText(
-        self: *const Ui,
-        ctx: *phantom.BuildContext,
-        measure: layout.Measure,
-        line: Shown,
-        tone: phantom.Color,
-    ) phantom.Widget {
-        _ = self;
-        // Nothing styled, so this is the plain path: one text widget, the same
-        // one every row used before any of this could carry a style.
-        if (!isStyled(line)) {
-            return switch (line.voice) {
-                .chock => row(ctx, measure, std.fmt.allocPrint(ctx.arena, "{s}{s}", .{
-                    model.Voice.chock.prefix(),
-                    line.text,
-                }) catch model.Voice.chock.prefix(), tone),
-                .agent => ctx.new(phantom.Padding{
-                    .insets = .{ .left = measure.widthOf(model.Voice.agent.prefix()) },
-                    .child = row(ctx, measure, line.text, tone),
-                }).widget(),
-            };
-        }
-
-        const said = styledRow(ctx, measure, line, tone);
-        return ctx.new(phantom.Padding{
-            .insets = .{ .left = measure.widthOf(line.voice.prefix()) },
-            .child = said,
-        }).widget();
-    }
-
-    /// Whether any run carries emphasis. Most lines carry none, and those keep
-    /// the plain path, cut back by `spread` at draw the way they always were.
-    fn anyStyled(spans: []const phantom.text.markdown.Span) bool {
-        for (spans) |one| {
-            if (one.style.strong or one.style.em or one.style.code) return true;
-        }
-        return false;
-    }
-
-    fn isStyled(line: Shown) bool {
-        return anyStyled(line.spans);
-    }
-
-    /// One row of words, with the emphasis the agent wrote still on it.
-    fn styledRow(
-        ctx: *phantom.BuildContext,
-        measure: layout.Measure,
-        line: Shown,
-        tone: phantom.Color,
-    ) phantom.Widget {
-        const out = ctx.arena.alloc(phantom.RichText.Span, line.spans.len) catch
-            return row(ctx, measure, line.text, tone);
-        for (line.spans, out) |one, *into| {
-            into.* = .{
-                .text = one.text,
-                .style = .{ .strong = one.style.strong, .em = one.style.em, .code = one.style.code },
-                .color = tone,
-            };
-        }
-        return ctx.new(phantom.RichText{
-            .spans = out,
-            .size = measure.size,
-            // Already wrapped into rows, so this draws exactly what it is given.
-            .wrap = false,
-        }).widget();
-    }
-
-    fn pinnedRow(
-        ctx: *phantom.BuildContext,
-        measure: layout.Measure,
-        across: f32,
-        left: phantom.Widget,
-        right: phantom.Widget,
-    ) phantom.Widget {
-        const both = ctx.newSlice(phantom.Widget, &.{
-            ctx.new(phantom.Align{ .alignment = .top_left, .child = left }).widget(),
-            ctx.new(phantom.Align{ .alignment = .top_right, .child = right }).widget(),
-        });
-        return ctx.new(phantom.SizedBox{
-            .width = across,
-            .height = measure.height(),
-            .child = ctx.new(phantom.Stack{ .children = both }).widget(),
-        }).widget();
-    }
-
-    fn row(
-        ctx: *phantom.BuildContext,
-        measure: layout.Measure,
-        text: []const u8,
-        color: phantom.Color,
-    ) phantom.Widget {
-        if (marked(ctx, measure, text, color)) |made| return made;
-        return plainRow(ctx, text, color);
-    }
-
-    fn plainRow(
-        ctx: *phantom.BuildContext,
-        text: []const u8,
-        color: phantom.Color,
-    ) phantom.Widget {
-        return ctx.new(phantom.Text{
-            .text = text,
-            .color = color,
-        }).widget();
-    }
-
-    fn marked(
-        ctx: *phantom.BuildContext,
-        measure: layout.Measure,
-        text: []const u8,
-        color: phantom.Color,
-    ) ?phantom.Widget {
-        var pieces: std.ArrayList(phantom.Widget) = .empty;
-        var index: usize = 0;
-        var kept: usize = 0;
-        while (index < text.len) {
-            const one = layout.drawnAt(text, index);
-            const mark = if (one.whole) markFor(one.point) else null;
-            const width = if (mark == null) 0 else measure.advanceOf(one.point);
-            if (mark == null or !(width > 0)) {
-                index += one.length;
-                continue;
-            }
-            if (index > kept) pieces.append(ctx.arena, plainRow(
-                ctx,
-                text[kept..index],
-                color,
-            )) catch return null;
-            pieces.append(
-                ctx.arena,
-                markBox(ctx, measure, mark.?, width, color),
-            ) catch return null;
-            index += one.length;
-            kept = index;
-        }
-        if (pieces.items.len == 0) return null;
-        if (kept < text.len) pieces.append(ctx.arena, plainRow(
-            ctx,
-            text[kept..],
-            color,
-        )) catch return null;
-        return ctx.new(phantom.SizedBox{
-            .width = measure.widthOf(text),
-            .height = measure.height(),
-            .child = ctx.new(phantom.Row(.{ .children = pieces.items })).widget(),
-        }).widget();
-    }
-
-    fn markBox(
-        ctx: *phantom.BuildContext,
-        measure: layout.Measure,
-        mark: Mark,
-        across: f32,
-        color: phantom.Color,
-    ) phantom.Widget {
-        const icon = ctx.new(phantom.Icon{
-            .id = mark.id,
-            .size = across,
-            .fit = if (isRule(mark.id)) .fill else .square,
-            .color = color,
-            .label = mark.label,
-        }).widget();
-        return ctx.new(phantom.SizedBox{
-            .width = across,
-            .height = measure.height(),
-            .child = if (isRule(mark.id)) icon else ctx.new(phantom.Align{
-                .alignment = .center,
-                .child = icon,
-            }).widget(),
-        }).widget();
-    }
-
-    fn isRule(id: phantom.icon.Id) bool {
-        const cell = phantom.icon.cellMarkFor(id) orelse return false;
-        return cell.tile;
-    }
-
-    pub fn rootOf(ctx: *phantom.BuildContext, self: *Ui) phantom.Widget {
-        return phantom.StatefulWidget(Screen, ctx.new(Screen{ .ui = self }));
-    }
-
-    /// The conversation component without the application scaffold. Native
-    /// and web applications use `rootOf`; detailed transcript tests use this
-    /// entry so navigation chrome cannot change message semantics snapshots.
-    pub fn bodyRootOf(ctx: *phantom.BuildContext, self: *Ui) phantom.Widget {
-        return phantom.StatefulWidget(Screen, ctx.new(Screen{ .ui = self, .scaffold = false }));
     }
 };
 
@@ -4093,7 +2766,9 @@ test "switching transcripts drops actions from the previous session" {
 
 /// Taps the middle of each button in turn and answers which navigation requests
 /// that reached. The rectangles are read again before every tap, because a tap
-/// rebuilds the tree and moves what is under it.
+/// rebuilds the tree and moves what is under it. In a drawer, the buttons are
+/// read once the drawer has finished opening, and only those past the page's
+/// own buttons are tapped, because a tap on the scrim behind it closes it.
 fn tapsThatReachNavigation(gpa: std.mem.Allocator, ui: *Ui, size: phantom.LogicalSize) !Reached {
     var calls = phantom.backend.dom_calls.Recorder{ .gpa = gpa };
     defer calls.deinit();
@@ -4108,20 +2783,68 @@ fn tapsThatReachNavigation(gpa: std.mem.Allocator, ui: *Ui, size: phantom.Logica
     defer app.deinit();
 
     var reached: Reached = .{};
+    var clock: f64 = 1000;
+    var page: std.ArrayList(phantom.PhysicalRect) = .empty;
+    defer page.deinit(gpa);
+    navigationButtons(gpa, app.root, &page);
     var at: usize = 0;
-    while (at < 64) : (at += 1) {
+    while (at < page.items.len) : (at += 1) {
         var rects: std.ArrayList(phantom.PhysicalRect) = .empty;
         defer rects.deinit(gpa);
+        settle(app, &clock);
         navigationButtons(gpa, app.root, &rects);
-        if (at >= rects.items.len) break;
-        const rect = rects.items[at];
-        app.dispatchTap(rect.x + rect.width * 0.5, rect.y + rect.height * 0.5);
-        if (ui.takeProjectsRequest()) reached.projects = true;
-        if (ui.takeTeamsRequest()) reached.teams = true;
-        if (ui.takePeopleRequest()) reached.people = true;
-        if (ui.takeProvidersRequest()) reached.providers = true;
+        if (rects.items.len > page.items.len) {
+            // A drawer is open from the last step. A tap at the far corner is on its scrim.
+            app.dispatchTap(size.width - 1, size.height - 1);
+            settle(app, &clock);
+        }
+        tapAt(app, page.items[at]);
+        settle(app, &clock);
+        collect(ui, &reached);
+
+        var drawer: std.ArrayList(phantom.PhysicalRect) = .empty;
+        defer drawer.deinit(gpa);
+        navigationButtons(gpa, app.root, &drawer);
+        if (drawer.items.len <= page.items.len) continue;
+        const count = drawer.items.len - page.items.len;
+        var button: usize = 0;
+        while (button < count) : (button += 1) {
+            var open: std.ArrayList(phantom.PhysicalRect) = .empty;
+            defer open.deinit(gpa);
+            navigationButtons(gpa, app.root, &open);
+            if (open.items.len <= page.items.len) {
+                tapAt(app, page.items[at]);
+                settle(app, &clock);
+                open.clearRetainingCapacity();
+                navigationButtons(gpa, app.root, &open);
+            }
+            if (open.items.len <= page.items.len + button) break;
+            tapAt(app, open.items[page.items.len + button]);
+            settle(app, &clock);
+            collect(ui, &reached);
+        }
     }
     return reached;
+}
+
+fn tapAt(app: *phantom.web.WebApp, rect: phantom.PhysicalRect) void {
+    app.dispatchTap(rect.x + rect.width * 0.5, rect.y + rect.height * 0.5);
+}
+
+/// Moves the clock far past the longest animation, so a drawer is fully open or shut.
+fn settle(app: *phantom.web.WebApp, clock: *f64) void {
+    var step: usize = 0;
+    while (step < 4) : (step += 1) {
+        clock.* += 500;
+        app.tick(clock.*, clock.*);
+    }
+}
+
+fn collect(ui: *Ui, reached: *Reached) void {
+    if (ui.takeProjectsRequest()) reached.projects = true;
+    if (ui.takeTeamsRequest()) reached.teams = true;
+    if (ui.takePeopleRequest()) reached.people = true;
+    if (ui.takeProvidersRequest()) reached.providers = true;
 }
 
 const Reached = struct {
@@ -4166,4 +2889,47 @@ test "a tap where a navigation button is drawn reaches that button" {
         try std.testing.expect(reached.people);
         try std.testing.expect(reached.providers);
     }
+}
+
+/// A window around the whole interface, for a test that mounts it without a
+/// backend. Only a `MediaQuery` tells the tree how big the window is.
+const Mounted = struct {
+    ui: *Ui,
+
+    pub const State = struct {
+        base: phantom.StateBase = .{},
+        ui: ?*Ui = null,
+
+        pub fn initState(self: *State, config: *const Mounted) !void {
+            self.ui = config.ui;
+        }
+
+        pub fn build(self: *State, ctx: *phantom.BuildContext) anyerror!phantom.Widget {
+            const ui = self.ui orelse return ctx.new(phantom.Text{ .text = "" }).widget();
+            return Ui.rootOf(ctx, ui);
+        }
+    };
+};
+
+test "the layout takes its room from the window and not from an attached view" {
+    const gpa = std.testing.allocator;
+    const ui = try Ui.init(gpa, std.testing.io, host_mod.quiet);
+    defer ui.deinit();
+    ui.showQuestion(.{ .agent_kind = "chock", .text = "Path of the project" });
+
+    const size: phantom.LogicalSize = .{ .width = 960, .height = 800 };
+    const metrics: phantom.MediaQueryData = .{ .size = size, .dpr = 1 };
+    const wrap: Mounted = .{ .ui = ui };
+    const media: phantom.MediaQuery = .{
+        .data = &metrics,
+        .child = phantom.StatefulWidget(Mounted, &wrap),
+    };
+    var harness = try phantom.testing.mount(gpa, media.widget());
+    defer harness.deinit();
+    harness.viewport = size;
+    try harness.pump();
+
+    // Zero rows gives no transcript, no approval and no question band, so a
+    // question asked before a backend attaches a view would draw nowhere.
+    try std.testing.expect(ui.rows > 0);
 }

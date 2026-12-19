@@ -4,6 +4,7 @@
 pub const Diagnostic = @import("chock-workspace/diagnostic.zig").Diagnostic;
 
 pub const binds = @import("chock-workspace/binds.zig");
+pub const confine = @import("chock-workspace/confine.zig");
 pub const deny = @import("chock-workspace/deny.zig");
 pub const git = @import("chock-workspace/git.zig");
 pub const checkpoint = @import("chock-workspace/checkpoint.zig");

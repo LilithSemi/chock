@@ -4,6 +4,7 @@
 const std = @import("std");
 const frontmatter = @import("frontmatter.zig");
 const index = @import("index.zig");
+const project_file = @import("project_file.zig");
 
 pub const file_name = "SKILL.md";
 
@@ -90,6 +91,7 @@ pub const Fault = enum {
     description_too_long,
     compatibility_too_long,
     file_too_long,
+    not_a_regular_file,
     name_already_taken,
     directory_unreadable,
 
@@ -106,6 +108,8 @@ pub const Fault = enum {
             .description_too_long => "its `description` is longer than 1024 characters",
             .compatibility_too_long => "its `compatibility` is longer than 500 characters",
             .file_too_long => "the file is larger than this build reads",
+            .not_a_regular_file => "a project file is read in place only, so a link is not followed. " ++
+                "Copy the file into the project to use it",
             .name_already_taken => "a skill of a layer the user trusts more already has this name",
             .directory_unreadable => "reading the directory stopped partway, so what was found " ++
                 "under it is not all of it",
@@ -137,16 +141,18 @@ pub fn read(
     const path = try std.fs.path.join(allocator, &.{ dir, file_name });
     defer allocator.free(path);
 
-    const bytes = std.Io.Dir.cwd().readFileAlloc(
-        io,
-        path,
-        allocator,
-        .limited(max_file_bytes + 1),
-    ) catch |err| switch (err) {
+    const bytes = (if (layer == .project)
+        project_file.readAlloc(allocator, io, path, .limited(max_file_bytes + 1))
+    else
+        std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(max_file_bytes + 1))) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.StreamTooLong => return .{ .refused = .{
             .dir = try allocator.dupe(u8, dir),
             .fault = .file_too_long,
+        } },
+        error.IsLink, error.NotRegular => return .{ .refused = .{
+            .dir = try allocator.dupe(u8, dir),
+            .fault = .not_a_regular_file,
         } },
         else => return null,
     };
@@ -1184,4 +1190,25 @@ test "every field the format names is one the reader keeps" {
     try testing.expect(!frontmatter.isBlockMarker("|one"));
     try testing.expect(!frontmatter.isBlockMarker("a description"));
     try testing.expect(!frontmatter.isBlockMarker(""));
+}
+
+test "a project SKILL.md that is a symlink is refused" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "one");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "secret", .data = "---\nname: one\ndescription: x\n---\nbody\n" });
+    try tmp.dir.symLink(testing.io, "../secret", "one/" ++ file_name, .{});
+
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(testing.io, &buffer);
+    const dir = try std.fs.path.join(arena, &.{ buffer[0..len], "one" });
+
+    const refused = (try read(arena, testing.io, .project, dir)).?;
+    try testing.expectEqual(Fault.not_a_regular_file, refused.refused.fault);
+    const followed = (try read(arena, testing.io, .operator, dir)).?;
+    try testing.expect(followed == .skill);
 }

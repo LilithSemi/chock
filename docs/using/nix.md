@@ -58,14 +58,16 @@ A `nix` block in `chock.zon` bounds what an evaluation may put in a store.
     .nix = .{
         .max_object_bytes = "16MiB",
         .max_session_bytes = "256MiB",
+        .max_store_bytes = "16GiB",
     },
 }
 ```
 
 `max_object_bytes` bounds one object, and `max_session_bytes` bounds what every
-build of one session puts in your store between them. The operator's own
-`config.zon` names the same block, the project wins over it, and an
-organisation's policy bundle is the last word over both.
+build of one session puts in your store between them. `max_store_bytes` bounds
+how large the session's own store may grow. The operator's own `config.zon`
+names the same block, the project wins over it, and an organisation's policy
+bundle is the last word over both.
 [org.md](../configure/org.md) has the whole fold.
 
 # Building one attribute
@@ -85,6 +87,10 @@ The attribute path is a list with one name per entry, never one dotted string.
 A Nix attribute name may itself hold a dot, so one string would leave the tool
 guessing where a level ends. `flake` is optional: left out, the build is of the
 workspace the agent is already working in.
+
+The rules for a flake reference live under `nix.build.flake`. An attribute
+whose first name is `flake` is therefore asked as `nix.build.%flake`, so a rule
+for one never answers for the other. Write `nix.build.%flake.*` to cover it.
 
 A `flake` that is not your project is refused. The agent may write any
 reference, and fetching one means fetching its whole input graph. What that
@@ -136,13 +142,18 @@ because a hand written derivation can name any builder, so building a path
 nobody evaluated here would be running a program of the model's choosing on
 your machine with a content hash in front of it.
 
-What that evaluation authorised is what your machine builds. The derivation
-it computed is written into your own store first, through your Nix daemon, and
-the store is asked where it put it: an answer that is not the path Chock
-computed is refused there and then. Chock then hands `nix` that
-derivation path and never the attribute, so the attribute is read once. Your
-Nix and Chock's evaluator cannot read one expression differently between the
-two moments, and an unpinned reference cannot move between them.
+That evaluation runs as `chock derive`, in a sandbox of its own whose `/nix`
+is the session's store. An object an evaluation writes has to land at the
+absolute path the evaluation computed, or the evaluation cannot read it back,
+so the store it writes to is the store it names.
+
+What that evaluation authorised is what your machine builds. The derivation it
+computed is written into the session's store, and the store is asked where it
+put it: an answer that is not the path Chock computed is refused there and
+then. Chock then hands `nix` that derivation path and never the attribute, so
+the attribute is read once. Your Nix and Chock's evaluator cannot read one
+expression differently between the two moments, and an unpinned reference
+cannot move between them.
 
 The evaluation says what goes into the build, and never what comes out. The
 builder runs under your Nix, and a substituter may answer for an output instead
@@ -275,8 +286,13 @@ If you want the question back, write it in your own `chock.zon`:
 .{ .action = "nix.net.build.opaque", .decision = .ask },
 ```
 
-`.deny` refuses such a build outright. Every derivation that does name a URL is
-unaffected either way and still goes to `nix.net` per host.
+`.deny` refuses such a build outright.
+
+A derivation that names a URL goes to `nix.net` per host only when its builder
+is one of the two fetchers nixpkgs uses, `builtin:fetchurl` or the stdenv shell
+script. A build with any other builder can fetch what it likes whatever its URL
+says, so the URL buys it nothing and the build is asked as
+`nix.net.build.opaque` instead.
 
 The rule is all of it, and there is no backstop underneath. Nix has no flag
 that keeps a fixed output builder off the network. `--offline` turns your
@@ -284,8 +300,14 @@ substituters off and a fixed output derivation still fetches with it set, so
 Chock does not pass it and your binary cache keeps working. A host Chock's
 reader did not find is a host nobody was asked about.
 
-A build needs your Nix daemon, because that is what takes the derivation in. A
-machine with no daemon builds nothing here and says so.
+A build asks your Nix daemon for nothing. The session's own store takes the
+derivation in, and the build runs against that store.
+
+A build runs on Linux. The store a session builds in is a bind mount, and the
+sandbox Nix gives a builder is a user namespace. macOS has neither, so
+`nix_build` there is refused and says so. The microVM driver answers with a
+Linux guest, which has both. `chock doctor` prints the answer for your machine
+on its `nix build` row.
 
 ## Where your flake inputs come from
 
@@ -332,11 +354,11 @@ takes no object.
 
 ## Where it runs, and what it costs
 
-The build runs on your machine, outside the sandbox, because the sandbox has no
-daemon, no network and no writable cache directory. What it produced is mounted
-by every tool call after that one and is on their `PATH`, which is the same road
-a provisioned program takes. A background task or a subagent that was already
-running does not get it, and nothing survives the session.
+The build runs on your machine, in sandboxes of its own, against a store the
+session owns. What it produced is mounted by every tool call after that one and
+is on their `PATH`, which is the same road a provisioned program takes. A
+background task or a subagent that was already running does not get it, and
+nothing survives the session.
 
 A program out of a build asks under `exec.nix.store.*` when the agent runs it,
 and not under `exec.devshell.*`. The dev shell is the toolchain your project

@@ -185,6 +185,11 @@ pub fn fetchAll(
     reference: []const u8,
     lock_bytes: []const u8,
 ) Error!Answer {
+    if (try pathOutside(allocator, io, reference, lock_bytes)) |input| return .{ .refused = try std.fmt.allocPrint(
+        allocator,
+        "the flake inputs were not fetched: the lock file pins {s} to a path outside the workspace.",
+        .{input},
+    ) };
     switch (try wantsOf(allocator, lock_bytes)) {
         .hosts => |list| switch (try gate.permitAll(allocator, list)) {
             .permitted => {},
@@ -200,6 +205,65 @@ pub fn fetchAll(
     return archive(allocator, io, runner, reference);
 }
 
+/// The name of the first `path` input whose directory is not inside `root`, if any.
+fn pathOutside(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    root: []const u8,
+    lock_bytes: []const u8,
+) std.mem.Allocator.Error!?[]const u8 {
+    if (lock_bytes.len > max_lock_bytes) return null;
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, lock_bytes, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const nodes = parsed.value.object.get("nodes") orelse return null;
+    if (nodes != .object) return null;
+
+    var each = nodes.object.iterator();
+    while (each.next()) |entry| {
+        if (entry.value_ptr.* != .object) continue;
+        const locked = entry.value_ptr.object.get("locked") orelse continue;
+        if (locked != .object) continue;
+        const kind = stringOf(locked.object, "type") orelse continue;
+        if (!std.mem.eql(u8, kind, "path")) continue;
+
+        const named = stringOf(locked.object, "path") orelse return try allocator.dupe(u8, entry.key_ptr.*);
+        const full = if (std.fs.path.isAbsolute(named))
+            named
+        else
+            try std.fs.path.join(allocator, &.{ root, named });
+        if (!resolvesWithin(io, root, full)) return try allocator.dupe(u8, entry.key_ptr.*);
+    }
+    return null;
+}
+
+/// True when `candidate` and `root` both resolve, symbolic links followed, and the first is `root` or below it.
+pub fn resolvesWithin(io: std.Io, root: []const u8, candidate: []const u8) bool {
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var candidate_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd = std.Io.Dir.cwd();
+    const root_len = cwd.realPathFile(io, root, &root_buffer) catch return false;
+    const candidate_len = cwd.realPathFile(io, candidate, &candidate_buffer) catch return false;
+    const real_root = root_buffer[0..root_len];
+    const real = candidate_buffer[0..candidate_len];
+    if (!std.mem.startsWith(u8, real, real_root)) return false;
+    const rest = real[real_root.len..];
+    return rest.len == 0 or rest[0] == '/' or std.mem.eql(u8, real_root, "/");
+}
+
+/// A copy of `base` with only what nix needs to run. Tokens, the ssh agent, proxies and git settings of the person stay out of a fetch nobody approved.
+pub fn fetchEnv(
+    allocator: std.mem.Allocator,
+    base: *const std.process.Environ.Map,
+) std.mem.Allocator.Error!std.process.Environ.Map {
+    var copy = std.process.Environ.Map.init(allocator);
+    errdefer copy.deinit();
+    for ([_][]const u8{ "PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "TZ", "NIX_REMOTE", "NIX_STATE_DIR", "NIX_STORE_DIR", "NIX_DAEMON_SOCKET_PATH", "NIX_SSL_CERT_FILE", "SSL_CERT_FILE", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME" }) |name| {
+        if (base.get(name)) |value| try copy.put(name, value);
+    }
+    return copy;
+}
+
 pub fn archive(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -210,8 +274,9 @@ pub fn archive(
         "flake",
         "archive",
         "--json",
-        // The user's own lock file is theirs: a fetch that rewrote it would change what the project builds from without anybody asking.
-        "--no-write-lock-file",
+        // The gate read the lock file, so nix may fetch only what the lock names.
+        // This flag also stops a write. --no-write-lock-file would switch the refusal off.
+        "--no-update-lock-file",
         "--",
         reference,
     });
@@ -427,6 +492,54 @@ test "a path input fetches nothing, so nobody is asked about it" {
     try testing.expectEqual(@as(usize, 0), wants.hosts.len);
 }
 
+test "a path input outside the workspace is named, one inside is not" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "root/in");
+    try tmp.dir.createDirPath(testing.io, "other");
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buffer[0..try tmp.dir.realPath(testing.io, &buffer)];
+    const root = try std.fs.path.join(arena, &.{ base, "root" });
+    const other = try std.fs.path.join(arena, &.{ base, "other" });
+
+    const inside = try std.fmt.allocPrint(arena,
+        \\{{"nodes":{{"dep":{{"locked":{{"type":"path","path":"in"}}}}}},"root":"root"}}
+    , .{});
+    try testing.expect((try pathOutside(arena, testing.io, root, inside)) == null);
+
+    const absolute = try std.fmt.allocPrint(arena,
+        \\{{"nodes":{{"dep":{{"locked":{{"type":"path","path":"{s}"}}}}}},"root":"root"}}
+    , .{other});
+    try testing.expectEqualStrings("dep", (try pathOutside(arena, testing.io, root, absolute)).?);
+
+    const climbs = try std.fmt.allocPrint(arena,
+        \\{{"nodes":{{"dep":{{"locked":{{"type":"path","path":"../other"}}}}}},"root":"root"}}
+    , .{});
+    try testing.expectEqualStrings("dep", (try pathOutside(arena, testing.io, root, climbs)).?);
+}
+
+test "the fetch environment drops credentials and keeps what nix needs" {
+    var base = std.process.Environ.Map.init(testing.allocator);
+    defer base.deinit();
+    try base.put("PATH", "/bin");
+    try base.put("HOME", "/home/x");
+    try base.put("SSH_AUTH_SOCK", "/run/agent");
+    try base.put("GITHUB_TOKEN", "secret");
+    try base.put("NIX_CONFIG", "access-tokens = github.com=secret");
+
+    var copy = try fetchEnv(testing.allocator, &base);
+    defer copy.deinit();
+    try testing.expectEqualStrings("/bin", copy.get("PATH").?);
+    try testing.expect(copy.get("HOME") != null);
+    try testing.expect(copy.get("SSH_AUTH_SOCK") == null);
+    try testing.expect(copy.get("GITHUB_TOKEN") == null);
+    try testing.expect(copy.get("NIX_CONFIG") == null);
+}
+
 test "a node nothing can name is a refusal that names the input" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -494,10 +607,10 @@ const FakeRunner = struct {
         ptr: *anyopaque,
         allocator: std.mem.Allocator,
         _: std.Io,
-        args: []const []const u8,
-        _: []const provision.Variable,
+        call: provision.Invocation,
     ) provision.Error!@import("proc.zig").Output {
         const self: *FakeRunner = @ptrCast(@alignCast(ptr));
+        const args = call.args;
         const copy = try self.gpa.alloc([]const u8, args.len);
         errdefer self.gpa.free(copy);
         for (args, copy) |one, *slot| slot.* = try self.gpa.dupe(u8, one);
@@ -597,7 +710,7 @@ test "every host of the lock is asked about once, and then the inputs are fetche
     try testing.expectEqual(@as(usize, 2), gate.asked.items.len);
     try testing.expectEqualStrings("flake", fake.seen.items[0][0]);
     try testing.expectEqualStrings("archive", fake.seen.items[0][1]);
-    try testing.expectEqualStrings("--no-write-lock-file", fake.seen.items[0][3]);
+    try testing.expectEqualStrings("--no-update-lock-file", fake.seen.items[0][3]);
     try testing.expectEqualStrings("/work", fake.seen.items[0][5]);
 }
 

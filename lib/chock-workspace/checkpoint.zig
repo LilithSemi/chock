@@ -8,6 +8,7 @@
 const std = @import("std");
 
 const Workspace = @import("Workspace.zig").Workspace;
+const confine = @import("confine.zig");
 
 pub const restore_leaf = "fork-restore";
 const checkpoints_leaf = "checkpoints";
@@ -53,16 +54,7 @@ pub fn save(
     const meta = try std.fs.path.join(allocator, &.{ temporary, meta_leaf });
     defer allocator.free(meta);
     try std.Io.Dir.cwd().createDirPath(io, meta);
-    const live_head = try std.fs.path.join(allocator, &.{ wt.worktree_meta_bind_source, "HEAD" });
-    defer allocator.free(live_head);
-    const saved_head = try std.fs.path.join(allocator, &.{ meta, "HEAD" });
-    defer allocator.free(saved_head);
-    try std.Io.Dir.copyFileAbsolute(live_head, saved_head, io, .{ .make_path = true });
-    const live_index = try std.fs.path.join(allocator, &.{ wt.worktree_meta_bind_source, "index" });
-    defer allocator.free(live_index);
-    const saved_index = try std.fs.path.join(allocator, &.{ meta, "index" });
-    defer allocator.free(saved_index);
-    try std.Io.Dir.copyFileAbsolute(live_index, saved_index, io, .{ .make_path = true });
+    try copyMeta(io, wt.worktree_meta_bind_source, meta);
 
     const base = try std.fs.path.join(allocator, &.{ temporary, base_leaf });
     defer allocator.free(base);
@@ -173,21 +165,25 @@ pub fn restore(
     defer allocator.free(objects);
     try copyTree(allocator, io, objects, wt.object_store_source, false);
 
-    const saved_head = try std.fs.path.join(allocator, &.{ restore_root, meta_leaf, "HEAD" });
-    defer allocator.free(saved_head);
-    const live_head = try std.fs.path.join(allocator, &.{ wt.worktree_meta_bind_source, "HEAD" });
-    defer allocator.free(live_head);
-    try std.Io.Dir.copyFileAbsolute(saved_head, live_head, io, .{});
-    const saved_index = try std.fs.path.join(allocator, &.{ restore_root, meta_leaf, "index" });
-    defer allocator.free(saved_index);
-    const live_index = try std.fs.path.join(allocator, &.{ wt.worktree_meta_bind_source, "index" });
-    defer allocator.free(live_index);
-    try std.Io.Dir.copyFileAbsolute(saved_index, live_index, io, .{});
+    const saved_meta = try std.fs.path.join(allocator, &.{ restore_root, meta_leaf });
+    defer allocator.free(saved_meta);
+    try copyMeta(io, saved_meta, wt.worktree_meta_bind_source);
 
     const owned_base = try allocator.dupe(u8, base);
     allocator.free(wt.base_commit);
     wt.base_commit = owned_base;
     return true;
+}
+
+/// HEAD and index come from a directory the agent can write, so each one must
+/// be a regular file and not a link.
+fn copyMeta(io: std.Io, from: []const u8, to: []const u8) !void {
+    var from_dir = try std.Io.Dir.openDirAbsolute(io, from, .{});
+    defer from_dir.close(io);
+    var to_dir = try std.Io.Dir.openDirAbsolute(io, to, .{});
+    defer to_dir.close(io);
+    try confine.copyFileBelow(io, from_dir, "HEAD", to_dir, "HEAD");
+    try confine.copyFileBelow(io, from_dir, "index", to_dir, "index");
 }
 
 pub fn discardRestore(allocator: std.mem.Allocator, io: std.Io, work_dir: []const u8) void {
@@ -238,17 +234,12 @@ fn copyTree(
         if (skip_dot_git and (std.mem.eql(u8, entry.path, ".git") or
             std.mem.startsWith(u8, entry.path, ".git/"))) continue;
         switch (entry.kind) {
-            .directory => try destination_dir.createDirPath(io, entry.path),
-            .file => try entry.dir.copyFile(entry.basename, destination_dir, entry.path, io, .{ .make_path = true }),
+            .directory => (try confine.openDirBelow(io, destination_dir, entry.path)).close(io),
+            .file => try confine.copyFileBelow(io, entry.dir, entry.basename, destination_dir, entry.path),
             .sym_link => {
                 var target_buffer: [std.fs.max_path_bytes]u8 = undefined;
-                const source_path = try std.fs.path.join(allocator, &.{ source, entry.path });
-                defer allocator.free(source_path);
-                const target_len = try std.Io.Dir.readLinkAbsolute(io, source_path, &target_buffer);
-                const target_path = try std.fs.path.join(allocator, &.{ destination, entry.path });
-                defer allocator.free(target_path);
-                if (std.fs.path.dirname(target_path)) |parent| try std.Io.Dir.cwd().createDirPath(io, parent);
-                try std.Io.Dir.cwd().symLink(io, target_buffer[0..target_len], target_path, .{});
+                const target_len = try entry.dir.readLink(io, entry.basename, &target_buffer);
+                try confine.linkBelow(io, destination_dir, entry.path, target_buffer[0..target_len]);
             },
             else => return error.UnsupportedWorkspaceEntry,
         }
@@ -397,6 +388,55 @@ test "a fork checkpoint restores the Git tree objects HEAD and index" {
     const stale = try std.fs.path.join(allocator, &.{ child_tree, "stale" });
     defer allocator.free(stale);
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, stale, .{}));
+}
+
+test "save does not copy the target of an index link" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "tree");
+    try tmp.dir.createDirPath(io, "objects");
+    try tmp.dir.createDirPath(io, "meta");
+    try tmp.dir.createDirPath(io, "work");
+    try tmp.dir.writeFile(io, .{ .sub_path = "meta/HEAD", .data = "cccccccccccccccccccccccccccccccccccccccc\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "secret", .data = "aws credentials" });
+
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buffer);
+    const root = root_buffer[0..root_len];
+    const secret = try std.fs.path.join(allocator, &.{ root, "secret" });
+    defer allocator.free(secret);
+    try tmp.dir.symLink(io, secret, "meta/index", .{});
+
+    const tree = try std.fs.path.join(allocator, &.{ root, "tree" });
+    defer allocator.free(tree);
+    const objects = try std.fs.path.join(allocator, &.{ root, "objects" });
+    defer allocator.free(objects);
+    const meta = try std.fs.path.join(allocator, &.{ root, "meta" });
+    defer allocator.free(meta);
+    const work = try std.fs.path.join(allocator, &.{ root, "work" });
+    defer allocator.free(work);
+    const base = try allocator.dupe(u8, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    defer allocator.free(base);
+
+    var wt: @import("worktree.zig").Worktree = undefined;
+    wt.path = tree;
+    wt.object_store_source = objects;
+    wt.worktree_meta_bind_source = meta;
+    wt.base_commit = base;
+    const workspace = Workspace{
+        .kind = .{ .worktree = wt },
+        .chock_zon_source = null,
+        .chock_zon_target = null,
+        .deny_paths = &.{},
+    };
+
+    const saved = save(allocator, io, &workspace, work, 1) catch false;
+    try testing.expect(!saved);
+    const copy = try std.fs.path.join(allocator, &.{ work, checkpoints_leaf, "1", meta_leaf, "index" });
+    defer allocator.free(copy);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, copy, .{}));
 }
 
 fn expectFile(

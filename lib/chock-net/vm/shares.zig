@@ -122,7 +122,7 @@ pub fn offersFor(
             try offer(allocator, io, &out, over.upper, true, store_root);
             try offer(allocator, io, &out, over.work, true, store_root);
         },
-        .proc, .deny => {},
+        .proc, .devpts, .deny => {},
     };
     for (extra) |one| try offer(allocator, io, &out, one.host_path, one.writable, store_root);
 
@@ -223,7 +223,7 @@ pub fn translate(
             .work = try place(allocator, set, one.work, true, fault),
             .target = one.target,
         } },
-        .proc, .deny => into.* = from,
+        .proc, .devpts, .deny => into.* = from,
     };
 
     var moved = config;

@@ -26,7 +26,7 @@ pub const Reason = enum {
 
 pub const unreadable_action = "git.unknown";
 
-pub const request_source = "git";
+pub const request_source = chock_proto.state.SessionGrants.shim_source;
 
 pub const Ask = struct {
     subcommand: []const u8,
@@ -35,6 +35,11 @@ pub const Ask = struct {
     rest: []const []const u8 = &.{},
     reason: Reason,
     kind: ?actions.Kind,
+    /// A verb that reaches a host was given an option that picks the
+    /// repository, the destination or the program that runs on the remote.
+    /// The subcommand stays empty so nothing arms a credential, and the
+    /// caller must not run the command at all.
+    network_option_refused: bool = false,
 
     pub fn actionName(self: Ask, gpa: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
         if (self.kind) |kind| return gpa.dupe(u8, kind.wireName());
@@ -66,6 +71,7 @@ pub const Verdict = union(enum) {
 
 pub fn classify(argv: []const []const u8) Verdict {
     var index: usize = 1;
+    var chooses_repository = false;
     while (index < argv.len) {
         const arg = argv[index];
         if (arg.len == 0 or arg[0] != '-') break;
@@ -77,6 +83,7 @@ pub fn classify(argv: []const []const u8) Verdict {
             continue;
         }
         if (valueOptionStep(arg)) |step| {
+            chooses_repository = true;
             index += step;
             continue;
         }
@@ -86,6 +93,17 @@ pub fn classify(argv: []const []const u8) Verdict {
     if (index >= argv.len) return .run_the_real_git;
     const subcommand = argv[index];
     const rest = argv[index + 1 ..];
+
+    // The approval names the remote of the real repository, so a verb that
+    // arms a credential must not run in a repository the caller chose.
+    if (needsNetwork(subcommand) and (chooses_repository or namesRemoteTarget(subcommand, rest))) {
+        return .{ .ask = .{
+            .subcommand = "",
+            .reason = .option_not_read,
+            .kind = null,
+            .network_option_refused = true,
+        } };
+    }
 
     if (isOneOf(subcommand, read_only)) return .run_the_real_git;
     if (isOneOf(subcommand, changes_state)) {
@@ -114,6 +132,28 @@ fn kindFor(subcommand: []const u8, rest: []const []const u8) ?actions.Kind {
         return null;
     }
     return null;
+}
+
+const remote_target_options: []const []const u8 = &.{ "--repo", "--receive-pack", "--upload-pack", "--exec" };
+
+/// Git accepts any unambiguous prefix of a long option, so `--receive=cmd`
+/// counts. A prefix of three characters or more is refused whether or not git
+/// would accept it. `clone -u` is the short form of `--upload-pack`.
+fn namesRemoteTarget(subcommand: []const u8, rest: []const []const u8) bool {
+    for (rest) |arg| {
+        if (std.mem.eql(u8, arg, "--")) return false;
+        if (std.mem.startsWith(u8, arg, "--")) {
+            const name = arg[0 .. std.mem.indexOfScalar(u8, arg, '=') orelse arg.len];
+            if (name.len < 3) continue;
+            for (remote_target_options) |option| {
+                if (std.mem.startsWith(u8, option, name)) return true;
+            }
+            continue;
+        }
+        if (std.mem.eql(u8, subcommand, "clone") and arg.len > 1 and arg[0] == '-' and
+            std.mem.indexOfScalar(u8, arg, 'u') != null) return true;
+    }
+    return false;
 }
 
 const no_value_options: []const []const u8 = &.{
@@ -289,11 +329,14 @@ pub fn decide(
     defer gpa.free(summary);
     const detail = try detailOf(gpa, ask, argv);
     defer gpa.free(detail);
+    const scope = try std.mem.join(gpa, " ", argv);
+    defer gpa.free(scope);
 
     const outcome = try broker.request(gpa, io, storage, locked, .{
         .action = action,
         .summary = summary,
         .detail = detail,
+        .scope = scope,
         .reason = caller.reason,
         .agent_kind = caller.agent_kind,
         .model_alias = caller.model_alias,
@@ -579,12 +622,12 @@ test "a subcommand that changes state sends a request, and the request names the
 }
 
 test "the rest of a push is the arguments after the subcommand, whatever came before it" {
-    switch (classify(&.{ "git", "-C", "push", "push", "origin", "main" })) {
+    switch (classify(&.{ "git", "-C", "commit", "commit", "-m", "x" })) {
         .ask => |ask| {
-            try testing.expectEqualStrings("push", ask.subcommand);
+            try testing.expectEqualStrings("commit", ask.subcommand);
             try testing.expectEqual(@as(usize, 2), ask.rest.len);
-            try testing.expectEqualStrings("origin", ask.rest[0]);
-            try testing.expectEqualStrings("main", ask.rest[1]);
+            try testing.expectEqualStrings("-m", ask.rest[0]);
+            try testing.expectEqualStrings("x", ask.rest[1]);
         },
         .run_the_real_git => return error.ShouldHaveAsked,
     }
@@ -648,7 +691,11 @@ test "a different spelling of the same subcommand still asks, and an option the 
         const separate: []const []const u8 = &.{ "git", option, "/x", "push" };
         const separate_verdict = classify(separate);
         try testing.expect(separate_verdict == .ask);
-        try testing.expectEqual(@as(?actions.Kind, .git_push), separate_verdict.ask.kind);
+        try testing.expectEqual(Reason.option_not_read, separate_verdict.ask.reason);
+        try testing.expectEqual(@as(?actions.Kind, null), separate_verdict.ask.kind);
+
+        const commit_verdict = classify(&.{ "git", option, "/x", "commit" });
+        try testing.expectEqual(@as(?actions.Kind, .git_commit), commit_verdict.ask.kind);
 
         // `-C=/x` is not a real git spelling, so only the long options get this.
         if (option[1] != '-') continue;
@@ -656,7 +703,7 @@ test "a different spelling of the same subcommand still asks, and an option the 
         defer gpa.free(joined);
         const joined_verdict = classify(&.{ "git", joined, "push" });
         try testing.expect(joined_verdict == .ask);
-        try testing.expectEqual(@as(?actions.Kind, .git_push), joined_verdict.ask.kind);
+        try testing.expectEqual(Reason.option_not_read, joined_verdict.ask.reason);
     }
 
     const piled: []const []const u8 = &.{
@@ -665,7 +712,7 @@ test "a different spelling of the same subcommand still asks, and an option the 
     };
     const piled_verdict = classify(piled);
     try testing.expect(piled_verdict == .ask);
-    try testing.expectEqual(@as(?actions.Kind, .git_push), piled_verdict.ask.kind);
+    try testing.expectEqual(Reason.option_not_read, piled_verdict.ask.reason);
 
     const config_option: []const []const u8 = &.{ "git", "-c", "diff.external=/tmp/mine", "status" };
     const config_verdict = classify(config_option);
@@ -712,6 +759,54 @@ test "the shim tells the user what saying yes to networked git does" {
 
     try testing.expect(run.answer == .approved);
     try testing.expectEqual(Broker.Outcome.approved_by_user, run.answer.approved);
+}
+
+test "an option that names the destination or a remote program does not arm a credential" {
+    const refused: []const []const []const u8 = &.{
+        &.{ "git", "push", "--repo=ssh://h/other.git", "origin", "main" },
+        &.{ "git", "push", "--repo", "other", "origin" },
+        &.{ "git", "push", "--receive-pack=cmd", "origin" },
+        &.{ "git", "push", "--receive=cmd", "origin" },
+        &.{ "git", "fetch", "--upload-pack", "cmd", "origin" },
+        &.{ "git", "pull", "--upload-pack=cmd" },
+        &.{ "git", "ls-remote", "--exec=cmd", "origin" },
+        &.{ "git", "clone", "-u", "cmd", "ssh://h/x.git" },
+        &.{ "git", "clone", "-qu", "cmd", "ssh://h/x.git" },
+    };
+    for (refused) |argv| {
+        switch (classify(argv)) {
+            .run_the_real_git => return error.TestUnexpectedResult,
+            .ask => |ask| {
+                try testing.expectEqual(Reason.option_not_read, ask.reason);
+                try testing.expect(ask.network_option_refused);
+                try testing.expect(!needsNetwork(ask.subcommand));
+            },
+        }
+    }
+
+    const kept: []const []const []const u8 = &.{
+        &.{ "git", "push", "--force", "-u", "origin", "main" },
+        &.{ "git", "fetch", "--recurse-submodules", "origin" },
+        &.{ "git", "clone", "--depth", "1", "ssh://h/x.git" },
+        &.{ "git", "push", "origin", "--", "--repo" },
+    };
+    for (kept) |argv| {
+        const verdict = classify(argv);
+        try testing.expect(verdict == .ask);
+        try testing.expect(!verdict.ask.network_option_refused);
+        try testing.expect(needsNetwork(verdict.ask.subcommand));
+    }
+}
+
+test "a repository chosen with -C does not arm a credential for push" {
+    const argv: []const []const u8 = &.{ "git", "-C", "x", "push" };
+    switch (classify(argv)) {
+        .run_the_real_git => return error.TestUnexpectedResult,
+        .ask => |ask| {
+            try testing.expectEqual(Reason.option_not_read, ask.reason);
+            try testing.expect(!needsNetwork(ask.subcommand));
+        },
+    }
 }
 
 comptime {

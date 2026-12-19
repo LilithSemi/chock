@@ -448,6 +448,80 @@ pub const Store = struct {
         };
     }
 
+    /// Whether the index holds a provider login under this name. Tool secrets
+    /// and provider logins share one set of names in the backing store.
+    pub fn holdsProviderLogin(
+        self: Store,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        name: []const u8,
+        diag: ?*?Diagnostic,
+    ) Error!bool {
+        var index = try self.readIndex(gpa, io, diag);
+        defer index.deinit(gpa);
+        return index.find(name) != null;
+    }
+
+    /// A secret a project grants to a tool or server lives under this key and
+    /// never under a bare name. `put` refuses a provider name that starts
+    /// with the reserved prefix, so the two cannot collide.
+    pub const tool_secret_prefix = reserved_prefix ++ "tool:";
+
+    pub fn toolSecretKey(gpa: std.mem.Allocator, name: []const u8) std.mem.Allocator.Error![]u8 {
+        return std.fmt.allocPrint(gpa, tool_secret_prefix ++ "{s}", .{name});
+    }
+
+    pub fn getToolSecret(
+        self: Store,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        name: []const u8,
+        diag: ?*?Diagnostic,
+    ) Error!?[]u8 {
+        const key = try toolSecretKey(gpa, name);
+        defer gpa.free(key);
+        return self.secrets.get(gpa, io, key, diag);
+    }
+
+    /// Whether a value sits under the bare name that an earlier build used for
+    /// a tool secret. A provider login with that name does not count. The value
+    /// is read only to learn that it exists, and is wiped at once.
+    pub fn holdsOldToolSecret(
+        self: Store,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        name: []const u8,
+    ) bool {
+        if (nameIsReserved(name)) return false;
+        const provider = self.holdsProviderLogin(gpa, io, name, null) catch return false;
+        if (provider) return false;
+        const value = self.secrets.get(gpa, io, name, null) catch return false;
+        const held = value orelse return false;
+        std.crypto.secureZero(u8, held);
+        gpa.free(held);
+        return true;
+    }
+
+    /// Deletes the entry under the old bare name once the new key holds the
+    /// value. A backend that cannot delete leaves the old entry, which nothing reads.
+    pub fn dropOldToolSecret(self: Store, gpa: std.mem.Allocator, io: std.Io, name: []const u8) void {
+        if (!self.holdsOldToolSecret(gpa, io, name)) return;
+        self.secrets.remove(gpa, io, name, null) catch {};
+    }
+
+    pub fn putToolSecret(
+        self: Store,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        name: []const u8,
+        value: []const u8,
+        diag: ?*?Diagnostic,
+    ) Error!void {
+        const key = try toolSecretKey(gpa, name);
+        defer gpa.free(key);
+        return self.secrets.put(gpa, io, key, value, diag);
+    }
+
     pub fn put(
         self: Store,
         gpa: std.mem.Allocator,
@@ -898,6 +972,49 @@ test "storing the same name again replaces it rather than adding a second entry"
     var stored = (try store.get(gpa, testing.io, "aiand", null)).?;
     defer stored.deinit();
     try testing.expectEqualStrings("sk-new", stored.token);
+}
+
+test "a tool secret never reads a provider login, even one the index does not list" {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try tmpDirPath(&dir_buffer, tmp);
+
+    var memory = MemorySecrets{ .gpa = gpa };
+    defer memory.deinit();
+    const store = Store{ .data_dir = dir, .secrets = memory.secrets() };
+
+    try store.put(gpa, testing.io, .{ .name = "aiand", .kind = .aiand, .token = "sk-provider", .stored_ms = 1 }, null);
+    try memory.secrets().put(gpa, testing.io, "orphan", "sk-orphan", null);
+    try store.putToolSecret(gpa, testing.io, "GH_TOKEN", "ghp-tool", null);
+
+    try testing.expect((try store.getToolSecret(gpa, testing.io, "aiand", null)) == null);
+    try testing.expect((try store.getToolSecret(gpa, testing.io, "orphan", null)) == null);
+
+    const held = (try store.getToolSecret(gpa, testing.io, "GH_TOKEN", null)).?;
+    defer gpa.free(held);
+    try testing.expectEqualStrings("ghp-tool", held);
+    try testing.expect((try memory.secrets().get(gpa, testing.io, "GH_TOKEN", null)) == null);
+}
+
+test "an old bare tool secret is found, and a provider login of that name is not" {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try tmpDirPath(&dir_buffer, tmp);
+
+    var memory = MemorySecrets{ .gpa = gpa };
+    defer memory.deinit();
+    const store = Store{ .data_dir = dir, .secrets = memory.secrets() };
+
+    try store.put(gpa, testing.io, .{ .name = "aiand", .kind = .aiand, .token = "sk-provider", .stored_ms = 1 }, null);
+    try memory.secrets().put(gpa, testing.io, "GH_TOKEN", "ghp-old", null);
+
+    try testing.expect(store.holdsOldToolSecret(gpa, testing.io, "GH_TOKEN"));
+    try testing.expect(!store.holdsOldToolSecret(gpa, testing.io, "aiand"));
+    try testing.expect(!store.holdsOldToolSecret(gpa, testing.io, "NOT_THERE"));
 }
 
 test "a provider stored under a name Chock keeps for itself is refused, and nothing is written" {

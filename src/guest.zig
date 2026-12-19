@@ -74,40 +74,62 @@ pub fn main(
     const read_buffer = try gpa.alloc(u8, wire.max_message_bytes + 1);
     defer gpa.free(read_buffer);
 
-    // One turn is one connection. `chock run` is started for each turn and opens
-    // its own channel, so this dials again and waits rather than ending: the
-    // guest belongs to the session, not to the turn.
     var first = true;
     while (true) {
-        const control = dialHost(port) catch |err| switch (err) {
-            error.NobodyThere => {
-                if (first) {
-                    tty.print(
-                        .err,
-                        "chock guest: nothing answered on vsock port {d}. This runs inside a " ++
-                            "microVM Chock started and nowhere else.\n",
-                        .{port},
-                    );
-                    return powerOff(1);
-                }
-                // Between turns nothing is listening, which is the ordinary
-                // case. The host ends this machine when the session is done.
-                sleepMs(between_turns_ms);
-                continue;
-            },
-            error.NoSocket => {
-                tty.print(.err, "chock guest: this build has no vsock ({t}).\n", .{err});
-                return powerOff(1);
-            },
-        };
-        first = false;
-        serveOne(gpa, io, control, read_buffer) catch |err| {
-            tty.print(.err, "chock guest: the turn ended badly: {t}\n", .{err});
-            _ = linux.close(control);
-            return powerOff(1);
-        };
-        _ = linux.close(control);
+        switch (oneTurn(gpa, io, dialHost, port, read_buffer, first)) {
+            .served => first = false,
+            .nobody_there => sleepMs(between_turns_ms),
+            .stop => return powerOff(1),
+        }
     }
+}
+
+/// How the loop reaches the host. A test gives its own, because a guest's own
+/// vsock is not there to dial.
+const Dial = *const fn (port: u32) DialError!std.posix.fd_t;
+
+/// What one pass of the loop did.
+const Turn = enum {
+    served,
+    /// Nothing is listening. Between turns that is the ordinary case, because
+    /// `chock run` is started for each turn and opens its own channel.
+    nobody_there,
+    stop,
+};
+
+/// One turn on one connection. The guest belongs to the session and not to the
+/// turn, so this says whether to wait for another rather than ending.
+fn oneTurn(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    dial: Dial,
+    port: u32,
+    read_buffer: []u8,
+    first: bool,
+) Turn {
+    const control = dial(port) catch |err| switch (err) {
+        error.NobodyThere => {
+            if (!first) return .nobody_there;
+            tty.print(
+                .err,
+                "chock guest: nothing answered on vsock port {d}. This runs inside a " ++
+                    "microVM Chock started and nowhere else.\n",
+                .{port},
+            );
+            return .stop;
+        },
+        error.NoSocket => {
+            tty.print(.err, "chock guest: this build has no vsock ({t}).\n", .{err});
+            return .stop;
+        },
+    };
+    defer _ = linux.close(control);
+
+    serveOne(gpa, io, control, read_buffer) catch |err| {
+        tty.print(.err, "chock guest: the turn ended badly: {t}\n", .{err});
+        return .stop;
+    };
+    return .served;
 }
 
 /// How long to wait before dialling again. Nothing listens between turns, so
@@ -815,4 +837,102 @@ test "the host driver and this program agree, over a real pair of streams" {
     defer said.deinit();
     try testing.expectEqual(@as(?wire.Answer.Ended, null), said.value.ended);
     try testing.expect(std.mem.indexOf(u8, said.value.refusal.?, "named no program") != null);
+}
+
+/// Connections a fake dial hands out, in order. A function pointer carries no
+/// state of its own, so the queue is here.
+var queued_ends: []const std.posix.fd_t = &.{};
+var queued_at: usize = 0;
+var dial_refuses: ?DialError = null;
+
+fn queuedDial(port: u32) DialError!std.posix.fd_t {
+    _ = port;
+    if (dial_refuses) |err| return err;
+    if (queued_at == queued_ends.len) return error.NobodyThere;
+    const fd = queued_ends[queued_at];
+    queued_at += 1;
+    return fd;
+}
+
+fn forgetQueue() void {
+    queued_ends = &.{};
+    queued_at = 0;
+    dial_refuses = null;
+}
+
+/// One connection with a whole request on it and its host side finished, which
+/// is what a turn that ended looks like from in here.
+fn turnWaiting(request: []const u8) ![2]std.posix.fd_t {
+    const fds = try pair();
+    const host = std.Io.File{ .handle = fds[0], .flags = .{ .nonblocking = false } };
+    try host.writeStreamingAll(testing.io, request);
+    _ = linux.shutdown(fds[0], linux.SHUT.WR);
+    return fds;
+}
+
+test "a second turn is served on a second connection, because the guest is not the turn" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var request_buffer: [4096]u8 = undefined;
+    const request = try script(&request_buffer, &.{nothing_to_run});
+
+    const first_turn = try turnWaiting(request);
+    defer _ = linux.close(first_turn[0]);
+    const second_turn = try turnWaiting(request);
+    defer _ = linux.close(second_turn[0]);
+
+    const read_buffer = try gpa.alloc(u8, wire.max_message_bytes + 1);
+    defer gpa.free(read_buffer);
+
+    const ends = [_]std.posix.fd_t{ first_turn[1], second_turn[1] };
+    queued_ends = &ends;
+    queued_at = 0;
+    dial_refuses = null;
+    defer forgetQueue();
+
+    try testing.expectEqual(Turn.served, oneTurn(gpa, io, queuedDial, default_port, read_buffer, true));
+    try testing.expectEqual(Turn.served, oneTurn(gpa, io, queuedDial, default_port, read_buffer, false));
+    try testing.expectEqual(@as(usize, 2), queued_at);
+
+    // Nothing is listening now, which between turns is a wait and not an end.
+    try testing.expectEqual(Turn.nobody_there, oneTurn(gpa, io, queuedDial, default_port, read_buffer, false));
+
+    // Both hosts were answered, so the second turn really ran.
+    for ([_]std.posix.fd_t{ first_turn[0], second_turn[0] }) |host_end| {
+        const host = std.Io.File{ .handle = host_end, .flags = .{ .nonblocking = false } };
+        var answer_buffer: [8192]u8 = undefined;
+        var answers = host.reader(io, &answer_buffer);
+        const hello = try answers.interface.takeDelimiterInclusive('\n');
+        try testing.expectEqualStrings(wire.hello_line, hello);
+        const said = try wire.read(wire.Answer, gpa, &answers.interface);
+        defer said.deinit();
+        try testing.expect(std.mem.indexOf(u8, said.value.refusal.?, "named no program") != null);
+    }
+}
+
+test "nothing listening before the first turn stops the machine, and between turns it does not" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var said: tty.Capture = undefined;
+    said.start(io, gpa);
+    defer said.stop(io);
+
+    const read_buffer = try gpa.alloc(u8, 64);
+    defer gpa.free(read_buffer);
+
+    forgetQueue();
+    defer forgetQueue();
+
+    try testing.expectEqual(Turn.nobody_there, oneTurn(gpa, io, queuedDial, default_port, read_buffer, false));
+    try testing.expectEqualStrings("", said.err());
+
+    try testing.expectEqual(Turn.stop, oneTurn(gpa, io, queuedDial, default_port, read_buffer, true));
+    try testing.expect(std.mem.indexOf(u8, said.err(), "nothing answered on vsock port 1024") != null);
+    said.clear();
+
+    dial_refuses = error.NoSocket;
+    try testing.expectEqual(Turn.stop, oneTurn(gpa, io, queuedDial, default_port, read_buffer, false));
+    try testing.expect(std.mem.indexOf(u8, said.err(), "no vsock") != null);
 }

@@ -237,6 +237,7 @@ syntax and the full order the layers fold in.
     .nix = .{
         .max_object_bytes = "16MiB",
         .max_session_bytes = "256MiB",
+        .max_store_bytes = "16GiB",
     },
 }
 ```

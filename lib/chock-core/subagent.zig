@@ -593,17 +593,19 @@ pub const Table = struct {
         }
         const lease = readLease(allocator, io, self.dir.?, child_session) catch return;
         defer freeLease(allocator, lease);
+        // The pid came off disk, so it is kept only when it is a group leader.
+        const adopted: durable.Pid = if (durable.isSupervisorLeader(lease.supervisor_pid)) lease.supervisor_pid else 0;
         writeLeaseValue(self.gpa, io, self.dir.?, .{
             .child_session = lease.child_session,
             .agent_kind = lease.agent_kind,
             .scratchpad_path = lease.scratchpad_path,
-            .supervisor_pid = lease.supervisor_pid,
+            .supervisor_pid = adopted,
             .owner_pid = durable.currentPid(),
             .cancel_requested = lease.cancel_requested,
         }) catch return error.OutOfMemory;
         try self.supervisors.append(self.gpa, .{
             .child_session = try self.gpa.dupe(u8, child_session),
-            .pid = lease.supervisor_pid,
+            .pid = adopted,
         });
         self.started += 1;
     }
@@ -617,15 +619,20 @@ pub const Table = struct {
         const lease = readLease(allocator, io, self.dir orelse return false, child_session) catch return false;
         defer freeLease(allocator, lease);
         if (lease.owner_pid != durable.currentPid()) return false;
+        var supervisor: durable.Pid = 0;
+        for (self.supervisors.items) |one| {
+            if (std.mem.eql(u8, one.child_session, child_session)) supervisor = one.pid;
+        }
+        if (supervisor <= 0) return false;
         writeLeaseValue(allocator, io, self.dir.?, .{
             .child_session = lease.child_session,
             .agent_kind = lease.agent_kind,
             .scratchpad_path = lease.scratchpad_path,
-            .supervisor_pid = lease.supervisor_pid,
+            .supervisor_pid = supervisor,
             .owner_pid = lease.owner_pid,
             .cancel_requested = true,
         }) catch return false;
-        durable.terminate(lease.supervisor_pid);
+        durable.terminate(supervisor);
         return true;
     }
 

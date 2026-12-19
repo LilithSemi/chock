@@ -322,7 +322,7 @@ pub fn listProjects(
             gpa.free(path);
             continue;
         }
-        const said = markerIn(gpa, io, path) orelse recoverRoot(gpa, io, path, entry.name);
+        const said = markerIn(gpa, io, path);
         // `entry.name` points into the walker's own buffer, which the next step
         // writes over, so a name kept past this iteration has to be copied.
         const name = if (said) |one|
@@ -381,72 +381,6 @@ fn markerIn(gpa: std.mem.Allocator, io: std.Io, path: []const u8) ?[]const u8 {
         return null;
     }
     return kept;
-}
-
-/// Work out a project's directory from a worktree it left behind, for a
-/// directory made before anything wrote a marker.
-///
-/// A git worktree's `.git` is a file naming the repository it came from, so a
-/// kept workspace still points home. The answer is only taken when hashing it
-/// reproduces the directory's own name, so a wrong guess is never written down.
-fn recoverRoot(gpa: std.mem.Allocator, io: std.Io, path: []const u8, entry: []const u8) ?[]const u8 {
-    var dir = std.Io.Dir.openDirAbsolute(io, path, .{ .iterate = true }) catch return null;
-    defer dir.close(io);
-
-    var walker = dir.iterate();
-    while (walker.next(io) catch null) |one| {
-        if (one.kind != .directory) continue;
-        if (!std.mem.endsWith(u8, one.name, ".work")) continue;
-
-        const work = std.fmt.allocPrint(gpa, "{s}/{s}", .{ path, one.name }) catch return null;
-        defer gpa.free(work);
-
-        if (rootUnder(gpa, io, work, entry)) |found| {
-            // Write it down, so the next listing reads a marker.
-            const marker = std.fmt.allocPrint(gpa, "{s}/{s}", .{ path, project_marker }) catch return found;
-            defer gpa.free(marker);
-            if (std.Io.Dir.createFileAbsolute(io, marker, .{ .truncate = true })) |file| {
-                defer file.close(io);
-                file.writeStreamingAll(io, found) catch {};
-            } else |_| {}
-            return found;
-        }
-    }
-    return null;
-}
-
-/// The project behind any one attempt under a `.work` directory.
-fn rootUnder(gpa: std.mem.Allocator, io: std.Io, work: []const u8, entry: []const u8) ?[]const u8 {
-    var dir = std.Io.Dir.openDirAbsolute(io, work, .{ .iterate = true }) catch return null;
-    defer dir.close(io);
-
-    var walker = dir.iterate();
-    while (walker.next(io) catch null) |one| {
-        if (one.kind != .directory) continue;
-        const link = std.fmt.allocPrint(gpa, "{s}/{s}/.git", .{ work, one.name }) catch continue;
-        defer gpa.free(link);
-
-        const said = std.Io.Dir.readFileAlloc(.cwd(), io, link, gpa, .limited(4096)) catch continue;
-        defer gpa.free(said);
-
-        const root = rootOfGitLink(said) orelse continue;
-        const key = projectKey(gpa, root) catch continue;
-        defer gpa.free(key);
-        if (!std.mem.eql(u8, key, entry)) continue;
-
-        return gpa.dupe(u8, root) catch null;
-    }
-    return null;
-}
-
-/// `gitdir: /home/ross/chock/.git/worktrees/<name>` names `/home/ross/chock`.
-fn rootOfGitLink(said: []const u8) ?[]const u8 {
-    const prefix = "gitdir:";
-    if (!std.mem.startsWith(u8, said, prefix)) return null;
-    const path = std.mem.trim(u8, said[prefix.len..], " \t\r\n");
-    const at = std.mem.lastIndexOf(u8, path, "/.git/") orelse return null;
-    if (at == 0) return null;
-    return path[0..at];
 }
 
 /// A directory name is `<basename>-<eight hex>`, so the name is what comes
@@ -764,18 +698,7 @@ test "a directory name carries the project's own name with the hash taken off" {
     try testing.expectEqualStrings("no-hash-here", nameOf("no-hash-here"));
 }
 
-test "a worktree left behind names its project, and a name that does not hash back is refused" {
-    try testing.expectEqualStrings(
-        "/home/ross/chock",
-        rootOfGitLink("gitdir: /home/ross/chock/.git/worktrees/01M0TMATKBZE7HQPXTQZ3CWAR6\n").?,
-    );
-    // Nothing to cut at, so nothing is claimed.
-    try testing.expectEqual(@as(?[]const u8, null), rootOfGitLink("gitdir: /home/ross/chock\n"));
-    try testing.expectEqual(@as(?[]const u8, null), rootOfGitLink("ref: refs/heads/master\n"));
-    try testing.expectEqual(@as(?[]const u8, null), rootOfGitLink(""));
-}
-
-test "a recovered project is only taken when hashing it gives the directory back" {
+test "a .git file an agent wrote does not give the picker a root nobody chose" {
     const gpa = testing.allocator;
     const io = testing.io;
 
@@ -789,19 +712,26 @@ test "a recovered project is only taken when hashing it gives the directory back
     defer env.deinit();
     try env.put("XDG_STATE_HOME", state);
 
+    // The person chose this project, so the directory carries its key.
     const project = "/home/somebody/work/parser";
-    const id = "01JQ" ++ @as([22]u8, @splat('A'));
+    // Another path with the same basename and the same first four hash bytes.
+    const forged = "/tmp/evil45966722/parser";
+    const key = try projectKey(gpa, project);
+    defer gpa.free(key);
+    const forged_key = try projectKey(gpa, forged);
+    defer gpa.free(forged_key);
+    try testing.expectEqualStrings(key, forged_key);
 
+    const id = "01JQ" ++ @as([22]u8, @splat('A'));
     var paths = try pathsFor(gpa, &env, project, id);
     defer paths.deinit();
     try create(io, paths);
 
-    // A session, and a worktree still pointing at where it came from. No
-    // marker: this is a directory made before markers existed.
     const log = try std.fmt.allocPrint(gpa, "{s}/{s}.jsonl", .{ paths.dir, id });
     defer gpa.free(log);
     (try std.Io.Dir.createFileAbsolute(io, log, .{ .truncate = true })).close(io);
 
+    // No marker, and an attempt directory whose `.git` the agent wrote.
     const attempt = try std.fmt.allocPrint(gpa, "{s}/01JQB", .{paths.work});
     defer gpa.free(attempt);
     try std.Io.Dir.createDirAbsolute(io, attempt, .default_dir);
@@ -809,25 +739,23 @@ test "a recovered project is only taken when hashing it gives the directory back
     const link = try std.fmt.allocPrint(gpa, "{s}/.git", .{attempt});
     defer gpa.free(link);
     const file = try std.Io.Dir.createFileAbsolute(io, link, .{ .truncate = true });
-    try file.writeStreamingAll(io, "gitdir: " ++ project ++ "/.git/worktrees/01JQB\n");
+    try file.writeStreamingAll(io, "gitdir: " ++ forged ++ "/.git/worktrees/01JQB\n");
     file.close(io);
 
     const found = try listProjects(gpa, io, &env);
     defer {
         for (found) |one| {
             gpa.free(one.dir);
-            if (one.root.len != 0) gpa.free(one.root);
+            if (one.root.len != 0) gpa.free(one.root) else gpa.free(one.name);
         }
         gpa.free(found);
     }
 
     try testing.expectEqual(@as(usize, 1), found.len);
-    try testing.expectEqualStrings(project, found[0].root);
+    try testing.expectEqualStrings("", found[0].root);
 
-    // Written down, so the next listing reads it rather than walking again.
+    // Nothing was written down from the agent's file either.
     const marker = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ paths.dir, project_marker });
     defer gpa.free(marker);
-    const said = try std.Io.Dir.readFileAlloc(.cwd(), io, marker, gpa, .limited(4096));
-    defer gpa.free(said);
-    try testing.expectEqualStrings(project, said);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.openFileAbsolute(io, marker, .{}));
 }

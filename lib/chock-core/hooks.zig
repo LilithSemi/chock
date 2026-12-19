@@ -9,6 +9,7 @@
 //! so a hook cannot widen what a policy decided.
 
 const std = @import("std");
+const project_file = @import("project_file.zig");
 
 const frontmatter = @import("frontmatter.zig");
 const tools = @import("tools.zig");
@@ -503,10 +504,7 @@ pub const Diagnostic = struct {
                 "{s}: the file is larger than {d} bytes",
                 .{ self.source, bound },
             ),
-            .read_failed => |err| try writer.print(
-                "{s}: the file could not be read: {t}",
-                .{ self.source, err },
-            ),
+            .read_failed => |err| try project_file.printReadFailure(writer, self.source, err),
         }
     }
 };
@@ -558,14 +556,7 @@ pub fn load(
     const path = try std.fs.path.join(gpa, &.{ project_root, file_name });
     defer gpa.free(path);
 
-    const source = std.Io.Dir.cwd().readFileAllocOptions(
-        io,
-        path,
-        gpa,
-        .limited(max_file_bytes),
-        .of(u8),
-        0,
-    ) catch |err| switch (err) {
+    const source = project_file.readAllocSentinel(gpa, io, path, .limited(max_file_bytes), 0) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.FileNotFound, error.NotDir => return .{},
         error.StreamTooLong => {

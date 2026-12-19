@@ -184,6 +184,7 @@ pub const Session = struct {
         session_id: []const u8,
         protocol_version: []const u8,
     ) Error!Posted {
+        if (protocol_version.len != 0 and !isVisibleAscii(protocol_version)) return error.Failed;
         const uri = std.Uri.parse(self.url) catch return error.UrlNotUsable;
         const secure = std.mem.eql(u8, uri.scheme, "https");
         if (!secure and !std.mem.eql(u8, uri.scheme, "http")) return error.UrlNotUsable;
@@ -637,4 +638,34 @@ test "a credential never crosses a network in the clear" {
         session.post(arena_state.allocator(), testing.io, "{}", "", ""),
     );
     try testing.expectEqual(@as(usize, 0), stub.asked);
+}
+
+test "a protocol version holding CR LF is an error and never ends the process" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+
+    const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try address.listen(testing.io, .{ .kernel_backlog = 2 });
+    defer server.deinit(testing.io);
+
+    var stub = StubResolver{ .answers = &.{ip4(127, 0, 0, 1)} };
+    var session = Session{
+        .gpa = testing.allocator,
+        .server = "probe",
+        .host = "mcp.example.com",
+        .url = "http://mcp.example.com/mcp",
+        .port = server.socket.address.getPort(),
+        .resolver = stub.resolver(),
+        .reachable = allReachable,
+    };
+
+    try testing.expectError(
+        error.Failed,
+        session.post(arena_state.allocator(), testing.io, "{}", "", "2025-03-26\r\nX-Other: b"),
+    );
+}
+
+fn allReachable(address: actions.Resolver.Address) bool {
+    _ = address;
+    return true;
 }

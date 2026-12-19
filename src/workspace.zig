@@ -1360,7 +1360,12 @@ fn selectOverlay(
         const old_path = std.fs.path.join(arena, &.{ project_root, one.path }) catch return Exit.faulted.code();
         const new_path = std.fs.path.join(arena, &.{ overlay.upper, one.path }) catch return Exit.faulted.code();
         const old_bytes = std.Io.Dir.cwd().readFileAlloc(io, old_path, arena, .limited(16 * 1024 * 1024)) catch return Exit.usage.code();
-        const new_bytes = std.Io.Dir.cwd().readFileAlloc(io, new_path, arena, .limited(16 * 1024 * 1024)) catch return Exit.usage.code();
+        const new_bytes = readUpperNoFollow(arena, io, new_path) catch |err| {
+            if (err == error.NotRegular) {
+                tty.print(.err, "chock workspace select: {s} is a link or not a regular file in the overlay, so it is file-atomic and has no selectable text hunks.\n", .{one.path});
+            }
+            return Exit.usage.code();
+        };
         var patch = ziggit.diffBlobs(gpa, one.path, one.path, old_bytes, new_bytes, .{}) catch return Exit.usage.code();
         if (patch.binary) {
             patch.deinit(gpa);
@@ -1400,7 +1405,7 @@ fn selectOverlay(
     for (report.changed) |one| {
         if (one.kind == .deleted or !pathSelected(selected.items, one.path)) continue;
         const source_path = std.fs.path.join(arena, &.{ overlay.upper, one.path }) catch continue;
-        const bytes = std.Io.Dir.cwd().readFileAlloc(io, source_path, arena, .limited(16 * 1024 * 1024)) catch continue;
+        const bytes = readUpperNoFollow(arena, io, source_path) catch continue;
         if (std.mem.indexOfScalar(u8, bytes, 0) != null) binary_files += 1;
     }
 
@@ -1417,8 +1422,13 @@ fn selectOverlay(
         const old_bytes = std.Io.Dir.cwd().readFileAlloc(io, old_path, arena, .limited(16 * 1024 * 1024)) catch return Exit.faulted.code();
         const contents = applySelectedHunks(arena, old_bytes, one.patch.hunks, options, one.path) catch return Exit.faulted.code();
         const target = std.fs.path.join(arena, &.{ destination, chock_workspace.overlay.carried_files_name, one.path }) catch return Exit.faulted.code();
-        var file = std.Io.Dir.createFileAbsolute(io, target, .{ .truncate = true }) catch return Exit.faulted.code();
+        var file = std.Io.Dir.cwd().openFile(io, target, .{
+            .mode = .write_only,
+            .follow_symlinks = false,
+            .allow_directory = false,
+        }) catch return Exit.faulted.code();
         defer file.close(io);
+        file.setLength(io, 0) catch return Exit.faulted.code();
         file.writeStreamingAll(io, contents) catch return Exit.faulted.code();
     }
     const accepted = selectionNames(arena, options.paths, options.hunks) catch return Exit.faulted.code();
@@ -1439,6 +1449,25 @@ fn selectOverlay(
     tty.print(.plain, "chock workspace select: selected overlay work is in {s}.\n", .{destination});
     tty.out(.plain, "Nothing in the project was overwritten. Undo with: chock workspace undo {s}\n", .{session_id});
     return Exit.finished.code();
+}
+
+/// Reads a file of the overlay's upper layer. A link there is the agent's
+/// own and names a host path, so it is never followed.
+fn readUpperNoFollow(arena: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
+    const file = std.Io.Dir.cwd().openFile(io, path, .{
+        .follow_symlinks = false,
+        .allow_directory = false,
+    }) catch |err| switch (err) {
+        error.SymLinkLoop => return error.NotRegular,
+        else => |other| return other,
+    };
+    defer file.close(io);
+    if ((try file.stat(io)).kind != .file) return error.NotRegular;
+    var reader = file.reader(io, &.{});
+    return reader.interface.allocRemaining(arena, .limited(16 * 1024 * 1024)) catch |err| switch (err) {
+        error.ReadFailed => return reader.err.?,
+        error.OutOfMemory, error.StreamTooLong => |other| return other,
+    };
 }
 
 fn overlayChanged(changed: []const chock_workspace.overlay.ChangedFile, path: []const u8) bool {
@@ -1500,6 +1529,43 @@ test "selected overlay hunks preserve every unselected part of the base" {
     try testing.expect(std.mem.indexOf(u8, result, "new-a") != null);
     try testing.expect(std.mem.indexOf(u8, result, "old-b") != null);
     try testing.expect(std.mem.indexOf(u8, result, "new-b") == null);
+}
+
+test "a hunk selected on a symlink in the upper layer leaves the link's target unchanged" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(testing.io, &buffer);
+    const base = try arena.dupe(u8, buffer[0..len]);
+
+    const session_id = "01JQ" ++ @as([22]u8, @splat('A'));
+    const base_text = "one\nold-a\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\neleven\ntwelve\nthirteen\nfourteen\nfifteen\nsixteen\nseventeen\nold-b\nnineteen\ntwenty\n";
+    const host_text = "one\nnew-a\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\neleven\ntwelve\nthirteen\nfourteen\nfifteen\nsixteen\nseventeen\nnew-b\nnineteen\ntwenty\n";
+    try tmp.dir.createDirPath(testing.io, "project");
+    try tmp.dir.createDirPath(testing.io, "sessions/" ++ session_id ++ ".work/a1/upper");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "project/notes.txt", .data = base_text });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "host.txt", .data = host_text });
+    const host_path = try std.fmt.allocPrint(arena, "{s}/host.txt", .{base});
+    try tmp.dir.symLink(testing.io, host_path, "sessions/" ++ session_id ++ ".work/a1/upper/notes.txt", .{});
+
+    const project_root = try std.fmt.allocPrint(arena, "{s}/project", .{base});
+    const session_dir = try std.fmt.allocPrint(arena, "{s}/sessions", .{base});
+    const log_path = try std.fmt.allocPrintSentinel(arena, "{s}/{s}.jsonl", .{ session_dir, session_id }, 0);
+
+    _ = selectOverlay(arena, testing.allocator, testing.io, project_root, session_dir, session_id, .{
+        .kind = .overlay,
+        .attempt = "a1",
+        .base_commit = "",
+    }, .{ .hunks = &.{.{ .path = "notes.txt", .number = 1 }} }, log_path);
+
+    var read_buffer: [256]u8 = undefined;
+    const after = try tmp.dir.readFile(testing.io, "host.txt", &read_buffer);
+    try testing.expectEqualStrings(host_text, after);
 }
 
 pub fn undoSelection(

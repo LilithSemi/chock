@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const index = @import("index.zig");
+const project_file = @import("project_file.zig");
 
 pub const file_name = "AGENTS.md";
 
@@ -77,6 +78,9 @@ pub const Loaded = struct {
     subtrees: []const index.Entry = &.{},
     subtrees_left_out: usize = 0,
     files: []const ReadFile = &.{},
+    /// Project files that are a link or not a regular file. A project file
+    /// is read in place only, so these reach no prompt.
+    refused: []const index.Entry = &.{},
 };
 
 pub const Error = std.mem.Allocator.Error;
@@ -106,11 +110,14 @@ pub fn load(
     var files: std.ArrayList(ReadFile) = .empty;
     errdefer files.deinit(allocator);
 
+    var refused: std.ArrayList(index.Entry) = .empty;
+    errdefer refused.deinit(allocator);
+
     var loaded: Loaded = .{};
 
     if (config_dir) |dir| {
         const path = try std.fs.path.join(allocator, &.{ dir, file_name });
-        if (try readBounded(allocator, io, path)) |read| {
+        if (try readBounded(allocator, io, path, false, null)) |read| {
             loaded.operator = .{
                 .layer = .operator,
                 .path = path,
@@ -127,7 +134,7 @@ pub fn load(
         var blocks = try allocator.alloc(Block, given.len);
         errdefer allocator.free(blocks);
         for (given, 0..) |path, index_of| {
-            const read = try readBounded(allocator, io, path) orelse {
+            const read = try readBounded(allocator, io, path, false, null) orelse {
                 if (given_diag) |slot| slot.* = .{ .path = path };
                 return error.GivenFileUnreadable;
             };
@@ -145,7 +152,7 @@ pub fn load(
     {
         const path = try std.fs.path.join(allocator, &.{ project_root, file_name });
         defer allocator.free(path);
-        if (try readBounded(allocator, io, path)) |read| {
+        if (try readBounded(allocator, io, path, true, &refused)) |read| {
             loaded.project = .{
                 .layer = .project,
                 .path = file_name,
@@ -160,7 +167,7 @@ pub fn load(
         var blocks = try allocator.alloc(Block, project_named.len);
         errdefer allocator.free(blocks);
         for (project_named, 0..) |path, index_of| {
-            const read = try readBounded(allocator, io, path) orelse {
+            const read = try readBounded(allocator, io, path, true, null) orelse {
                 if (project_named_diag) |slot| slot.* = .{ .path = path };
                 return error.ProjectNamedFileUnreadable;
             };
@@ -175,11 +182,12 @@ pub fn load(
         loaded.project_named = blocks;
     }
 
-    const found = try scanSubtrees(allocator, io, project_root, &files);
+    const found = try scanSubtrees(allocator, io, project_root, &files, &refused);
     loaded.subtrees = found.entries;
     loaded.subtrees_left_out = found.left_out;
 
     loaded.files = try files.toOwnedSlice(allocator);
+    loaded.refused = try refused.toOwnedSlice(allocator);
     return loaded;
 }
 
@@ -190,36 +198,27 @@ const BoundedRead = struct {
     hash: [64]u8,
 };
 
-fn readBounded(allocator: std.mem.Allocator, io: std.Io, path: []const u8) Error!?BoundedRead {
-    const whole = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(max_block_bytes + 1)) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.StreamTooLong => return try readFront(allocator, io, path),
-        else => return null,
+/// A project file is opened without following a link. `refused` collects the
+/// path of one that is a link or not a regular file.
+fn readBounded(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    project: bool,
+    refused: ?*std.ArrayList(index.Entry),
+) Error!?BoundedRead {
+    const file = (if (project)
+        project_file.open(io, path)
+    else
+        std.Io.Dir.cwd().openFile(io, path, .{ .allow_directory = false })) catch |err| {
+        if (project and project_file.isRefused(err)) {
+            if (refused) |list| try list.append(allocator, .{ .name = try allocator.dupe(u8, path), .description = "" });
+        }
+        return null;
     };
-    return .{
-        .text = whole,
-        .truncated = false,
-        .total_bytes = whole.len,
-        .hash = hashOf(whole),
-    };
-}
-
-fn hashOf(bytes: []const u8) [64]u8 {
-    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
-    return std.fmt.bytesToHex(digest, .lower);
-}
-
-fn readFront(allocator: std.mem.Allocator, io: std.Io, path: []const u8) Error!?BoundedRead {
-    var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return null;
     defer file.close(io);
 
-    const total: usize = blk: {
-        const stat = file.stat(io) catch break :blk 0;
-        break :blk std.math.cast(usize, stat.size) orelse 0;
-    };
-
-    var text = try allocator.alloc(u8, max_block_bytes);
+    var text = try allocator.alloc(u8, max_block_bytes + 1);
     errdefer allocator.free(text);
 
     var filled: usize = 0;
@@ -228,27 +227,39 @@ fn readFront(allocator: std.mem.Allocator, io: std.Io, path: []const u8) Error!?
         if (n == 0) break;
         filled += n;
     }
-    if (filled != text.len) text = try allocator.realloc(text, filled);
+    if (filled <= max_block_bytes) {
+        text = try allocator.realloc(text, filled);
+        return .{ .text = text, .truncated = false, .total_bytes = filled, .hash = hashOf(text) };
+    }
 
     // The rest of the file reaches no prompt and still reaches the digest, so
     // an edit past the bound shows.
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     hasher.update(text);
+    var total = filled;
     var rest: [4096]u8 = undefined;
     while (true) {
         const n = file.readStreaming(io, &.{&rest}) catch break;
         if (n == 0) break;
         hasher.update(rest[0..n]);
+        total += n;
     }
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     hasher.final(&digest);
 
+    text = try allocator.realloc(text, max_block_bytes);
     return .{
         .text = text,
         .truncated = true,
-        .total_bytes = if (total > filled) total else filled,
+        .total_bytes = total,
         .hash = std.fmt.bytesToHex(digest, .lower),
     };
+}
+
+fn hashOf(bytes: []const u8) [64]u8 {
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    return std.fmt.bytesToHex(digest, .lower);
 }
 
 const Scanned = struct {
@@ -261,6 +272,7 @@ fn scanSubtrees(
     io: std.Io,
     project_root: []const u8,
     files: *std.ArrayList(ReadFile),
+    refused: *std.ArrayList(index.Entry),
 ) Error!Scanned {
     var root = std.Io.Dir.cwd().openDir(io, project_root, .{ .iterate = true }) catch
         return .{ .entries = &.{}, .left_out = 0 };
@@ -281,9 +293,13 @@ fn scanSubtrees(
             walker.enter(io, entry) catch {};
             continue;
         }
-        if (entry.kind != .file) continue;
         if (!std.mem.eql(u8, entry.basename, file_name)) continue;
         if (std.mem.eql(u8, entry.path, file_name)) continue;
+        if (entry.kind == .sym_link) {
+            try refused.append(allocator, .{ .name = try allocator.dupe(u8, entry.path), .description = "" });
+            continue;
+        }
+        if (entry.kind != .file) continue;
 
         if (entries.items.len >= max_subtree_entries) {
             left_out += 1;
@@ -296,7 +312,7 @@ fn scanSubtrees(
         const absolute = try std.fs.path.join(allocator, &.{ project_root, relative });
         defer allocator.free(absolute);
 
-        const read = (try readBounded(allocator, io, absolute)) orelse {
+        const read = (try readBounded(allocator, io, absolute, true, refused)) orelse {
             allocator.free(relative);
             continue;
         };
@@ -700,4 +716,44 @@ test "a file longer than the bound is digested whole, so an edit past the bound 
     const second = try load(second_state.allocator(), io, null, root, &.{}, null, &.{}, null);
     try testing.expectEqualStrings(first.project.?.text, second.project.?.text);
     try testing.expect(!std.mem.eql(u8, &first.files[0].hash, &second.files[0].hash));
+}
+
+test "an AGENTS.md that is a symlink loads no project block" {
+    const allocator = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeAt(testing.io, tmp.dir, "secret.key", "private key material\n");
+    try tmp.dir.symLink(testing.io, "secret.key", file_name, .{});
+
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try absolutePath(&buffer, testing.io, tmp.dir);
+
+    const loaded = try load(arena, testing.io, null, root, &.{}, null, &.{}, null);
+    try testing.expect(loaded.project == null);
+    try testing.expectEqual(@as(usize, 0), loaded.files.len);
+    try testing.expectEqual(@as(usize, 1), loaded.refused.len);
+    try testing.expectEqualStrings(file_name, std.fs.path.basename(loaded.refused[0].name));
+}
+
+test "a subtree AGENTS.md that is a symlink is refused and not listed" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeAt(testing.io, tmp.dir, "secret.key", "private key material\n");
+    try tmp.dir.createDirPath(testing.io, "sub");
+    try tmp.dir.symLink(testing.io, "../secret.key", "sub/" ++ file_name, .{});
+
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try absolutePath(&buffer, testing.io, tmp.dir);
+
+    const loaded = try load(arena, testing.io, null, root, &.{}, null, &.{}, null);
+    try testing.expectEqual(@as(usize, 0), loaded.subtrees.len);
+    try testing.expectEqual(@as(usize, 1), loaded.refused.len);
 }

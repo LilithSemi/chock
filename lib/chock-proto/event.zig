@@ -683,6 +683,8 @@ pub const ApprovalRequest = struct {
     review: ReviewVerdict = .none,
     review_note: []const u8 = "",
     source: []const u8 = "",
+    /// What a session grant covers beyond the action, such as the remote and ref of a push. Empty means the action alone.
+    scope: []const u8 = "",
     extra: Extra = .{},
 
     const forward = ForwardCompatible(@This());

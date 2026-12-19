@@ -18,7 +18,15 @@ pub const max_action_bytes: usize =
     max_segments * (1 + 3 * max_segment_bytes);
 
 pub fn buildActionInto(buffer: []u8, attr_path: []const []const u8) ?[]const u8 {
-    return writeAction(buffer, build_prefix, attr_path);
+    const action = writeAction(buffer, build_prefix, attr_path) orelse return null;
+    if (!std.mem.eql(u8, attr_path[0], "flake")) return action;
+
+    // An attribute whose first name is "flake" would read as the flake rule space. Prefix it with a percent sign so the two stay apart.
+    const first = build_prefix.len + 1;
+    const rest = action[first + "flake".len ..];
+    std.mem.copyBackwards(u8, buffer[first + "%flake".len ..][0..rest.len], rest);
+    @memcpy(buffer[first..][0.."%flake".len], "%flake");
+    return buffer[0 .. first + "%flake".len + rest.len];
 }
 
 pub fn flakeActionInto(buffer: []u8, flake_ref: []const u8) ?[]const u8 {
@@ -202,4 +210,17 @@ test "a buffer too small to hold the action answers null" {
     var too_small: [4]u8 = undefined;
     try testing.expect(buildActionInto(&too_small, &.{"default"}) == null);
     try testing.expect(flakeActionInto(&too_small, "github:NixOS/nixpkgs") == null);
+}
+
+test "an attribute named flake does not share the action of a flake reference" {
+    var attribute: [max_action_bytes]u8 = undefined;
+    var flake: [max_action_bytes]u8 = undefined;
+
+    const built = buildActionInto(&attribute, &.{ "flake", "github", "NixOS", "nixpkgs" }).?;
+    const named = flakeActionInto(&flake, "github:NixOS/nixpkgs").?;
+    try testing.expect(!std.mem.eql(u8, built, named));
+    try testing.expectEqualStrings("nix.build.%flake.github.NixOS.nixpkgs", built);
+
+    const later = buildActionInto(&attribute, &.{ "packages", "flake" }).?;
+    try testing.expectEqualStrings("nix.build.packages.flake", later);
 }

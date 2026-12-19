@@ -37,7 +37,7 @@ test "every call the guest's filesystem server makes has a row, and the filter p
             try std.testing.expectEqualStrings("", message);
             return error.CannotRead;
         };
-        if (std.mem.eql(u8, name, "openFileAbsolute")) opened = true;
+        if (std.mem.eql(u8, name, "openFile")) opened = true;
         if (std.mem.eql(u8, name, "readPositionalAll")) read = true;
 
         var row: ?roles.FilesystemCaller = null;

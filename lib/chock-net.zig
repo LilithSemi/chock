@@ -47,6 +47,7 @@ pub const vm_wire = @import("chock-net/vm/wire.zig");
 pub const vm_shares = @import("chock-net/vm/shares.zig");
 pub const vm_confine = @import("chock-net/vm/confine.zig");
 pub const vm_driver = @import("chock-net/vm/driver.zig");
+pub const vm_stop = @import("chock-net/vm/stop.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());

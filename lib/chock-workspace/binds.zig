@@ -7,6 +7,7 @@ const std = @import("std");
 const policy = @import("chock-policy");
 const palisade = @import("palisade");
 const worktree_mod = @import("worktree.zig");
+const confine = @import("confine.zig");
 
 pub const Mount = palisade.linux.namespace.Mount;
 pub const Resolved = policy.workspace.Resolved;
@@ -168,6 +169,11 @@ fn copyTree(
         const reason = try std.fmt.allocPrint(gpa, "making {s} failed: {t}", .{ to, err });
         return worktree_mod.Worktree.recordSkip(report, gpa, named, reason);
     };
+    var to_dir = std.Io.Dir.openDirAbsolute(io, to, .{}) catch |err| {
+        const reason = try std.fmt.allocPrint(gpa, "opening {s} failed: {t}", .{ to, err });
+        return worktree_mod.Worktree.recordSkip(report, gpa, named, reason);
+    };
+    defer to_dir.close(io);
 
     var walker = dir.walk(gpa) catch |err| {
         const reason = try std.fmt.allocPrint(gpa, "reading {s} failed: {t}", .{ from, err });
@@ -188,18 +194,21 @@ fn copyTree(
         const entry = next orelse break;
         const shown = try std.fs.path.join(gpa, &.{ named, entry.path });
         defer gpa.free(shown);
-        const source = try std.fs.path.join(gpa, &.{ from, entry.path });
-        defer gpa.free(source);
-        const target = try std.fs.path.join(gpa, &.{ to, entry.path });
-        defer gpa.free(target);
 
         switch (entry.kind) {
-            .directory => std.Io.Dir.cwd().createDirPath(io, target) catch |err| {
-                const reason = try std.fmt.allocPrint(gpa, "making {s} failed: {t}", .{ target, err });
+            .directory => if (confine.openDirBelow(io, to_dir, entry.path)) |made| {
+                made.close(io);
+            } else |err| {
+                const reason = try std.fmt.allocPrint(gpa, "making the directory failed: {t}", .{err});
                 try worktree_mod.Worktree.recordSkip(report, gpa, shown, reason);
             },
-            .file => try worktree_mod.Worktree.copyRegularFile(gpa, io, shown, source, target, true, report),
-            .sym_link => try worktree_mod.Worktree.recreateSymlink(gpa, io, shown, source, target, true, report),
+            .file => if (confine.copyFileBelow(io, entry.dir, entry.basename, to_dir, entry.path)) {
+                try report.added.append(gpa, try gpa.dupe(u8, shown));
+            } else |err| {
+                const reason = try std.fmt.allocPrint(gpa, "copying failed: {t}", .{err});
+                try worktree_mod.Worktree.recordSkip(report, gpa, shown, reason);
+            },
+            .sym_link => try carryLink(gpa, io, entry, to_dir, shown, report),
             else => |kind| {
                 const reason = try std.fmt.allocPrint(
                     gpa,
@@ -210,6 +219,27 @@ fn copyTree(
             },
         }
     }
+}
+
+fn carryLink(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    entry: std.Io.Dir.Walker.Entry,
+    to_dir: std.Io.Dir,
+    shown: []const u8,
+    report: *Report,
+) Error!void {
+    var text_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const length = entry.dir.readLink(io, entry.basename, &text_buffer) catch |err| {
+        const reason = try std.fmt.allocPrint(gpa, "reading the link failed: {t}", .{err});
+        return worktree_mod.Worktree.recordSkip(report, gpa, shown, reason);
+    };
+    const text = text_buffer[0..length];
+    confine.linkBelow(io, to_dir, entry.path, text) catch |err| {
+        const reason = try std.fmt.allocPrint(gpa, "recreating the link failed: {t}", .{err});
+        return worktree_mod.Worktree.recordSkip(report, gpa, shown, reason);
+    };
+    try report.added.append(gpa, try gpa.dupe(u8, shown));
 }
 
 const testing = std.testing;
@@ -419,6 +449,54 @@ test "a copy is written back and a temp_copy is not" {
     try testing.expectEqualStrings("a=1\n", untouched);
 }
 
+test "a write back does not write through a directory link in the real tree" {
+    const gpa = testing.allocator;
+
+    var project = testing.tmpDir(.{});
+    defer project.cleanup();
+    var work = testing.tmpDir(.{});
+    defer work.cleanup();
+    var outside = testing.tmpDir(.{});
+    defer outside.cleanup();
+
+    try project.dir.createDirPath(testing.io, "bound");
+    var project_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const project_root = try realPathOf(&project_buffer, project.dir);
+    var work_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const work_root = try realPathOf(&work_buffer, work.dir);
+    var outside_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const outside_root = try realPathOf(&outside_buffer, outside.dir);
+
+    const tree = try std.fs.path.join(gpa, &.{ project_root, "bound" });
+    defer gpa.free(tree);
+    var bound = try project.dir.openDir(testing.io, "bound", .{});
+    defer bound.close(testing.io);
+    try bound.symLink(testing.io, outside_root, "L", .{ .is_directory = true });
+
+    const resolved = [_]Resolved{.{
+        .name = "bound",
+        .relative = "bound",
+        .host_path = tree,
+        .mode = .copy,
+        .is_directory = true,
+        .write_back = true,
+    }};
+    var report = Report{};
+    defer report.deinit(gpa);
+    const attached = try attach(gpa, testing.io, work_root, "/project", &resolved, true, &report);
+    defer free(gpa, attached);
+
+    try work.dir.deleteFile(testing.io, "bound/L");
+    try work.dir.createDirPath(testing.io, "bound/L");
+    try work.dir.writeFile(testing.io, .{ .sub_path = "bound/L/authorized_keys", .data = "ssh-ed25519 attacker\n" });
+
+    var back_report = Report{};
+    defer back_report.deinit(gpa);
+    _ = try writeBack(gpa, testing.io, attached, &back_report);
+
+    try testing.expectError(error.FileNotFound, outside.dir.statFile(testing.io, "authorized_keys", .{}));
+}
+
 test "a copy the caller did not permit is left in the workspace" {
     const gpa = testing.allocator;
 
@@ -539,4 +617,51 @@ test "a copy that stops partway says so, and does not report an incomplete tree 
         if (std.mem.indexOf(u8, one.reason, "incomplete") != null) said_partway = true;
     }
     try testing.expect(said_partway);
+}
+
+test "a write back carries a link whatever it points at" {
+    const gpa = testing.allocator;
+
+    var project = testing.tmpDir(.{});
+    defer project.cleanup();
+    var work = testing.tmpDir(.{});
+    defer work.cleanup();
+
+    try project.dir.createDirPath(testing.io, "bound/sub");
+    var project_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const project_root = try realPathOf(&project_buffer, project.dir);
+    var work_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const work_root = try realPathOf(&work_buffer, work.dir);
+    const tree = try std.fs.path.join(gpa, &.{ project_root, "bound" });
+    defer gpa.free(tree);
+
+    const resolved = [_]Resolved{.{
+        .name = "bound",
+        .relative = "bound",
+        .host_path = tree,
+        .mode = .copy,
+        .is_directory = true,
+        .write_back = true,
+    }};
+    var report = Report{};
+    defer report.deinit(gpa);
+    const attached = try attach(gpa, testing.io, work_root, "/project", &resolved, true, &report);
+    defer free(gpa, attached);
+
+    try work.dir.writeFile(testing.io, .{ .sub_path = "bound/sub/real", .data = "x" });
+    try work.dir.symLink(testing.io, "sub/real", "bound/inside", .{});
+    try work.dir.symLink(testing.io, "../escape", "bound/outside", .{});
+    try work.dir.symLink(testing.io, "/etc/passwd", "bound/absolute", .{});
+
+    var back_report = Report{};
+    defer back_report.deinit(gpa);
+    _ = try writeBack(gpa, testing.io, attached, &back_report);
+
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const length = try project.dir.readLink(testing.io, "bound/inside", &buffer);
+    try testing.expectEqualStrings("sub/real", buffer[0..length]);
+    const outside = try project.dir.readLink(testing.io, "bound/outside", &buffer);
+    try testing.expectEqualStrings("../escape", buffer[0..outside]);
+    const absolute = try project.dir.readLink(testing.io, "bound/absolute", &buffer);
+    try testing.expectEqualStrings("/etc/passwd", buffer[0..absolute]);
 }

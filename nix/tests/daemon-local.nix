@@ -22,6 +22,7 @@ pkgs.testers.runNixOSTest {
     services.chock-daemon.web.enable = true;
     services.chock-daemon.web.project = "/srv/chock-workspace";
     services.chock-daemon.web.externalUrl = "http://127.0.0.1:7374";
+    systemd.services.chock-web.environment.CHOCK_SETUP_TOKEN = "nixos-test-setup-token";
     systemd.tmpfiles.rules = [ "d /srv/chock-workspace 0750 chock chock -" ];
   };
 
@@ -46,7 +47,8 @@ pkgs.testers.runNixOSTest {
     command("first-run status", f"{curl} --fail --silent {socket} http://localhost/api/auth/status | grep -q 'setup.*true'")
     command("setup page serves the Phantom app", f"{curl} --fail --silent --compressed {socket} http://localhost/auth/login | grep -q 'boot.js'")
     command("setup page serves Phantom WASM", f"{curl} --fail --silent --compressed --output /dev/null {socket} http://localhost/chock-web.wasm")
-    command("create first administrator through Phantom", f"{curl} --silent --output /dev/null --write-out '%{{http_code}}' -c /tmp/chock-admin.cookies {socket} {origin} -H 'Content-Type: application/json' -H 'X-Chock-Phantom-Auth: true' --data '{{\"username\":\"nixos-admin\",\"password\":\"correct horse battery staple\"}}' http://localhost/api/setup/local | grep -qx 200")
+    command("setup without the token is refused", f"{curl} --silent --output /dev/null --write-out '%{{http_code}}' {socket} {origin} -H 'Content-Type: application/json' --data '{{\"username\":\"intruder\",\"password\":\"correct horse battery staple\"}}' http://localhost/api/setup/local | grep -qx 401")
+    command("create first administrator through Phantom", f"{curl} --silent --output /dev/null --write-out '%{{http_code}}' -c /tmp/chock-admin.cookies {socket} {origin} -H 'Content-Type: application/json' -H 'X-Chock-Phantom-Auth: true' --data '{{\"username\":\"nixos-admin\",\"password\":\"correct horse battery staple\"}}' -H 'X-Chock-Setup-Token: nixos-test-setup-token' http://localhost/api/setup/local | grep -qx 200")
     command("local mode enabled", f"{curl} --fail --silent {socket} http://localhost/api/auth/status | grep -q 'mode.*local'")
     command("instance admin provisions local member", f"{curl} --silent --fail --cookie /tmp/chock-admin.cookies --cookie-jar /tmp/chock-admin.cookies {socket} {origin} -H 'Content-Type: application/json' --data '{{\"action\":\"create_local\",\"username\":\"team.member\",\"password\":\"member password one\"}}' http://localhost/api/people | grep -q identity_id")
     command("directory marks local account", f"{curl} --fail --silent --cookie /tmp/chock-admin.cookies {socket} http://localhost/api/people | grep -q 'local_account.*true'")
@@ -115,7 +117,7 @@ pkgs.testers.runNixOSTest {
     command("last local admin cannot be disabled", f"admin_id=$(sqlite3 /var/lib/chock/daemon.sqlite \"SELECT identity_id FROM local_auth_users WHERE username = 'nixos-admin'\"); payload=$(printf '{{\"action\":\"set_local_account_enabled\",\"identity_id\":\"%s\",\"enabled\":false}}' \"$admin_id\"); code=$({curl} --silent --output /dev/null --write-out '%{{http_code}}' --cookie /tmp/chock-admin.cookies {socket} {origin} -H 'Content-Type: application/json' --data \"$payload\" http://localhost/api/people); test \"$code\" = 409")
     command("admin re-enables local member", f"member_id=$(sqlite3 /var/lib/chock/daemon.sqlite \"SELECT identity_id FROM local_auth_users WHERE username = 'team.member'\"); payload=$(printf '{{\"action\":\"set_local_account_enabled\",\"identity_id\":\"%s\",\"enabled\":true}}' \"$member_id\"); {curl} --silent --fail --cookie /tmp/chock-admin.cookies --cookie-jar /tmp/chock-admin.cookies {socket} {origin} -H 'Content-Type: application/json' --data \"$payload\" http://localhost/api/people | grep -q 'enabled.*true'")
     command("re-enabled account can sign in again", f"{curl} --silent --output /dev/null --write-out '%{{http_code}}' {socket} {origin} -H 'Content-Type: application/json' --data '{{\"username\":\"team.member\",\"password\":\"member password three\"}}' http://localhost/api/auth/local | grep -qx 303")
-    command("setup cannot be repeated", f"{curl} --silent --output /dev/null --write-out '%{{http_code}}' {socket} {origin} -H 'Content-Type: application/json' --data '{{\"username\":\"another-admin\",\"password\":\"correct horse battery staple\"}}' http://localhost/api/setup/local | grep -qx 409")
+    command("setup cannot be repeated", f"{curl} --silent --output /dev/null --write-out '%{{http_code}}' {socket} {origin} -H 'Content-Type: application/json' --data '{{\"username\":\"another-admin\",\"password\":\"correct horse battery staple\"}}' -H 'X-Chock-Setup-Token: nixos-test-setup-token' http://localhost/api/setup/local | grep -qx 409")
     command("unauthenticated API rejected", f"{curl} --silent --output /dev/null --write-out '%{{http_code}}' {socket} http://localhost/api/projects | grep -qx 401")
     command("wrong password rejected", f"{curl} --silent --output /dev/null --write-out '%{{http_code}}' {socket} {origin} -H 'Content-Type: application/json' --data '{{\"username\":\"nixos-admin\",\"password\":\"wrong password\"}}' http://localhost/api/auth/local | grep -qx 401")
     command("password hash persisted", "runuser -u chock -- sqlite3 /var/lib/chock/daemon.sqlite 'SELECT length(password_hash) > 50 FROM local_auth_users' | grep -qx 1")

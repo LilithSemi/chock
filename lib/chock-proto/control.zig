@@ -156,6 +156,31 @@ pub fn unixAddress(path: []const u8) error{PathTooLong}!std.Io.net.UnixAddress {
     return std.Io.net.UnixAddress.init(path) catch error.PathTooLong;
 }
 
+/// Waits until `reader` holds `delimiter` or the deadline passes. A true
+/// answer means a read of that line cannot block. A false answer means the
+/// peer sent too little in time, or closed, and the caller drops the
+/// connection. The deadline is for a request that is not complete yet, so a
+/// stream that already runs does not use it.
+pub fn awaitDelimiter(
+    io: std.Io,
+    handle: std.posix.fd_t,
+    reader: *std.Io.Reader,
+    delimiter: []const u8,
+    deadline_ms: i64,
+) bool {
+    while (true) {
+        if (std.mem.indexOf(u8, reader.buffered(), delimiter) != null) return true;
+        // A full buffer is the parser's to refuse, and a read would not fit.
+        if (reader.buffered().len >= reader.buffer.len) return true;
+        const left = deadline_ms - std.Io.Timestamp.now(io, .awake).toMilliseconds();
+        if (left <= 0) return false;
+        var fds = [1]std.posix.pollfd{.{ .fd = handle, .events = std.posix.POLL.IN, .revents = 0 }};
+        const ready = std.posix.poll(&fds, @intCast(@min(left, std.math.maxInt(i32)))) catch return false;
+        if (ready == 0) return false;
+        reader.fillMore() catch return false;
+    }
+}
+
 /// Null when the kernel won't say; a TCP peer has no identity.
 pub fn peerUid(handle: std.posix.fd_t) ?std.posix.uid_t {
     switch (builtin.os.tag) {
@@ -524,6 +549,7 @@ pub const Request = union(Verb) {
     /// Stops the running turn; a no-op if there is none.
     pub const Cancel = struct { project: []const u8, session: []const u8 };
     /// A message in a session that already exists; `start` both creates and speaks.
+    /// `message` is base64url without padding, so a prompt of any bytes keeps the line whole.
     pub const Prompt = struct {
         project: []const u8,
         session: []const u8,
@@ -837,7 +863,33 @@ pub const Request = union(Verb) {
         };
     }
 
-    pub fn write(self: Request, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    pub const WriteError = std.Io.Writer.Error || error{InvalidField};
+
+    /// A field that holds a control byte can end the line or add a field. A
+    /// session name that holds a space can move the end of the `read` name.
+    pub fn check(self: Request) error{InvalidField}!void {
+        switch (self) {
+            inline else => |one| {
+                const Payload = @TypeOf(one);
+                if (Payload == void) return;
+                const info = @typeInfo(Payload).@"struct";
+                inline for (info.field_names, info.field_types) |field_name, field_type| {
+                    if (field_type == []const u8) {
+                        const value = @field(one, field_name);
+                        for (value) |byte| {
+                            if (byte < 0x20 or byte == 0x7f) return error.InvalidField;
+                        }
+                        if (comptime std.mem.eql(u8, field_name, "session")) {
+                            if (std.mem.indexOfScalar(u8, value, ' ') != null) return error.InvalidField;
+                        }
+                    }
+                }
+            },
+        }
+    }
+
+    pub fn write(self: Request, writer: *std.Io.Writer) WriteError!void {
+        try self.check();
         switch (self) {
             .start => |one| try writer.print("start {s}\t{s}\n", .{ one.project, one.message }),
             .adopt => |one| try writer.print("adopt {s}\t{s}\n", .{ one.project, one.session }),
@@ -1148,6 +1200,20 @@ pub const Reply = union(enum) {
 };
 
 pub const max_request_bytes: usize = 1024 * 1024;
+
+pub fn encodeMessage(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]const u8 {
+    const encoder = std.base64.url_safe_no_pad.Encoder;
+    const out = try arena.alloc(u8, encoder.calcSize(text.len));
+    return encoder.encode(out, text);
+}
+
+pub fn decodeMessage(arena: std.mem.Allocator, wire: []const u8) error{ OutOfMemory, BadMessage }![]u8 {
+    const decoder = std.base64.url_safe_no_pad.Decoder;
+    const length = decoder.calcSizeForSlice(wire) catch return error.BadMessage;
+    const out = try arena.alloc(u8, length);
+    decoder.decode(out, wire) catch return error.BadMessage;
+    return out;
+}
 
 pub const Feed = struct {
     /// Inclusive: the first event back is one the client has, so it's dropped.
@@ -2206,4 +2272,56 @@ test "the refusal a person reads names this platform's own bound and not 108" {
 test "the bound always leaves room inside sun_path for the closing zero" {
     // Strict: a path that fills a 104 byte `sun_path` can be named only without a terminator.
     try testing.expect(max_socket_path < sun_path_bytes);
+}
+
+test "a control byte in a field is refused and a space in a session is refused" {
+    var buffer: [256]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    const bad = [_]Request{
+        .{ .fork = .{ .project = "/work\textra\nread x 0", .session = "01JQ", .at = null } },
+        .{ .fork = .{ .project = "/work", .session = "01JQ\n", .at = null } },
+        .{ .read = .{ .session = "01JQ ", .after = 0 } },
+        .{ .start = .{ .project = "/work", .message = "a\nb" } },
+    };
+    for (bad) |one| try testing.expectError(error.InvalidField, one.write(&writer));
+    try testing.expectEqual(@as(usize, 0), writer.buffered().len);
+    try (Request{ .create = .{ .project = "/my work" } }).write(&writer);
+}
+
+test "a two line prompt comes back whole through the wire encoding" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const text = "first paragraph\n\nsecond\tparagraph\n";
+    var buffer: [256]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    const wire = try encodeMessage(arena, text);
+    try (Request{ .prompt = .{ .project = "/work", .session = "01JQ", .message = wire } }).write(&writer);
+    const line = writer.buffered();
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, line, "\n"));
+    const parsed = try Request.parse(std.mem.trimEnd(u8, line, "\n"));
+    try testing.expectEqualStrings(text, try decodeMessage(arena, parsed.prompt.message));
+}
+
+test "awaitDelimiter gives up on a peer that sends nothing and accepts a full line" {
+    const io = testing.io;
+    const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try address.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const client = try (Address{ .ip = .{ .host = "127.0.0.1", .port = server.socket.address.getPort() } }).connect(io);
+    defer client.close(io);
+    const accepted = try server.accept(io);
+    defer accepted.close(io);
+
+    var read_buffer: [64]u8 = undefined;
+    var reader = accepted.reader(io, &read_buffer);
+    const now_ms = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+    try testing.expect(!awaitDelimiter(io, accepted.socket.handle, &reader.interface, "\n", now_ms + 100));
+
+    var write_buffer: [16]u8 = undefined;
+    var writer = client.writer(io, &write_buffer);
+    try writer.interface.writeAll("hello\n");
+    try writer.interface.flush();
+    const later_ms = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+    try testing.expect(awaitDelimiter(io, accepted.socket.handle, &reader.interface, "\n", later_ms + 5000));
 }

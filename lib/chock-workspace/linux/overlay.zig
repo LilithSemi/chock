@@ -649,7 +649,7 @@ test "mounts describes an overlay onto the project's own path, with project as t
     try std.testing.expectEqual(@as(usize, 1), list.len);
     const entry = switch (list[0]) {
         .overlay => |o| o,
-        .bind, .proc, .deny => return error.ExpectedAnOverlayEntry,
+        .bind, .proc, .devpts, .deny => return error.ExpectedAnOverlayEntry,
     };
     try std.testing.expectEqualStrings(project.root_path, entry.lower);
     try std.testing.expectEqualStrings(ov.upper, entry.upper);

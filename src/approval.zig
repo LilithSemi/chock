@@ -44,6 +44,8 @@ pub const Console = struct {
     };
 
     pub const VTable = struct {
+        /// Drops the bytes that wait to be read.
+        discard: ?*const fn (ptr: *anyopaque) void = null,
         write: *const fn (ptr: *anyopaque, io: std.Io, bytes: []const u8) void,
         read: *const fn (
             ptr: *anyopaque,
@@ -52,6 +54,10 @@ pub const Console = struct {
             budget_ms: u64,
         ) Read,
     };
+
+    pub fn discard(self: Console) void {
+        if (self.vtable.discard) |one| one(self.ptr);
+    }
 
     pub fn write(self: Console, io: std.Io, bytes: []const u8) void {
         self.vtable.write(self.ptr, io, bytes);
@@ -64,20 +70,34 @@ pub const Console = struct {
 
 pub const Stdin = struct {
     fd: std.posix.fd_t = std.posix.STDIN_FILENO,
+    /// Where a question is shown. Null is the terminal this process owns.
+    out: ?std.Io.File = null,
 
     pub fn console(self: *const Stdin) Console {
         return .{ .ptr = @constCast(self), .vtable = &vtable };
     }
 
-    const vtable = Console.VTable{ .write = writeFn, .read = readFn };
+    const vtable = Console.VTable{ .discard = discardFn, .write = writeFn, .read = readFn };
+
+    fn discardFn(ptr: *anyopaque) void {
+        const self: *const Stdin = @ptrCast(@alignCast(ptr));
+        var scratch: [256]u8 = undefined;
+        while (true) {
+            var fds = [_]std.posix.pollfd{.{ .fd = self.fd, .events = std.posix.POLL.IN, .revents = 0 }};
+            const ready = std.posix.poll(&fds, 0) catch return;
+            if (ready == 0) return;
+            const count = std.posix.read(self.fd, &scratch) catch return;
+            if (count == 0) return;
+        }
+    }
 
     fn writeFn(ptr: *anyopaque, io: std.Io, bytes: []const u8) void {
-        _ = ptr;
-        if (!tty.writeOut(bytes)) {
-            std.Io.File.stdout().writeStreamingAll(io, bytes) catch {};
+        const self: *const Stdin = @ptrCast(@alignCast(ptr));
+        if (self.out) |file| {
+            file.writeStreamingAll(io, bytes) catch {};
             return;
         }
-        tty.flushOut();
+        if (tty.writeOutOrOwn(io, bytes)) tty.flushOut();
     }
 
     fn readFn(ptr: *anyopaque, io: std.Io, buffer: []u8, budget_ms: u64) Console.Read {
@@ -169,6 +189,8 @@ pub const Terminal = struct {
 
         const text = try promptText(self.gpa, parsed.value.event.approval_request, .terminal);
         defer self.gpa.free(text);
+        self.console.discard();
+        self.filled = 0;
         writeFiltered(self.console, io, text);
     }
 
@@ -218,10 +240,14 @@ pub const Terminal = struct {
             return .canceled;
         };
         defer self.gpa.free(action);
+        const recorded = Broker.recordableDecision(self.gpa, io, self.storage, request_id, decision) catch |err| {
+            self.report(err, "the answer could not be recorded");
+            return .canceled;
+        };
 
         _ = self.locked.append(self.gpa, io, .{ .approval_response = .{
             .request_id = request_id,
-            .decision = decision,
+            .decision = recorded,
             .responder = responder,
             .action = action,
         } }, std.Io.Timestamp.now(io, .real).toMilliseconds()) catch |err| {
@@ -334,22 +360,30 @@ pub const Display = struct {
 
         const chain = try chainText(self.gpa, request);
         defer self.gpa.free(chain);
+        const note = try agentLine(self.gpa, request.review_note);
+        defer self.gpa.free(note);
         const review = if (request.review == .none) "" else try std.fmt.allocPrint(
             self.gpa,
             "{s}: {s}",
-            .{ request.review.wireName(), request.review_note },
+            .{ request.review.wireName(), note },
         );
         defer if (review.len != 0) self.gpa.free(review);
+        const reason = try agentLine(self.gpa, request.reason);
+        defer self.gpa.free(reason);
+        const summary = try agentLine(self.gpa, request.summary);
+        defer self.gpa.free(summary);
+        const detail = try cutDetail(self.gpa, request.detail);
+        defer self.gpa.free(detail);
 
         self.deadline_ms = request.timeout_at_ms;
         self.screen.showApproval(.{
             .request_id = request_id,
             .action = request.action,
-            .summary = request.summary,
-            .reason = request.reason,
+            .summary = summary,
+            .reason = reason,
             .chain = chain,
             .depth = request.spawn_chain.len + 1,
-            .detail = request.detail[0..@min(request.detail.len, max_detail_bytes)],
+            .detail = detail,
             .review = review,
         });
     }
@@ -374,10 +408,14 @@ pub const Display = struct {
             return .canceled;
         };
         defer self.gpa.free(action);
+        const recorded = Broker.recordableDecision(self.gpa, io, self.storage, request_id, decision) catch |err| {
+            self.report(err, "the answer could not be recorded");
+            return .canceled;
+        };
 
         _ = self.locked.append(self.gpa, io, .{ .approval_response = .{
             .request_id = request_id,
-            .decision = decision,
+            .decision = recorded,
             .responder = display_responder,
             .action = action,
         } }, std.Io.Timestamp.now(io, .real).toMilliseconds()) catch |err| {
@@ -450,37 +488,102 @@ pub fn promptText(
     }
     try text.print(gpa, "{s}\n", .{request.agent_kind});
 
-    try text.print(gpa, "  summary  {s}\n", .{request.summary});
-    try text.print(gpa, "  reason   {s}\n", .{request.reason});
+    const summary = try agentLine(gpa, request.summary);
+    defer gpa.free(summary);
+    try text.print(gpa, "  summary  {s}\n", .{summary});
+    const reason = try agentLine(gpa, request.reason);
+    defer gpa.free(reason);
+    try text.print(gpa, "  reason   {s}\n", .{reason});
+    if (chock_proto.state.SessionGrants.grantableRequest(request.action, request.source)) {
+        if (request.scope.len != 0) {
+            // The scope holds names the agent chose, so it is filtered like the rest.
+            const scope = try agentLine(gpa, request.scope);
+            defer gpa.free(scope);
+            try text.print(gpa, "  scope    {s}\n", .{scope});
+        } else try text.appendSlice(gpa, "  scope    a repeat of this summary and detail\n");
+    }
 
     switch (request.review) {
         .none => {},
-        else => try text.print(
-            gpa,
-            "  review   {s}: {s}\n",
-            .{ request.review.wireName(), request.review_note },
-        ),
+        else => {
+            const note = try agentLine(gpa, request.review_note);
+            defer gpa.free(note);
+            try text.print(gpa, "  review   {s}: {s}\n", .{ request.review.wireName(), note });
+        },
     }
 
     try text.appendSlice(gpa, "\n  what it changes\n\n");
-    const shown = request.detail[0..@min(request.detail.len, max_detail_bytes)];
+    const shown = try cutDetail(gpa, request.detail);
+    defer gpa.free(shown);
     try text.appendSlice(gpa, shown);
-    if (shown.len != request.detail.len) {
-        try text.print(
-            gpa,
-            "\n  ... {d} more bytes are in the session log and are not shown here.\n",
-            .{request.detail.len - shown.len},
-        );
-    }
 
     switch (client) {
-        .terminal => try text.appendSlice(
-            gpa,
-            "\nAllow this once, or for the rest of the session? [y/N/a] ",
-        ),
+        .terminal => if (chock_proto.state.SessionGrants.grantableRequest(request.action, request.source))
+            try text.appendSlice(
+                gpa,
+                "\nAllow this once, or for the rest of the session within the scope above? [y/N/a] ",
+            )
+        else
+            try text.appendSlice(gpa, "\nAllow this? [y/N] "),
         .socket => try text.appendSlice(gpa, "\nAllow this? [y/N] "),
     }
     return text.toOwnedSlice(gpa);
+}
+
+/// The detail up to `max_detail_bytes`, and a line that says how much is missing.
+pub fn cutDetail(gpa: std.mem.Allocator, detail: []const u8) std.mem.Allocator.Error![]u8 {
+    if (detail.len <= max_detail_bytes) return gpa.dupe(u8, detail);
+    return std.fmt.allocPrint(
+        gpa,
+        "{s}\n  ... {d} more bytes are in the session log and are not shown here.\n",
+        .{ detail[0..max_detail_bytes], detail.len - max_detail_bytes },
+    );
+}
+
+pub const max_agent_line_bytes: usize = 400;
+
+/// Text an agent wrote, as one line the person can trust: no line break, no control, no bidi override, bounded.
+pub fn agentLine(gpa: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+
+    var at: usize = 0;
+    while (at < text.len) {
+        if (out.items.len + 4 > max_agent_line_bytes) {
+            try out.appendSlice(gpa, "...");
+            break;
+        }
+        const width = std.unicode.utf8ByteSequenceLength(text[at]) catch 0;
+        const point: ?u21 = if (width != 0 and at + width <= text.len)
+            std.unicode.utf8Decode(text[at..][0..width]) catch null
+        else
+            null;
+        const code = point orelse {
+            try out.append(gpa, '?');
+            at += 1;
+            continue;
+        };
+        at += width;
+        if (code == '\n' or code == '\t' or code == '\r' or code == ' ') {
+            // A run of blanks becomes one, so text cannot draw a column of its own.
+            if (out.items.len == 0 or out.items[out.items.len - 1] != ' ') try out.append(gpa, ' ');
+        } else if (hidesOrReorders(code)) {
+            try out.append(gpa, '?');
+        } else {
+            try out.appendSlice(gpa, text[at - width .. at]);
+        }
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+fn hidesOrReorders(code: u21) bool {
+    return code < 0x20 or
+        (code >= 0x7f and code <= 0x9f) or
+        code == 0x061c or
+        (code >= 0x200b and code <= 0x200f) or
+        (code >= 0x2028 and code <= 0x202e) or
+        (code >= 0x2060 and code <= 0x206f) or
+        code == 0xfeff;
 }
 
 // This filters escape sequences a changed file might carry, but not the characters that reverse a line's direction.
@@ -495,7 +598,7 @@ pub fn writeFiltered(console: Console, io: std.Io, text: []const u8) void {
     console.write(io, text[start..]);
 }
 
-fn drivesTheTerminal(byte: u8) bool {
+pub fn drivesTheTerminal(byte: u8) bool {
     if (byte == '\n' or byte == '\t') return false;
     return byte < 0x20 or byte == 0x7f;
 }
@@ -608,7 +711,7 @@ fn drive(
 
     const broker = Broker{ .policy = policy, .waiter = terminal.waiter() };
     const outcome = broker.request(gpa, io, store, &locked, .{
-        .action = "workspace.apply",
+        .action = "git.push",
         .summary = "move 3 objects and set refs/chock/01APPROVAL",
         .detail = "a1b2c3 fix the parser\n",
         .reason = "the session made a commit",
@@ -722,7 +825,7 @@ test "a yes and a no both leave a record that replays, written through the one h
             }),
             result.answers[0],
         );
-        try testing.expect(std.mem.indexOf(u8, result.shown, "workspace.apply") != null);
+        try testing.expect(std.mem.indexOf(u8, result.shown, "git.push") != null);
         try testing.expect(std.mem.indexOf(u8, result.shown, "[y/N/a]") != null);
     }
 }
@@ -782,7 +885,7 @@ test "a person who says always is not asked again, through a real Terminal and n
     defer chock_policy.table.Table.destroy(gpa, policy);
 
     const ask = Broker.Request{
-        .action = "workspace.apply",
+        .action = "git.push",
         .summary = "move 3 objects and set refs/chock/01SESSIONGRANT",
         .detail = "a1b2c3 fix the parser\n",
         .reason = "the session made a commit",
@@ -879,10 +982,10 @@ test "a person who says always is not asked again, through a real Terminal and n
         switch (parsed.value.event) {
             .approval_request => |request| {
                 questions += 1;
-                try testing.expectEqualStrings("workspace.apply", request.action);
+                try testing.expectEqualStrings("git.push", request.action);
             },
             .approval_response => |response| {
-                try testing.expectEqualStrings("workspace.apply", response.action);
+                try testing.expectEqualStrings("git.push", response.action);
                 try testing.expectEqual(Decision.approved_by_user_for_session, response.decision);
                 if (response.request_id == 0) {
                     grant_records += 1;
@@ -945,7 +1048,7 @@ test "the question is asked once however many looks it takes, and the wait is bo
     defer locked.unlock(io) catch {};
 
     _ = try locked.append(gpa, io, .{ .approval_request = .{
-        .action = "workspace.apply",
+        .action = "git.push",
         .summary = "move 3 objects",
         .detail = "a1b2c3 fix the parser\n",
         .reason = "the session made a commit",
@@ -1010,7 +1113,7 @@ test "the question names the act, the chain, the reason and the review" {
         .{ .agent_kind = "main", .reason = "the task named a build" },
     };
     const text = try promptText(gpa, .{
-        .action = "workspace.apply",
+        .action = "git.push",
         .summary = "move 3 objects and set refs/chock/01ABC",
         .detail = "a1b2c3 fix the parser\n",
         .reason = "the session made a commit",
@@ -1024,7 +1127,7 @@ test "the question names the act, the chain, the reason and the review" {
     }, .terminal);
     defer gpa.free(text);
 
-    try testing.expect(std.mem.indexOf(u8, text, "workspace.apply") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "git.push") != null);
     try testing.expect(std.mem.indexOf(u8, text, "source   a Nix build") != null);
     try testing.expect(std.mem.indexOf(u8, text, "main -> coder") != null);
     try testing.expect(std.mem.indexOf(u8, text, "move 3 objects") != null);
@@ -1059,7 +1162,7 @@ test "a diff too large for a screen is cut, and says how much was left out" {
     @memset(detail, 'x');
 
     const text = try promptText(gpa, .{
-        .action = "workspace.apply",
+        .action = "git.push",
         .summary = "a very large change",
         .detail = detail,
         .reason = "the session made a commit",
@@ -1075,7 +1178,7 @@ test "a diff too large for a screen is cut, and says how much was left out" {
     try testing.expect(std.mem.endsWith(
         u8,
         text,
-        "Allow this once, or for the rest of the session? [y/N/a] ",
+        "Allow this once, or for the rest of the session within the scope above? [y/N/a] ",
     ));
 }
 
@@ -1105,7 +1208,17 @@ test "a socket peer is never shown the letter it cannot keep" {
 
     const terminal_text = try promptText(gpa, request, .terminal);
     defer gpa.free(terminal_text);
-    try testing.expect(std.mem.indexOf(u8, terminal_text, "[y/N/a]") != null);
+    try testing.expect(std.mem.indexOf(u8, terminal_text, "[y/N/a]") == null);
+    try testing.expect(std.mem.indexOf(u8, terminal_text, "scope") == null);
+    try testing.expect(std.mem.endsWith(u8, terminal_text, "\nAllow this? [y/N] "));
+
+    var push = request;
+    push.action = "git.push";
+    push.scope = "https://example.test/a.git refs/heads/main";
+    const push_text = try promptText(gpa, push, .terminal);
+    defer gpa.free(push_text);
+    try testing.expect(std.mem.indexOf(u8, push_text, "  scope    https://example.test/a.git refs/heads/main\n") != null);
+    try testing.expect(std.mem.indexOf(u8, push_text, "[y/N/a]") != null);
 }
 
 test "only a plain yes is a yes" {
@@ -1219,4 +1332,119 @@ test "an answer longer than the buffer is a refusal, not a wait" {
     try testing.expectEqual(@as(usize, 1), result.answers.len);
     try testing.expectEqual(Decision.refused_by_user, result.answers[0]);
     try testing.expectEqual(@as(usize, 1), console.reads);
+}
+
+test "text the agent wrote cannot break a line, reverse one, or carry a control" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    const text = try promptText(gpa, .{
+        .action = "workspace.apply",
+        .summary = "move 3 objects\n  action   forged by a summary",
+        .detail = "a1b2c3 fix the parser\n",
+        .reason = "fine\n  action   something harmless\n\xc2\x85 \xe2\x80\xaeevil",
+        .agent_kind = "coder",
+        .spawn_chain = &.{},
+        .timeout_at_ms = 0,
+        .tool_call_id = "call1",
+    }, .terminal);
+    defer gpa.free(text);
+
+    var console = FakeConsole{ .gpa = gpa, .replies = &.{.idle} };
+    defer console.deinit();
+    writeFiltered(console.console(), io, text);
+
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, console.shown.items, "  action   "));
+    try testing.expect(std.mem.indexOf(u8, console.shown.items, "\xc2\x85") == null);
+    try testing.expect(std.mem.indexOf(u8, console.shown.items, "\xe2\x80\xae") == null);
+}
+
+test "a byte typed before the question showed does not answer it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    const pipe = try chock_io.default().pipeCloseOnExec();
+    const reading: std.Io.File = .{ .handle = pipe.read_fd, .flags = .{ .nonblocking = false } };
+    var writing: std.Io.File = .{ .handle = pipe.write_fd, .flags = .{ .nonblocking = false } };
+    defer reading.close(io);
+    defer writing.close(io);
+    try writing.writeStreamingAll(io, "y\n");
+
+    var backing = try chock_proto.storage.Memory.init(gpa, "01STALEBYTES");
+    const store = backing.storage();
+    defer store.close(io);
+    var locked = try store.lock(io);
+    defer locked.unlock(io) catch {};
+
+    // The question goes to a pipe this test owns. Left on the terminal, it
+    // lands in whatever holds standard output, which under the build runner is
+    // the protocol stream.
+    const shown = try chock_io.default().pipeCloseOnExec();
+    const showing: std.Io.File = .{ .handle = shown.read_fd, .flags = .{ .nonblocking = false } };
+    const writing_shown: std.Io.File = .{ .handle = shown.write_fd, .flags = .{ .nonblocking = false } };
+    defer showing.close(io);
+    defer writing_shown.close(io);
+
+    const source = Stdin{ .fd = pipe.read_fd, .out = writing_shown };
+    var terminal = Terminal{
+        .gpa = gpa,
+        .storage = store,
+        .locked = &locked,
+        .console = source.console(),
+    };
+    const policy = try chock_policy.table.Table.parse(gpa, ask_everything, null);
+    defer chock_policy.table.Table.destroy(gpa, policy);
+
+    const broker = Broker{ .policy = policy, .waiter = terminal.waiter() };
+    const outcome = try broker.request(gpa, io, store, &locked, .{
+        .action = "workspace.apply",
+        .summary = "move 3 objects",
+        .detail = "a1b2c3 fix the parser\n",
+        .reason = "the session made a commit",
+        .agent_kind = "coder",
+        .model_alias = "main",
+        .tool = "request_action",
+        .tool_call_id = "call1",
+        .timeout_ms = 200,
+    }, null);
+    try testing.expect(!outcome.permits());
+
+    var seen: [4096]u8 = undefined;
+    const count = try std.posix.read(shown.read_fd, &seen);
+    try testing.expect(std.mem.indexOf(u8, seen[0..count], "Allow this?") != null);
+}
+
+test "an agent line is bounded, and a host built detail keeps its lines" {
+    const gpa = testing.allocator;
+
+    const long = try gpa.alloc(u8, 5000);
+    defer gpa.free(long);
+    @memset(long, 'x');
+    const line = try agentLine(gpa, long);
+    defer gpa.free(line);
+    try testing.expect(line.len <= max_agent_line_bytes);
+    try testing.expect(std.mem.endsWith(u8, line, "..."));
+
+    const text = try promptText(gpa, .{
+        .action = "workspace.apply",
+        .summary = "move 3 objects",
+        .detail = "first line\nsecond line\n",
+        .reason = "why",
+        .agent_kind = "coder",
+        .spawn_chain = &.{},
+        .timeout_at_ms = 0,
+        .tool_call_id = "call1",
+    }, .terminal);
+    defer gpa.free(text);
+    try testing.expect(std.mem.indexOf(u8, text, "first line\nsecond line\n") != null);
+}
+
+test "a request detail over the limit says how much was cut" {
+    const gpa = testing.allocator;
+    const detail = try gpa.alloc(u8, max_detail_bytes + 100);
+    defer gpa.free(detail);
+    @memset(detail, 'x');
+    const shown = try cutDetail(gpa, detail);
+    defer gpa.free(shown);
+    try testing.expect(std.mem.indexOf(u8, shown, "100 more bytes") != null);
 }

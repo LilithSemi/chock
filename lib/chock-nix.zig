@@ -10,6 +10,7 @@ pub const build = @import("chock-nix/build.zig");
 pub const diagnostic = @import("chock-nix/diagnostic.zig");
 pub const DevShell = @import("chock-nix/DevShell.zig");
 pub const dev_env = @import("chock-nix/dev_env.zig");
+pub const ephemeral = @import("chock-nix/ephemeral.zig");
 pub const eval = @import("chock-nix/eval.zig");
 pub const fetch = @import("chock-nix/fetch.zig");
 pub const inputs = @import("chock-nix/inputs.zig");
@@ -17,6 +18,7 @@ pub const proc = @import("chock-nix/proc.zig");
 pub const provenance = @import("chock-nix/provenance.zig");
 pub const provision = @import("chock-nix/provision.zig");
 pub const store = @import("chock-nix/store.zig");
+pub const uidmap = @import("chock-nix/uidmap.zig");
 
 test {
     std.testing.refAllDecls(@This());
@@ -24,6 +26,7 @@ test {
     _ = build;
     _ = DevShell;
     _ = dev_env;
+    _ = ephemeral;
     _ = eval;
     _ = fetch;
     _ = inputs;
@@ -31,4 +34,5 @@ test {
     _ = provenance;
     _ = provision;
     _ = store;
+    _ = uidmap;
 }

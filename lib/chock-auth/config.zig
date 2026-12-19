@@ -72,6 +72,10 @@ const FileDefaults = struct {
     model: ?[]const u8 = null,
 };
 
+const FileAudit = struct {
+    sink: ?[]const u8 = null,
+};
+
 const FileCredentials = struct {
     store: ?[]const u8 = null,
 };
@@ -337,6 +341,9 @@ pub const Config = struct {
     instances: []Instance,
     default_provider: ?[]const u8,
     default_model: ?[]const u8,
+    /// Where every session ships its log. `--export-url` names another.
+    /// Backed by `defaults_arena`.
+    audit_sink: ?[]const u8 = null,
 
     pub fn deinit(self: *Config) void {
         self.gpa.free(self.instances);
@@ -378,6 +385,16 @@ pub fn parse(gpa: std.mem.Allocator, source: [:0]const u8, diag: ?*?Diagnostic) 
     const credentials: FileCredentials = if (credentials_parsed) |c| c.value else FileCredentials{};
     const credential_store = try readCredentialStore(gpa, credentials, diag);
 
+    // Nothing of `audit` outlives this call: the address is copied into the
+    // arena that backs `defaults`.
+    var audit_parsed = try parseBlock(FileAudit, gpa, source, "audit", diag);
+    defer if (audit_parsed) |*a| a.arena.deinit();
+    const audit: FileAudit = if (audit_parsed) |a| a.value else FileAudit{};
+    const audit_sink: ?[]const u8 = if (audit.sink) |one|
+        try defaults_arena.allocator().dupe(u8, one)
+    else
+        null;
+
     const instances = try gpa.alloc(Instance, providers.len);
     errdefer gpa.free(instances);
 
@@ -407,6 +424,7 @@ pub fn parse(gpa: std.mem.Allocator, source: [:0]const u8, diag: ?*?Diagnostic) 
         .credential_store = credential_store,
         .default_provider = defaults.provider,
         .default_model = defaults.model,
+        .audit_sink = audit_sink,
     };
 }
 
@@ -1165,4 +1183,18 @@ test "every store this platform has is one this platform accepts" {
         try testing.expectEqual(one.availableHere(), listed);
     }
     try testing.expect(CredentialStore.default().availableHere());
+}
+
+test "the audit block names where a session ships its log, and no block means nowhere" {
+    var named = try parse(testing.allocator,
+        \\.{
+        \\  .audit = .{ .sink = "https://platform.example" },
+        \\}
+    , null);
+    defer named.deinit();
+    try testing.expectEqualStrings("https://platform.example", named.audit_sink.?);
+
+    var silent = try parse(testing.allocator, ".{}", null);
+    defer silent.deinit();
+    try testing.expectEqual(@as(?[]const u8, null), silent.audit_sink);
 }

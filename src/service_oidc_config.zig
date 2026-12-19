@@ -5,7 +5,7 @@
 //! account; this file adds a strict 0600 boundary and atomic replacement.
 
 const std = @import("std");
-const daemon_state = @import("chock-daemon");
+const daemon_state = @import("chock-daemon").state;
 
 pub const max_config_bytes = 16 * 1024;
 

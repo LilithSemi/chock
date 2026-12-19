@@ -55,7 +55,7 @@ fn evaluateFetchDerivation(
 
     const expression = try std.fmt.allocPrint(
         allocator,
-        "derivation {{ name = \"{s}\"; builder = \"/bin/sh\"; system = \"{s}\"; " ++
+        "derivation {{ name = \"{s}\"; builder = \"builtin:fetchurl\"; system = \"{s}\"; " ++
             "outputHashMode = \"flat\"; outputHashAlgo = \"sha256\"; " ++
             "outputHash = \"{s}\"; url = \"{s}\"; }}",
         .{ name, no_such_system, @as([64]u8, @splat('0')), probe_url },
@@ -383,7 +383,7 @@ fn evaluateMirrorDerivation(
 
     const expression = try std.fmt.allocPrint(
         allocator,
-        "derivation {{ name = \"chock-mirror-probe\"; builder = \"/bin/sh\"; " ++
+        "derivation {{ name = \"chock-mirror-probe\"; builder = \"builtin:fetchurl\"; " ++
             "system = \"{s}\"; outputHashMode = \"flat\"; outputHashAlgo = \"sha256\"; " ++
             "outputHash = \"{s}\"; url = \"mirror://gnu/hello/hello-2.12.3.tar.gz\"; " ++
             "mirrorsFile = \"{s}\"; }}",
@@ -811,6 +811,59 @@ test "a no refuses the fetch, and every host of the lock was in the one question
     try testing.expect(gate.asked.items.len > 1);
     try testing.expectEqualStrings("api.github.com", gate.asked.items[0]);
     try testing.expect(std.mem.indexOf(u8, answer.refused, "api.github.com") != null);
+}
+
+test "an input flake.nix names and the lock does not is refused before any fetch" {
+    if (nix_path.len == 0) return error.SkipZigTest;
+
+    const gpa = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "dep");
+    try tmp.dir.createDirPath(io, "root");
+
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const base = path_buffer[0..try tmp.dir.realPath(io, &path_buffer)];
+    const dep_path = try std.fs.path.join(arena, &.{ base, "dep" });
+    const root_path = try std.fs.path.join(arena, &.{ base, "root" });
+
+    {
+        var dep = try tmp.dir.openDir(io, "dep", .{});
+        defer dep.close(io);
+        try writeAt(io, dep, "flake.nix", "{ outputs = { self }: { }; }\n");
+    }
+    {
+        var root = try tmp.dir.openDir(io, "root", .{});
+        defer root.close(io);
+        try writeAt(io, root, "flake.nix", try std.fmt.allocPrint(arena,
+            \\{{ inputs.sneaky.url = "path:{s}"; outputs = {{ self, sneaky }}: {{ }}; }}
+            \\
+        , .{dep_path}));
+    }
+    const empty_lock = "{\"nodes\":{\"root\":{}},\"root\":\"root\",\"version\":7}";
+
+    var env = std.process.Environ.Map.init(arena);
+    var host = chock_nix.provision.Host{ .nix_program = nix_path, .env = &env };
+
+    var gate = RecordingGate{ .gpa = gpa, .permitted = true };
+    defer gate.deinit();
+
+    const answer = try chock_nix.inputs.fetchAll(
+        arena,
+        io,
+        host.runner(),
+        gate.gate(),
+        try std.fmt.allocPrint(arena, "path:{s}", .{root_path}),
+        empty_lock,
+    );
+
+    try testing.expect(answer == .refused);
 }
 
 test "the provenance this machine records is read by the reader that judges it" {

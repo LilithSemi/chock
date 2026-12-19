@@ -289,6 +289,11 @@ pub const Session = struct {
                 .{self.hop_limit},
             ));
 
+            if (actions.hasUnsafeUrlByte(url)) return refuse(
+                .url_not_usable,
+                try self.gpa.dupe(u8, "nothing was read: that URL holds a space or a control " ++
+                    "byte. Give the URL with such bytes percent encoded."),
+            );
             const uri = std.Uri.parse(url) catch return refuse(
                 .url_not_usable,
                 try self.gpa.dupe(u8, "nothing was read: that is not a URL this can parse. " ++
@@ -836,4 +841,89 @@ test "only the host the agent named may be put to a person" {
     try std.testing.expect(!mayAsk(.ask, 2));
     try std.testing.expect(!mayAsk(.deny, 0));
     try std.testing.expect(!mayAsk(.allow, 0));
+}
+
+const NoAddress = struct {
+    fn lookup(
+        ptr: *anyopaque,
+        io: std.Io,
+        host: []const u8,
+        into: []actions.Resolver.Address,
+    ) actions.Resolver.LookupError!usize {
+        _ = ptr;
+        _ = io;
+        _ = host;
+        into[0] = .{ .ip4 = .{ .bytes = .{ 93, 184, 216, 34 }, .port = 80 } };
+        return 1;
+    }
+
+    fn never(address: actions.Resolver.Address) bool {
+        _ = address;
+        return false;
+    }
+
+    const vtable = actions.Resolver.VTable{ .lookup = lookup };
+};
+
+test "a url holding a control byte or a space is refused before any address is looked up" {
+    const gpa = testing.allocator;
+    const policy = try tableFrom(gpa, allows_example);
+    defer table.Table.destroy(gpa, policy);
+
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+
+    var marker: u8 = 0;
+    const cases = [_][]const u8{
+        "http://docs.example.com/a HTTP/1.1\r\nHost: other\r\n\r\n",
+        "http://docs.example.com/a b",
+        "http://docs.example.com/a\tb",
+    };
+    for (cases) |url| {
+        var session = Session{
+            .gpa = gpa,
+            .table = policy,
+            .chain = &.{"main"},
+            .agent_kind = "main",
+            .model = "test",
+            .tool = "fetch_url",
+            .env = &env,
+            .resolver = .{ .ptr = &marker, .vtable = &NoAddress.vtable },
+            .reachable = NoAddress.never,
+        };
+        defer session.deinit();
+
+        var outcome = try session.fetch(testing.io, .{ .url = url }, null);
+        defer outcome.deinit(gpa);
+        try testing.expectEqual(Refusal.Kind.url_not_usable, outcome.refused.kind);
+    }
+}
+
+test "a url with an encoded path, a query and a fragment passes the byte check" {
+    const gpa = testing.allocator;
+    const policy = try tableFrom(gpa, allows_example);
+    defer table.Table.destroy(gpa, policy);
+
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+
+    var marker: u8 = 0;
+    var session = Session{
+        .gpa = gpa,
+        .table = policy,
+        .chain = &.{"main"},
+        .agent_kind = "main",
+        .model = "test",
+        .tool = "fetch_url",
+        .env = &env,
+        .resolver = .{ .ptr = &marker, .vtable = &NoAddress.vtable },
+        .reachable = NoAddress.never,
+    };
+    defer session.deinit();
+
+    var outcome = try session.fetch(testing.io, .{
+        .url = "http://docs.example.com/a%20b/c%0D%0Ad?q=x%20y&r=1#frag",
+    }, null);
+    defer outcome.deinit(gpa);
+    try testing.expectEqual(Refusal.Kind.address_not_permitted, outcome.refused.kind);
 }

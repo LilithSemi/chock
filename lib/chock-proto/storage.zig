@@ -397,6 +397,167 @@ const memory_locked_vtable = Locked.VTable{
     .unlock = Memory.unlockFn,
 };
 
+/// A log whose bytes somebody else holds, read only. Nothing is copied and
+/// nothing may be appended, so a verifier reads exactly the bytes it was
+/// handed. For a caller that received a log rather than wrote one.
+///
+/// The header is the first line of those bytes and not the literal this build
+/// writes, because a log from elsewhere must verify against its own header.
+pub const Bytes = struct {
+    bytes: []const u8,
+
+    pub fn storage(self: *Bytes) Storage {
+        return .{ .ptr = self, .vtable = &bytes_vtable };
+    }
+
+    /// The whole chain's verdict, header and chain read from the same bytes.
+    pub fn report(self: *Bytes, allocator: std.mem.Allocator, io: std.Io) StorageError!chain.Report {
+        return verify(self.storage(), allocator, io);
+    }
+
+    /// The digest of the last whole line, which is the head a seal signs. Null
+    /// when there is no line after the header.
+    pub fn headDigest(self: *const Bytes) ?chain.Digest {
+        const first = self.headerEnd() orelse return null;
+        if (first >= self.bytes.len) return null;
+        const tail = self.bytes[first..];
+        const end = std.mem.lastIndexOfScalar(u8, tail, '\n') orelse return null;
+        const start = if (std.mem.lastIndexOfScalar(u8, tail[0..end], '\n')) |i| i + 1 else 0;
+        if (end == start) return null;
+        return chain.of(tail[start..end]);
+    }
+
+    /// One past the header's newline.
+    fn headerEnd(self: *const Bytes) ?usize {
+        const newline = std.mem.indexOfScalar(u8, self.bytes, '\n') orelse return null;
+        return newline + 1;
+    }
+
+    fn headerSlice(self: *const Bytes) StorageError![]const u8 {
+        const newline = std.mem.indexOfScalar(u8, self.bytes, '\n') orelse return error.BadHeader;
+        if (newline == 0 or newline > max_header_bytes) return error.BadHeader;
+        return self.bytes[0..newline];
+    }
+
+    fn closeFn(ptr: *anyopaque, io: std.Io) void {
+        _ = ptr;
+        _ = io;
+    }
+
+    /// Nothing appends to a log it was handed.
+    fn lockFn(ptr: *anyopaque, io: std.Io) StorageError!Locked {
+        _ = ptr;
+        _ = io;
+        return error.AccessDenied;
+    }
+
+    fn headerDigestFn(ptr: *anyopaque, io: std.Io) StorageError!chain.Digest {
+        _ = io;
+        const self: *Bytes = @ptrCast(@alignCast(ptr));
+        return chain.of(try self.headerSlice());
+    }
+
+    fn headerLineFn(
+        ptr: *anyopaque,
+        io: std.Io,
+        buffer: *[max_header_bytes]u8,
+    ) StorageError![]const u8 {
+        _ = io;
+        const self: *Bytes = @ptrCast(@alignCast(ptr));
+        const line = try self.headerSlice();
+        @memcpy(buffer[0..line.len], line);
+        return buffer[0..line.len];
+    }
+
+    fn replayFn(ptr: *anyopaque, allocator: std.mem.Allocator, io: std.Io, offset: u64) StorageError!Replay {
+        _ = io;
+        const self: *Bytes = @ptrCast(@alignCast(ptr));
+        const header_end = self.headerEnd() orelse return error.BadHeader;
+        if (offset != 0) {
+            if (offset < header_end or offset >= self.bytes.len) return error.OffsetOutOfRange;
+            if (self.bytes[offset - 1] != '\n') return error.OffsetNotLineStart;
+        }
+
+        const inner = try allocator.create(BytesReplay);
+        errdefer allocator.destroy(inner);
+        inner.* = .{
+            .bytes = self.bytes,
+            .allocator = allocator,
+            .pos = if (offset == 0) header_end else offset,
+        };
+        return .{ .ptr = inner, .vtable = &bytes_replay_vtable };
+    }
+};
+
+const bytes_vtable = Storage.VTable{
+    .replay = Bytes.replayFn,
+    .lock = Bytes.lockFn,
+    .close = Bytes.closeFn,
+    .headerDigest = Bytes.headerDigestFn,
+    .headerLine = Bytes.headerLineFn,
+};
+
+/// Kept apart from `MemoryReplay`, which reads its backend's buffer again on
+/// every line because a session appends while a shipper reads. These bytes
+/// cannot change.
+const BytesReplay = struct {
+    bytes: []const u8,
+    allocator: std.mem.Allocator,
+    pos: u64,
+    last_line: []const u8 = "",
+    torn: bool = false,
+
+    fn nextFn(ptr: *anyopaque, io: std.Io) ReplayError!?std.json.Parsed(event.Envelope) {
+        _ = io;
+        const self: *BytesReplay = @ptrCast(@alignCast(ptr));
+        self.last_line = "";
+        if (self.pos >= self.bytes.len) return null;
+
+        const line_start = self.pos;
+        const newline = std.mem.indexOfScalarPos(u8, self.bytes, @intCast(self.pos), '\n') orelse {
+            // Bytes after the last newline are half a line, which is what a
+            // log that was cut in the middle of shipping looks like.
+            self.torn = true;
+            return null;
+        };
+        const line = self.bytes[@intCast(line_start)..newline];
+        self.pos = newline + 1;
+
+        var parsed = try event.fromJson(self.allocator, line);
+        parsed.value.id = line_start;
+        self.last_line = line;
+        return parsed;
+    }
+
+    fn lineFn(ptr: *anyopaque) []const u8 {
+        const self: *BytesReplay = @ptrCast(@alignCast(ptr));
+        return self.last_line;
+    }
+
+    fn atFn(ptr: *anyopaque) u64 {
+        const self: *BytesReplay = @ptrCast(@alignCast(ptr));
+        return self.pos;
+    }
+
+    fn truncatedFn(ptr: *anyopaque) bool {
+        const self: *BytesReplay = @ptrCast(@alignCast(ptr));
+        return self.torn;
+    }
+
+    fn deinitFn(ptr: *anyopaque) void {
+        const self: *BytesReplay = @ptrCast(@alignCast(ptr));
+        self.allocator.destroy(self);
+    }
+};
+
+const bytes_replay_vtable = Replay.VTable{
+    .next = BytesReplay.nextFn,
+    .deinit = BytesReplay.deinitFn,
+    .truncated = BytesReplay.truncatedFn,
+    .line = BytesReplay.lineFn,
+    .at = BytesReplay.atFn,
+};
+
 const MemoryReplay = struct {
     memory: *Memory,
     allocator: std.mem.Allocator,
@@ -1066,4 +1227,73 @@ test "a log nothing can open is never reported as verified" {
     try writeWholeFile(io, path, "this is not a chock session log\n");
     try std.testing.expectError(error.BadHeader, verifyFile(allocator, io, path));
     try std.testing.expectEqual(chain.Verdict.unreadable, (chain.Report{}).verdict);
+}
+
+test "a log held as bytes verifies, and its head is the last whole line" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var written = try Memory.init(gpa, "01TESTSESSION");
+    defer written.deinit();
+
+    var locked = try written.storage().lock(io);
+    _ = try locked.append(gpa, io, .{ .session_start = .{
+        .agent_kind = "coder",
+        .model_alias = "main",
+        .parent_session = "",
+    } }, 1000);
+    _ = try locked.append(gpa, io, .{ .session_end = .{ .reason = .finished, .detail = "" } }, 2000);
+    try locked.unlock(io);
+
+    var held: Bytes = .{ .bytes = written.bytes.items };
+
+    const report = try held.report(gpa, io);
+    try std.testing.expectEqual(chain.Verdict.intact, report.verdict);
+    try std.testing.expectEqual(@as(u64, 2), report.events);
+
+    // The same header and the same head as the log it came from.
+    try std.testing.expectEqual(
+        try written.storage().headerDigest(io),
+        try held.storage().headerDigest(io),
+    );
+    try std.testing.expectEqual(written.lastLineDigest(), held.headDigest().?);
+
+    var buffer: [max_header_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings(header_line, try held.storage().headerLine(io, &buffer));
+}
+
+test "bytes cut in the middle of a line read as torn, and bytes nobody may append to" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var written = try Memory.init(gpa, "01TESTSESSION");
+    defer written.deinit();
+
+    var locked = try written.storage().lock(io);
+    _ = try locked.append(gpa, io, .{ .session_start = .{
+        .agent_kind = "coder",
+        .model_alias = "main",
+        .parent_session = "",
+    } }, 1000);
+    _ = try locked.append(gpa, io, .{ .session_end = .{ .reason = .finished, .detail = "" } }, 2000);
+    try locked.unlock(io);
+
+    const whole = written.bytes.items;
+    var torn: Bytes = .{ .bytes = whole[0 .. whole.len - 12] };
+
+    const report = try torn.report(gpa, io);
+    try std.testing.expectEqual(chain.Verdict.torn, report.verdict);
+
+    // A log that was handed over is never appended to.
+    try std.testing.expectError(error.AccessDenied, torn.storage().lock(io));
+
+    // Nothing but a header is a log with no head.
+    var only_header: Bytes = .{ .bytes = header_line ++ "\n" };
+    try std.testing.expectEqual(@as(?chain.Digest, null), only_header.headDigest());
+    const empty_report = try only_header.report(gpa, io);
+    try std.testing.expectEqual(@as(u64, 0), empty_report.events);
+
+    // No newline at all is not a header.
+    var headless: Bytes = .{ .bytes = "{\"chock_log\":1}" };
+    try std.testing.expectError(error.BadHeader, headless.storage().headerDigest(io));
 }

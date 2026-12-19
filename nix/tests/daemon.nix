@@ -256,6 +256,7 @@ pkgs.testers.runNixOSTest {
       services.chock-daemon.environmentFiles = [ "/etc/chock-daemon-test.env" ];
       services.chock-daemon.web.enable = true;
       services.chock-daemon.web.externalUrl = "http://127.0.0.1:7374";
+      systemd.services.chock-web.environment.CHOCK_SETUP_TOKEN = "nixos-test-setup-token";
       services.chock-daemon.web.environmentFiles = [ "/etc/chock-web-test.env" ];
       systemd.services.chock-daemon = {
         after = [
@@ -315,10 +316,10 @@ pkgs.testers.runNixOSTest {
     command("serve UI", "runuser -u chock-web -- curl --fail --silent --compressed --unix-socket /run/chock-web/serve.sock http://localhost/index.html | grep -qi '<!doctype html>'")
     command("first-run setup serves the Phantom app", "runuser -u chock-web -- curl --fail --silent --compressed --unix-socket /run/chock-web/serve.sock http://localhost/setup | grep -q 'boot.js'")
     command("first-run Phantom WASM is available", "runuser -u chock-web -- curl --fail --silent --compressed --output /dev/null --unix-socket /run/chock-web/serve.sock http://localhost/chock-web.wasm")
-    command("daemon-owned OIDC setup", "runuser -u chock-web -- curl --silent --output /dev/null --write-out '%{http_code}' --unix-socket /run/chock-web/serve.sock -H 'Origin: http://127.0.0.1:7374' -H 'Content-Type: application/json' --data '{\"provider\":\"kanidm\",\"issuer\":\"https://127.0.0.1:8787\",\"discovery_url\":\"https://127.0.0.1:8787/.well-known/openid-configuration\",\"client_id\":\"chock-nixos-test\",\"client_secret\":\"nixos-test-secret\",\"admin_subject\":\"nixos-test-admin\"}' http://localhost/api/setup/oidc | grep -qx 201")
+    command("daemon-owned OIDC setup", "runuser -u chock-web -- curl --silent --output /dev/null --write-out '%{http_code}' --unix-socket /run/chock-web/serve.sock -H 'Origin: http://127.0.0.1:7374' -H 'Content-Type: application/json' --data '{\"provider\":\"kanidm\",\"issuer\":\"https://127.0.0.1:8787\",\"discovery_url\":\"https://127.0.0.1:8787/.well-known/openid-configuration\",\"client_id\":\"chock-nixos-test\",\"client_secret\":\"nixos-test-secret\",\"admin_subject\":\"nixos-test-admin\"}' -H 'X-Chock-Setup-Token: nixos-test-setup-token' http://localhost/api/setup/oidc | grep -qx 201")
     command("OIDC configuration is private", "test \"$(stat -c %a /var/lib/chock/service-oidc.json)\" = 600 && grep -q 'nixos-test-secret' /var/lib/chock/service-oidc.json")
-    command("OIDC setup cannot be repeated", "runuser -u chock-web -- curl --silent --output /dev/null --write-out '%{http_code}' --unix-socket /run/chock-web/serve.sock -H 'Origin: http://127.0.0.1:7374' -H 'Content-Type: application/json' --data '{}' http://localhost/api/setup/oidc | grep -qx 409")
-    command("local setup is closed after OIDC setup", "runuser -u chock-web -- curl --silent --output /dev/null --write-out '%{http_code}' --unix-socket /run/chock-web/serve.sock -H 'Origin: http://127.0.0.1:7374' -H 'Content-Type: application/json' --data '{\"username\":\"another-admin\",\"password\":\"correct horse battery staple\"}' http://localhost/api/setup/local | grep -qx 403")
+    command("OIDC setup cannot be repeated", "runuser -u chock-web -- curl --silent --output /dev/null --write-out '%{http_code}' --unix-socket /run/chock-web/serve.sock -H 'Origin: http://127.0.0.1:7374' -H 'Content-Type: application/json' --data '{}' -H 'X-Chock-Setup-Token: nixos-test-setup-token' http://localhost/api/setup/oidc | grep -qx 409")
+    command("local setup is closed after OIDC setup", "runuser -u chock-web -- curl --silent --output /dev/null --write-out '%{http_code}' --unix-socket /run/chock-web/serve.sock -H 'Origin: http://127.0.0.1:7374' -H 'Content-Type: application/json' --data '{\"username\":\"another-admin\",\"password\":\"correct horse battery staple\"}' -H 'X-Chock-Setup-Token: nixos-test-setup-token' http://localhost/api/setup/local | grep -qx 403")
     command("gateway auth mode", "runuser -u chock-web -- curl --fail --silent --unix-socket /run/chock-web/serve.sock http://localhost/api/auth/status | grep -q '\"mode\":\"oidc\"'")
     gateway = "runuser -u chock-web -- curl --silent --unix-socket /run/chock-web/serve.sock"
     idp = "curl --silent --cacert ${oidcTestCert}"
