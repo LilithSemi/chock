@@ -4,6 +4,18 @@
 of a flake. Getting a program the session has not got is `provide_tool`, which
 is in [tools.md](tools.md).
 
+Host closure queries, dev-shell realization, and garbage-collector roots use
+a Unix-domain Nix daemon socket. Chock accepts `NIX_REMOTE=daemon` or a
+`unix://` socket URI for these operations. With no selector, it uses
+`NIX_DAEMON_SOCKET_PATH` or Nix's default daemon socket.
+
+`provide_tool` resolves the package offline and checks for already-realized
+outputs over the Unix socket. A package that still needs a build goes to the
+session's isolated Nix workers. Those workers use the phase's network rules
+and have no general workspace mounts. The package's registry and flake inputs
+must already be available for offline resolution. Operator-supplied `--with`
+packages use the startup provisioning path.
+
 # Asking Nix what something is
 
 The agent sends one Nix expression and reads the value back.
@@ -24,10 +36,10 @@ runs git on `self` fails in the build with "not a git repository", and
 
 ## Nothing is built
 
-The expression is evaluated inside Chock, by its own evaluator, so no `nix`
-process starts and no store is opened. A derivation answers what it is and
-where its derivation file would be, because that path is computed from the
-derivation itself and is not looked up anywhere.
+Chock starts a fresh sandboxed evaluator for each expression. The child runs
+Fix with no network or store writes. It has no Nix daemon connection. A
+derivation answers what it is and where its derivation file would be. The
+evaluator computes that path from the derivation itself.
 
 A build is a different act, and this tool does none. An expression that needs
 the result of a build, such as an import of a derivation, is refused, and the
@@ -36,18 +48,16 @@ derivation instead of sending the same expression again.
 
 ## What it can read
 
-The evaluation is pure. The environment is empty, `NIX_PATH` and channels
-answer nothing, and a path outside the workspace is refused. The workspace is
-the throwaway copy of the project the agent already works in, so an expression
-reads the same tree every other tool call reads.
+The evaluation is pure. Nix code sees an empty environment, and `NIX_PATH`
+and channels answer nothing. The sandbox gives the evaluator the throwaway
+workspace and the files its executable needs to start.
 
 ## What bounds it
 
-An evaluation runs in Chock's own process and not in the sandbox, so it is
-bounded where it runs: a recursion deeper than the call depth stops with an
-error, the collector holds the memory an evaluation keeps, and the rendered
-answer stops at 16384 bytes. Nothing bounds how long an evaluation runs, so
-an expression that loops runs until the session is stopped with Ctrl-C.
+The evaluator gets a read-only view of the workspace. Chock refuses the call
+if the sandbox cannot start. A recursion deeper than the call depth stops
+with an error, and the rendered value is limited to 16384 bytes. Chock stops
+the child after two minutes or when you cancel the running tool call.
 
 ## The store caps
 
@@ -143,7 +153,8 @@ nobody evaluated here would be running a program of the model's choosing on
 your machine with a content hash in front of it.
 
 That evaluation runs as `chock derive`, in a sandbox of its own whose `/nix`
-is the session's store. An object an evaluation writes has to land at the
+is the session's store. Pure evaluation refuses `builtins.storePath`. Declare
+build inputs in the flake. An object an evaluation writes has to land at the
 absolute path the evaluation computed, or the evaluation cannot read it back,
 so the store it writes to is the store it names.
 
@@ -300,10 +311,13 @@ substituters off and a fixed output derivation still fetches with it set, so
 Chock does not pass it and your binary cache keeps working. A host Chock's
 reader did not find is a host nobody was asked about.
 
-The build uses the session's own store. In daemon mode Chock starts a private
-Nix daemon inside the build sandbox. With an internal proxy configured, its
-connections and the connections from fixed-output builders go through the
-broker under the session's Nix network rules.
+Builds use the session's own store. Each phase starts its own Nix worker
+inside the phase sandbox. Chock requests realization over the worker's private
+socket. With an internal proxy configured, connections from the worker and
+fixed-output builders go through the broker under the session's Nix network
+rules. On native Linux, the session supervisor also owns an offline daemon in a
+separate sandbox for closure queries. The supervisor stops that daemon when the
+session ends.
 
 A build runs on Linux. The store a session builds in is a bind mount, and the
 sandbox Nix gives a builder is a user namespace. macOS has neither, so
@@ -327,8 +341,10 @@ attacker may have written, which is why the hosts in it are asked about at all.
 Only `allow` fetches at startup, because a session that is starting up has
 nobody to prompt: `ask` is off there the same way it is for a language server.
 
-Everything it fetched goes in your store, and the evaluation takes each input
-from there, by the hash the lock pins. A node Chock cannot turn into a host is
+Fix stages the approved lock entries in your store without evaluating their
+flake outputs. The offline evaluator takes each input from the store, by the
+hash the lock pins. Prefetch only stages entries present in the lock. A node
+Chock cannot turn into a host is
 a refusal rather than a guess: an `indirect` input names a registry entry and
 not a host, and an `ssh://` URL is not a scheme that can be named as a host and
 a port.

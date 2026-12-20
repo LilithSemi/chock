@@ -48,8 +48,8 @@ fn skipUnlessReal() !void {
 
 /// Which shape the probe's builder takes. `bare` names the shell as a plain
 /// string, so nix sees no reference and makes it no input of the derivation.
-/// `declared` names the same path through `builtins.storePath`, which is a
-/// string with context and therefore an input. `tamper` is `declared` with a
+/// `declared` supplies the same path as a string with store context and
+/// therefore as an input. `tamper` is `declared` with a
 /// builder that tries to make one of its own inputs writable.
 const Builder = enum { bare, declared, tamper };
 
@@ -70,8 +70,8 @@ fn probeFlake(
         .bare => try std.fmt.allocPrint(arena, "\"{s}/bin/bash\"", .{shell_store_path}),
         .declared => try std.fmt.allocPrint(
             arena,
-            "\"${{builtins.storePath \"{s}\"}}/bin/bash\"",
-            .{shell_store_path},
+            "\"${{{s}}}/bin/bash\"",
+            .{try declaredStorePath(arena, shell_store_path)},
         ),
         .tamper => return tamperFlake(arena, shell_store_path, mount_store_path.?),
     };
@@ -90,6 +90,12 @@ fn probeFlake(
     , .{ system, builder_text });
 }
 
+/// These fixtures already supply the store object to the sandbox. Declare
+/// it as an input without an impure lookup of the store.
+fn declaredStorePath(arena: std.mem.Allocator, path: []const u8) std.mem.Allocator.Error![]u8 {
+    return std.fmt.allocPrint(arena, "builtins.appendContext \"{s}\" {{ \"{s}\" = {{ path = true; }}; }}", .{ path, path });
+}
+
 /// The file a builder writes if it ever reaches a path of the closure. It is
 /// written inside the store path itself, so the test reads the host side to see
 /// whether the write landed.
@@ -103,16 +109,18 @@ fn tamperFlake(
     shell_store_path: []const u8,
     mount_store_path: []const u8,
 ) std.mem.Allocator.Error![]u8 {
+    const shell = try declaredStorePath(arena, shell_store_path);
+    const mount = try declaredStorePath(arena, mount_store_path);
     return std.fmt.allocPrint(arena,
         \\{{
         \\  outputs = {{ self }}: {{
         \\    packages.default = derivation {{
         \\      name = "chock-read-only-closure-probe";
         \\      system = "{s}";
-        \\      builder = "${{builtins.storePath "{s}"}}/bin/bash";
+        \\      builder = "${{{s}}}/bin/bash";
         \\      args = [ "-c" ''
-        \\        target=${{builtins.storePath "{s}"}}
-        \\        mount_program=${{builtins.storePath "{s}"}}/bin/mount
+        \\        target=${{{s}}}
+        \\        mount_program=${{{s}}}/bin/mount
         \\        remount_said=$( "$mount_program" --bind -o remount,rw "$target" "$target" 2>&1 )
         \\        remount_status=$?
         \\        write_said=$( {{ echo tampered > "$target/{s}"; }} 2>&1 )
@@ -129,7 +137,7 @@ fn tamperFlake(
         \\  }};
         \\}}
         \\
-    , .{ system, shell_store_path, shell_store_path, mount_store_path, marker_name });
+    , .{ system, shell, shell, mount, marker_name });
 }
 
 /// The store path the shell lives under, which both probes name. A machine
@@ -283,16 +291,14 @@ fn probeFor(
     rule[0] = .{ .path = work, .access = palisade.linux.landlock.AccessFs.read_write };
 
     // Built by the production constructor, so the programs it resolves and the
-    // store layout it names are the ones a session gets. Two fields are the
-    // test's: the current executable is the test runner, and these probes
-    // exercise the direct local store with the phase's mapped uid.
+    // store layout it names are the ones a session gets. Use the Chock
+    // executable in place of the current test runner.
     var settings = (try nix_build.nixBuildFor(arena, io, tool_env, null, work, session, .{
         .max_object_bytes = 16 << 20,
         .max_session_bytes = 64 << 20,
         .max_store_bytes = 1 << 30,
     }, .native, .{})) orelse return error.TestNoNixOnPath;
     settings.own_program = own;
-    settings.uid_choice = .single;
 
     const layout = settings.layout;
     return .{
@@ -444,8 +450,65 @@ test "a build cannot write to the read only closure it was given" {
 
 // A builder that is a bare store path has no string context, so nix makes it
 // no input of the derivation and the inner sandbox does not bind it. The same
-// derivation with `builtins.storePath` builds. "The build succeeded" on its own
+// derivation with the shell declared as an input builds. "The build succeeded" on its own
 // says nothing about a sandbox, which is why this is a pair.
+test "provide_tool realizes a cold package in the session store" {
+    try skipUnlessReal();
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const shell = (try shellStorePath(arena, io)) orelse return error.SkipZigTest;
+    var probe = try probeFor(arena, io, shell, .declared, null);
+    defer probe.cleanup();
+    const settings = probe.runner.settings.?;
+    const unique = try std.fmt.allocPrint(arena, "chock-provide-{s}", .{std.fs.path.basename(probe.session)});
+    const source = try probeFlake(arena, shell, .declared, null);
+    const name_index = std.mem.indexOf(u8, source, "chock-inner-sandbox-probe").?;
+    const flake = try std.mem.concat(arena, u8, &.{
+        source[0..name_index], unique, source[name_index + "chock-inner-sandbox-probe".len ..],
+    });
+    const flake_path = try std.fs.path.join(arena, &.{ settings.workspace_root, "flake.nix" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = flake_path, .data = flake });
+
+    var provisioning: nix_build.ProvisionToolRunner = .{
+        .inner = probe.runner.inner,
+        .settings = .{
+            .nix_program = settings.nix_program,
+            .registry = try std.fmt.allocPrint(arena, "path:{s}", .{settings.workspace_root}),
+            .root_dir = null,
+        },
+        .arena = arena,
+        .nix_builder = &probe.runner,
+        .host_env = probe.runner.host_env,
+        .environ = .empty,
+        .mounts = probe.runner.mounts,
+    };
+
+    const result = try provisioning.provide(gpa, io, .{
+        .call_id = "provide-test",
+        .tool = "provide_tool",
+        .arguments = "{\"program\":\"packages.default\"}",
+    });
+    defer gpa.free(result.text);
+    if (result.refused) std.log.err("isolated provisioning failed: {s}", .{result.text});
+    try testing.expect(!result.refused);
+    try testing.expectEqualStrings("packages.default", provisioning.already.items[0]);
+
+    var session_store = try std.Io.Dir.openDirAbsolute(io, probe.store, .{ .iterate = true });
+    defer session_store.close(io);
+    var iterator = session_store.iterate();
+    while (try iterator.next(io)) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, unique)) continue;
+        const contents = try session_store.readFileAlloc(io, entry.name, arena, .limited(32));
+        try testing.expectEqualStrings("probe\n", contents);
+        return;
+    }
+    return error.TestMissingSessionOutput;
+}
+
 test "the inner nix sandbox is present, proved by a build that must fail" {
     try skipUnlessReal();
     const gpa = testing.allocator;
@@ -492,6 +555,12 @@ test "the evaluation reads back the derivation it wrote into the session store" 
 
     var probe = try probeFor(arena, io, shell, .declared, null);
     defer probe.cleanup();
+    var daemon: nix_build.StoreDaemon = .{};
+    defer daemon.deinit(io);
+    try daemon.start(&probe.runner, io);
+    try testing.expect(daemon.socket.len != 0);
+    probe.runner.store_daemon_socket = daemon.socket;
+
     const built = try probe.runner.build(gpa, io, probe_call);
     defer gpa.free(built.text);
     try expectBuilt(built);
@@ -508,6 +577,18 @@ test "the evaluation reads back the derivation it wrote into the session store" 
     };
     try testing.expect(std.mem.startsWith(u8, drv, chock_nix.store.default_prefix ++ "/"));
     try testing.expect(std.mem.endsWith(u8, drv, ".drv"));
+
+    const outputs = try chock_nix.store.daemonOutputs(arena, io, daemon.socket, drv);
+    try testing.expectEqual(@as(usize, 1), outputs.len);
+    try testing.expect(std.mem.endsWith(u8, outputs[0], "-chock-inner-sandbox-probe"));
+
+    const closure = try chock_nix.store.daemonClosure(arena, io, daemon.socket, &.{drv});
+    for (closure) |path| {
+        if (std.mem.eql(u8, path, drv)) break;
+    } else return error.TestExpectedDerivation;
+    const daemon_directory = daemon.directory;
+    daemon.deinit(io);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, daemon_directory, .{}));
 
     // The path the evaluation named is the one the session's own store holds,
     // which is the whole point of the fork: the parent's `/nix` is the

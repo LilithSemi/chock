@@ -11,7 +11,6 @@ const chock_proto = @import("chock-proto");
 const tty = @import("../tty.zig");
 const run = @import("../run.zig");
 const reaches = run.reaches;
-const resolveOptionalProgram = @import("nix_build.zig").resolveOptionalProgram;
 
 const testing = std.testing;
 const run_testing = @import("testing.zig");
@@ -180,10 +179,6 @@ pub fn fetchFlakeInputs(
 ) std.mem.Allocator.Error!FlakeInputs {
     const lock_bytes = (try readProjectLock(arena, io, project_root)) orelse return .{};
 
-    const nix_program = (try resolveOptionalProgram(arena, io, env, "nix")) orelse return .{
-        .missing = "nix is not on this machine's PATH, so no flake input was fetched",
-    };
-
     const chain = try arena.alloc([]const u8, chain_links.len + 1);
     for (chain_links, chain[0..chain_links.len]) |link, *slot| slot.* = link.agent_kind;
     chain[chain_links.len] = agent_kind;
@@ -199,26 +194,17 @@ pub fn fetchFlakeInputs(
         .agent_kind = agent_kind,
         .model = model,
     };
-    var diag: ?chock_nix.Diagnostic = null;
     var fetch_env = try chock_nix.inputs.fetchEnv(arena, env);
     if (proxy) |url| try chock_nix.inputs.setProxy(&fetch_env, url);
-    var host = chock_nix.provision.Host{ .nix_program = nix_program, .env = &fetch_env, .diag = &diag };
 
-    const answer = chock_nix.inputs.fetchAll(
+    const answer = try chock_nix.inputs.fetchAll(
         arena,
         io,
-        host.runner(),
+        &fetch_env,
         gate.gate(),
         project_root,
         lock_bytes,
-    ) catch |err| {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        if (diag) |*fault| tty.print(.warn, "chock: {f}\n", .{fault});
-        return .{
-            .wanted = wanted,
-            .missing = "the flake inputs could not be fetched, because nix could not be run",
-        };
-    };
+    );
 
     switch (answer) {
         .fetched => |paths| {

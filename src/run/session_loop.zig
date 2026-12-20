@@ -333,6 +333,7 @@ pub fn runSession(
         .settings = .{
             .workspace_root = started.workspace.workPath(),
             .caps = started.nix_caps,
+            .sandbox = started.sandbox_config,
         },
     };
 
@@ -355,11 +356,20 @@ pub fn runSession(
         .internal_proxy = started.internal_proxy,
     };
 
+    var store_daemon: run_nix_build.StoreDaemon = .{};
+    defer store_daemon.deinit(io);
+    store_daemon.start(&nix_build, io) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => return err,
+        else => tty.detail("chock: session Nix daemon is unavailable ({t})\n", .{err}),
+    };
+    if (store_daemon.socket.len != 0) nix_build.store_daemon_socket = store_daemon.socket;
+
     var nix_env: ?std.process.Environ.Map = if (started.internal_proxy != null) try env.clone(gpa) else null;
     defer if (nix_env) |*scoped| scoped.deinit();
     if (nix_env) |*scoped| try chock_nix.inputs.setProxy(scoped, started.internal_proxy.?);
     var provisioning = ProvisionToolRunner{
         .inner = nix_build.runner(),
+        .nix_builder = &nix_build,
         .settings = started.provisioning,
         .arena = provision_arena.allocator(),
         .host_env = if (nix_env) |*scoped| scoped else env,

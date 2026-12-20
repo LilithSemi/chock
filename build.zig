@@ -987,16 +987,15 @@ pub fn build(b: *std.Build) void {
     // a dev shell is evaluated before a session, a workspace, or a sandbox
     // exists, so it must not need any of them.
     //
-    // fix, the Nix evaluator in Zig, is the one dependency it takes: an
-    // evaluation then needs no `nix` process, and no store, because store
-    // writes stay off until a caller asks for them. See
-    // `lib/chock-nix/eval.zig`.
+    // Fix evaluates Nix expressions. nix.zig provides shared NAR and store primitives.
     const fix = b.dependency("fix", .{ .target = target, .optimize = optimize });
+    const nix = b.dependency("nix_zig", .{ .target = target, .optimize = optimize });
     const chock_nix = b.addModule("chock-nix", .{
         .root_source_file = b.path("lib/chock-nix.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{
+            .{ .name = "nix", .module = nix.module("nix") },
             .{ .name = "expr", .module = fix.module("expr") },
             .{ .name = "store", .module = fix.module("store") },
             // For the ephemeral store, which gives a build phase its mount set
@@ -1005,6 +1004,11 @@ pub fn build(b: *std.Build) void {
             .{ .name = "palisade", .module = palisade },
         },
     });
+
+    if (target.result.os.tag == .linux and target.result.abi != .android) {
+        chock_nix.link_libc = true;
+        chock_nix.linkSystemLibrary("sqlite3", .{});
+    }
 
     // fix's evaluator dispatches one opcode to the next with
     // `@call(.always_tail)`, and the self-hosted x86_64 backend cannot emit a

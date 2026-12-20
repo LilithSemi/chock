@@ -719,8 +719,8 @@ pub const Tool = enum {
                 "that is the whole of it, so an expression that reads the result of a build, " ++
                 "such as an import of a derivation, is refused and says which derivation it " ++
                 "wanted. The evaluation is pure: the environment is empty, there is no " ++
-                "NIX_PATH and no channel, and it reads files inside the workspace and nothing " ++
-                "else on the machine. Give the expression alone, the way you would type it " ++
+                "NIX_PATH and no channel, and it reads the workspace through a read-only " ++
+                "sandbox. Give the expression alone, the way you would type it " ++
                 "into a repl. The answer is rendered the same way a repl renders it, up to " ++
                 max_nix_eval_text ++ " bytes.",
             .nix_build => "Build one attribute of a flake, and get what it produced. Use it " ++
@@ -1010,9 +1010,8 @@ pub const provision_needs_a_session = "no program was provisioned: a program is 
     "toolchain of a whole session, and this tool call was run without one. Do the work with a " ++
     "program the toolchain already has.";
 
-pub const nix_eval_needs_a_session = "nothing was evaluated: a Nix evaluation runs in the " ++
-    "harness itself, outside every sandbox, and this tool call was run without the session " ++
-    "that owns it. Work from what is in the project instead.";
+pub const nix_eval_needs_a_session = "nothing was evaluated: a Nix evaluation needs a session " ++
+    "to start its sandbox. Work from what is in the project instead.";
 
 pub const nix_build_needs_a_session = "nothing was built: a build is evaluated in the harness " ++
     "and realised on the machine, and this tool call was run without the session that owns " ++

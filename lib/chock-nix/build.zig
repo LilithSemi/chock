@@ -1,6 +1,7 @@
 //! The agent names an attribute to build, and the host builds it. The build
 
 const std = @import("std");
+const nix_nar = @import("nix").nar;
 
 const backend = @import("backend.zig");
 const daemon = @import("store").daemon;
@@ -186,7 +187,7 @@ pub const DaemonWriter = struct {
                 text.bytes,
                 text.references,
             ),
-            .nar => |nar| self.store.addPath(allocator, nar.name, nar.bytes, &.{}),
+            .nar => |nar| self.store.addPath(allocator, nar.name, .{ .bytes = nar.bytes }, &.{}),
             .flat => |flat| self.store.addFlatFile(allocator, flat.name, flat.bytes, &.{}),
         };
     }
@@ -198,7 +199,6 @@ pub const DeriveRequest = struct {
     workspace_root: []const u8,
     installable: []const u8,
     expression: []const u8,
-    nix_store_program: []const u8,
     /// Where the child writes its answer. Nothing an expression can do writes a
     /// file at a path of its own choosing, so this file holds the child's own
     /// words and nothing else.
@@ -213,6 +213,9 @@ pub const DeriveRequest = struct {
 /// under `Layout.root`.
 pub const answer_name = "derive-answer";
 pub const answer_inside = "/nix/" ++ answer_name;
+pub const realization_name = ".chock-nix-realization.json";
+pub const realization_inside = "/nix/" ++ realization_name;
+pub const max_realization_bytes = 10 * 1024 * 1024;
 
 /// The command line that asks one child for one derivation. The request
 /// travels in argv because the child is spawned with no stdin of its own.
@@ -227,7 +230,6 @@ pub fn deriveArgv(
     try argv.appendSlice(arena, &.{ self_exe, "derive" });
     try argv.appendSlice(arena, &.{ "--workspace", request.workspace_root });
     try argv.appendSlice(arena, &.{ "--installable", request.installable });
-    try argv.appendSlice(arena, &.{ "--nix-store", request.nix_store_program });
     try argv.appendSlice(arena, &.{ "--answer", request.answer_path });
     try argv.appendSlice(arena, &.{
         "--max-object-bytes",
@@ -273,135 +275,34 @@ pub fn derivedFrom(answer: []const u8) Derived {
     return .unreadable;
 }
 
-/// Writes one `nix-archive-1` archive out as files at `target`. The evaluation
-/// that made the archive is Chock's own, so a shape this does not understand is
-/// a fault of Chock and never of the project.
+/// Restore one complete archive before publishing the store object.
 pub fn unpackArchive(
     arena: std.mem.Allocator,
     io: std.Io,
     target: []const u8,
     bytes: []const u8,
 ) anyerror!void {
-    var archive: Archive = .{ .arena = arena, .io = io, .bytes = bytes };
-    try archive.expect("nix-archive-1");
-    try archive.node(target, 0);
-    if (archive.at != bytes.len) return WriteError.StoreObjectNotWritten;
+    var staging = nix_nar.StagedRestore.start(io, .cwd(), target) catch |err| switch (err) {
+        error.InvalidArchive => return WriteError.StoreObjectNotWritten,
+        else => return err,
+    };
+    defer staging.deinit();
+
+    var reader = std.Io.Reader.fixed(bytes);
+    staging.read(arena, &reader, .{ .max_bytes = bytes.len }) catch |err| switch (err) {
+        error.InvalidArchive, error.ArchiveTooLarge, error.ArchiveTooDeep => return WriteError.StoreObjectNotWritten,
+        else => return err,
+    };
+    if (reader.bufferedLen() != 0) return WriteError.StoreObjectNotWritten;
+    try staging.publish();
 }
 
-/// A reader over an archive's parts. Each part is a length and its bytes,
-/// padded to eight, and the grammar is the one `nix-store --dump` writes.
-const Archive = struct {
-    arena: std.mem.Allocator,
-    io: std.Io,
-    bytes: []const u8,
-    at: usize = 0,
-
-    /// How deep a source tree may nest. A real one is far below this, and an
-    /// archive that asks for more is refused rather than taking the stack.
-    const max_depth: usize = 64;
-
-    fn next(self: *Archive) WriteError![]const u8 {
-        if (self.bytes.len - self.at < 8) return WriteError.StoreObjectNotWritten;
-        const length = std.mem.readInt(u64, self.bytes[self.at..][0..8], .little);
-        self.at += 8;
-        if (length > self.bytes.len - self.at) return WriteError.StoreObjectNotWritten;
-        const held = self.bytes[self.at..][0..@intCast(length)];
-        self.at += held.len;
-        const padding = (8 - held.len % 8) % 8;
-        if (padding > self.bytes.len - self.at) return WriteError.StoreObjectNotWritten;
-        self.at += padding;
-        return held;
-    }
-
-    fn expect(self: *Archive, word: []const u8) WriteError!void {
-        if (!std.mem.eql(u8, try self.next(), word)) return WriteError.StoreObjectNotWritten;
-    }
-
-    fn node(self: *Archive, target: []const u8, depth: usize) anyerror!void {
-        if (depth > max_depth) return WriteError.StoreObjectNotWritten;
-        try self.expect("(");
-        try self.expect("type");
-        const kind = try self.next();
-
-        if (std.mem.eql(u8, kind, "regular")) {
-            var word = try self.next();
-            var executable = false;
-            if (std.mem.eql(u8, word, "executable")) {
-                try self.expect("");
-                executable = true;
-                word = try self.next();
-            }
-            if (!std.mem.eql(u8, word, "contents")) return WriteError.StoreObjectNotWritten;
-            try std.Io.Dir.cwd().writeFile(self.io, .{
-                .sub_path = target,
-                .data = try self.next(),
-                .flags = .{
-                    .permissions = if (executable) .executable_file else .default_file,
-                },
-            });
-        } else if (std.mem.eql(u8, kind, "symlink")) {
-            try self.expect("target");
-            try std.Io.Dir.cwd().symLink(self.io, try self.next(), target, .{});
-        } else if (std.mem.eql(u8, kind, "directory")) {
-            try std.Io.Dir.cwd().createDirPath(self.io, target);
-            // Entries rise in name order, which is what an archive holds. A
-            // repeated name could name a symlink and then a directory, and the
-            // second write would go through the first and land outside.
-            var last: []const u8 = "";
-            while (true) {
-                const word = try self.next();
-                if (std.mem.eql(u8, word, ")")) return;
-                if (!std.mem.eql(u8, word, "entry")) return WriteError.StoreObjectNotWritten;
-                try self.expect("(");
-                try self.expect("name");
-                const name = try self.next();
-                if (!isPlainName(name)) return WriteError.StoreObjectNotWritten;
-                if (!std.mem.lessThan(u8, last, name)) return WriteError.StoreObjectNotWritten;
-                last = name;
-                try self.expect("node");
-                try self.node(try std.fs.path.join(self.arena, &.{ target, name }), depth + 1);
-                try self.expect(")");
-            }
-        } else return WriteError.StoreObjectNotWritten;
-
-        try self.expect(")");
-    }
-};
-
-/// Whether an entry stays in the directory it is named in. A name that climbs
-/// or carries a separator would write outside the store path.
-fn isPlainName(name: []const u8) bool {
-    if (name.len == 0) return false;
-    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
-    return std.mem.indexOfAny(u8, name, "/\\\x00") == null;
-}
-
-/// The archive of one regular file, which is what nix hashes to register a text
-/// or a flat object. Each part is a length and its bytes, padded to eight.
+/// The archive Nix hashes to register a text or flat store object.
 pub fn narOfRegularFile(
     arena: std.mem.Allocator,
     bytes: []const u8,
 ) std.mem.Allocator.Error![]u8 {
-    var archive: std.ArrayList(u8) = .empty;
-    errdefer archive.deinit(arena);
-    for ([_][]const u8{ "nix-archive-1", "(", "type", "regular", "contents" }) |word| {
-        try appendPadded(arena, &archive, word);
-    }
-    try appendPadded(arena, &archive, bytes);
-    try appendPadded(arena, &archive, ")");
-    return archive.toOwnedSlice(arena);
-}
-
-fn appendPadded(
-    arena: std.mem.Allocator,
-    archive: *std.ArrayList(u8),
-    bytes: []const u8,
-) std.mem.Allocator.Error!void {
-    var length: [8]u8 = undefined;
-    std.mem.writeInt(u64, &length, bytes.len, .little);
-    try archive.appendSlice(arena, &length);
-    try archive.appendSlice(arena, bytes);
-    try archive.appendNTimes(arena, 0, (8 - bytes.len % 8) % 8);
+    return nix_nar.encodeRegularFile(arena, bytes, false);
 }
 
 /// The path, its archive hash and size, what built it, and its references, one
@@ -434,10 +335,8 @@ pub const Writing = struct {
         .add_object = addObject,
     };
 
-    /// A path this run fetched, or one the store already holds. The second
-    /// case is what `builtins.storePath` names: an object that is on disk and
-    /// registered, which this run never fetched and has no recipe for. Without
-    /// it the evaluator claims that path as a missing writer and refuses.
+    /// A path this run fetched or one the store already holds. An existing
+    /// object can be an input even when this evaluation has no recipe for it.
     fn isValidPath(context: *anyopaque, path: []const u8) anyerror!bool {
         const self: *Writing = @ptrCast(@alignCast(context));
         for (self.fetched_paths) |one| {
@@ -1109,7 +1008,6 @@ test "the request to one eval child ends with the expression and names each inpu
         .workspace_root = "/work",
         .installable = "/work#packages.default",
         .expression = "(builtins.getFlake \"/work\").\"packages\".\"default\"",
-        .nix_store_program = "/nix/store/ddd-nix/bin/nix-store",
         .answer_path = answer_inside,
         .inputs = &inputs,
         .max_object_bytes = 11,
@@ -1135,10 +1033,6 @@ test "the request to one eval child ends with the expression and names each inpu
     try testing.expectEqualStrings("11", valueAfter(argv, "--max-object-bytes").?);
     try testing.expectEqualStrings("22", valueAfter(argv, "--max-session-bytes").?);
     try testing.expectEqualStrings("/work", valueAfter(argv, "--workspace").?);
-    try testing.expectEqualStrings(
-        "/nix/store/ddd-nix/bin/nix-store",
-        valueAfter(argv, "--nix-store").?,
-    );
     try testing.expectEqualStrings(answer_inside, valueAfter(argv, "--answer").?);
 }
 
@@ -1322,6 +1216,13 @@ test "a tree is unpacked as files, and a truncated archive is refused" {
         WriteError.StoreObjectNotWritten,
         unpackArchive(arena, io, broken, probe_archive[0 .. probe_archive.len - 8]),
     );
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, std.fs.path.basename(broken), .{}));
+
+    try testing.expectError(
+        WriteError.StoreObjectNotWritten,
+        unpackArchive(arena, io, broken, probe_archive ++ archivePart("trailing")),
+    );
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, std.fs.path.basename(broken), .{}));
 }
 
 /// Entry `a` as a symlink to another directory, then entry `a` again as a

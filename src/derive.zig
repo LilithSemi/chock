@@ -12,7 +12,7 @@ const Exit = @import("exit.zig").Exit;
 const tty = @import("tty.zig");
 
 const usage_text =
-    \\Usage: chock derive --workspace <dir> --installable <text> --nix-store <program>
+    \\Usage: chock derive --workspace <dir> --installable <text>
     \\                    --answer <file> --max-object-bytes <n> --max-session-bytes <n>
     \\                    [--input <store path>]... --expression <text>
     \\
@@ -35,7 +35,6 @@ const Request = struct {
     workspace_root: []const u8 = "",
     installable: []const u8 = "",
     expression: []const u8 = "",
-    nix_store_program: []const u8 = "",
     answer_path: []const u8 = "",
     inputs: []const []const u8 = &.{},
     max_object_bytes: u64 = 0,
@@ -55,9 +54,21 @@ pub fn main(
 
     _ = exe_path;
 
-    if (args.len > 0 and std.mem.eql(u8, args[0], "--nix-daemon")) {
-        return buildWithDaemon(init, args[1..]);
+    if (args.len == 2 and (std.mem.eql(u8, args[0], "--package") or std.mem.eql(u8, args[0], "--startup-package"))) {
+        const lookup: chock_nix.provision.PackageLookup = if (std.mem.eql(u8, args[0], "--package")) .offline else .startup;
+        const recipe = chock_nix.provision.evaluatePackage(arena, io, init.environ_map, args[1], lookup) catch |err| {
+            tty.print(.err, "Package evaluation failed ({t}).\n", .{err});
+            return Exit.faulted.code();
+        };
+        var buffer: [4096]u8 = undefined;
+        var stdout = std.Io.File.stdout().writer(io, &buffer);
+        try std.json.Stringify.value(recipe, .{}, &stdout.interface);
+        try stdout.interface.flush();
+        return Exit.finished.code();
     }
+
+    if (args.len > 0 and std.mem.eql(u8, args[0], "--realize"))
+        return realizePhase(init, args[1..]);
 
     const request = readArgs(arena, args) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -120,59 +131,55 @@ pub fn main(
         return refuse(arena, io, request.answer_path, try refusalText(arena, &session, &driver, request, err));
     };
 
-    store_writer.register(request.nix_store_program, init.environ_map) catch |err| {
+    store_writer.stageRegistration(chock_nix.registration.eval_inside) catch |err| {
         return refuse(arena, io, request.answer_path, try std.fmt.allocPrint(
             arena,
             "{s} was not built: what the evaluation wrote could not be registered in this " ++
-                "session's own Nix store ({s}), so nix would find none of it. It said: {s}. " ++
+                "session's own Nix store ({s}). " ++
                 "Tell the user, and do the work with what the toolchain already has.",
-            .{ request.installable, @errorName(err), store_writer.said },
+            .{ request.installable, @errorName(err) },
         ));
     };
 
     return say(arena, io, request.answer_path, "derivation {s}\n", .{drv_path});
 }
 
-fn buildWithDaemon(init: std.process.Init, argv: []const []const u8) !u8 {
-    if (argv.len < 2 or !std.fs.path.isAbsolute(argv[0]) or !std.mem.eql(u8, argv[1], "build"))
-        return Exit.usage.code();
-
-    // The phase has a private /tmp. Keep the socket off the shared store and
-    // fail if a socket already exists so the client only reaches this daemon.
-    const socket = "/tmp/chock-nix-daemon.sock";
+/// The phase launches its own worker inside the phase's sandbox. In
+/// particular, the build is never forwarded to a daemon outside its mounts
+/// and network namespace.
+fn realizePhase(init: std.process.Init, args: []const []const u8) !u8 {
+    if (args.len < 2 or !std.fs.path.isAbsolute(args[0])) return Exit.usage.code();
+    const arena = init.arena.allocator();
     const io = init.io;
-    if (std.Io.Dir.cwd().statFile(io, socket, .{})) |_| {
+    const socket = "/tmp/chock-nix-worker.sock";
+    const cwd = std.Io.Dir.cwd();
+    if (cwd.statFile(io, socket, .{ .follow_symlinks = false })) |_| {
         return error.NixDaemonSocketInUse;
     } else |err| switch (err) {
         error.FileNotFound => {},
         else => return err,
     }
 
-    var env = try init.environ_map.clone(init.gpa);
+    var env = try init.environ_map.clone(arena);
     defer env.deinit();
     try env.put("NIX_DAEMON_SOCKET_PATH", socket);
     try env.put("NIX_REMOTE", "local");
-    var daemon = try std.process.spawn(io, .{
-        .argv = &.{ argv[0], "daemon" },
+    var worker = try std.process.spawn(io, .{
+        .argv = &.{ args[0], "daemon" },
         .environ_map = &env,
         .stdin = .ignore,
         .stdout = .ignore,
     });
     defer std.Io.Dir.deleteFileAbsolute(io, socket) catch {};
-    defer daemon.kill(io);
+    defer worker.kill(io);
 
     const clock = std.Io.Clock.awake;
-    const deadline = std.Io.Clock.Timestamp.now(io, clock).addDuration(.{
-        .raw = .fromSeconds(5),
-        .clock = clock,
-    });
-    const address = try std.Io.net.UnixAddress.init(socket);
+    const deadline = std.Io.Clock.Timestamp.now(io, clock).addDuration(.{ .raw = .fromSeconds(5), .clock = clock });
     while (true) {
-        if (address.connect(io)) |stream| {
-            stream.close(io);
-            break;
+        if (cwd.statFile(io, socket, .{ .follow_symlinks = false })) |stat| {
+            if (stat.kind == .unix_domain_socket) break;
         } else |err| switch (err) {
-            error.FileNotFound, error.ConnectionRefused => {},
+            error.FileNotFound => {},
             else => return err,
         }
         if (std.Io.Clock.Timestamp.now(io, clock).compare(.gte, deadline))
@@ -180,13 +187,29 @@ fn buildWithDaemon(init: std.process.Init, argv: []const []const u8) !u8 {
         try std.Io.sleep(io, .fromMilliseconds(20), clock);
     }
 
-    try env.put("NIX_REMOTE", "daemon");
-    var client = try std.process.spawn(io, .{ .argv = argv, .environ_map = &env, .stdin = .ignore });
-    defer client.kill(io);
-    return switch (try client.wait(io)) {
-        .exited => |code| code,
-        else => Exit.faulted.code(),
+    var buffer: [4096]u8 = undefined;
+    var log = std.Io.File.stderr().writer(io, &buffer);
+    var diag: ?chock_nix.store.DaemonDiagnostic = null;
+    defer if (diag) |*fault| fault.deinit(arena);
+    chock_nix.store.initializePhase(arena, io, socket) catch |err| {
+        tty.print(.err, "error: Could not open the phase store ({t}).\n", .{err});
+        return Exit.faulted.code();
     };
+    chock_nix.registration.applyPending(arena, io) catch |err| {
+        tty.print(.err, "error: Session store registration failed ({t}).\n", .{err});
+        return Exit.faulted.code();
+    };
+    const realized = chock_nix.store.realize(arena, io, socket, args[1], args[2..], &log.interface, &diag) catch |err| {
+        log.interface.flush() catch {};
+        tty.print(.err, "error: {s}\n", .{if (diag) |fault| fault.message else @errorName(err)});
+        return Exit.faulted.code();
+    };
+    try log.interface.flush();
+
+    const response = try std.json.Stringify.valueAlloc(arena, realized, .{});
+    if (response.len > chock_nix.build.max_realization_bytes) return error.RealizationTooLarge;
+    try cwd.writeFile(io, .{ .sub_path = chock_nix.build.realization_inside, .data = response });
+    return Exit.finished.code();
 }
 
 fn readArgs(arena: std.mem.Allocator, args: []const []const u8) ReadError!Request {
@@ -217,8 +240,6 @@ fn readArgs(arena: std.mem.Allocator, args: []const []const u8) ReadError!Reques
             request.workspace_root = value;
         } else if (std.mem.eql(u8, name, "--installable")) {
             request.installable = value;
-        } else if (std.mem.eql(u8, name, "--nix-store")) {
-            request.nix_store_program = value;
         } else if (std.mem.eql(u8, name, "--answer")) {
             request.answer_path = value;
         } else if (std.mem.eql(u8, name, "--input")) {
@@ -249,10 +270,6 @@ const StoreDirWriter = struct {
     store_dir: []const u8 = chock_nix.store.default_prefix,
     /// One record for each object written, in the shape `--load-db` reads.
     records: std.ArrayList(u8) = .empty,
-    /// What nix said when it refused the records. The error name on its own
-    /// names no reason, and nobody can act on it.
-    said: []const u8 = "",
-
     fn writer(self: *StoreDirWriter) chock_nix.build.StoreWriter {
         return .{ .ptr = self, .vtable = &vtable };
     }
@@ -311,28 +328,12 @@ const StoreDirWriter = struct {
         return allocator.dupe(u8, path);
     }
 
-    /// Makes every object written valid in the session's own database, which
-    /// nix finds where it looks by default. Nix reads each derivation back out
-    /// of the store to check it, so one call takes them all and the order they
-    /// were written in does not matter.
-    fn register(
-        self: *StoreDirWriter,
-        program: []const u8,
-        env: *const std.process.Environ.Map,
-    ) !void {
+    fn stageRegistration(self: *StoreDirWriter, path: []const u8) !void {
         if (self.records.items.len == 0) return;
-        if (!std.fs.path.isAbsolute(program)) return error.NoRegistrationProgram;
-
-        var answer = try chock_nix.proc.run(self.arena, self.io, .{
-            .argv = &.{ program, "--load-db" },
-            .env = env,
-            .stdin = self.records.items,
+        try std.Io.Dir.cwd().writeFile(self.io, .{
+            .sub_path = path,
+            .data = self.records.items,
         });
-        defer answer.deinit(self.arena);
-        if (!answer.succeeded()) {
-            self.said = try self.arena.dupe(u8, answer.stderr);
-            return error.RegistrationRefused;
-        }
         self.records.clearRetainingCapacity();
     }
 };
@@ -421,7 +422,6 @@ test "the request one build writes is the request this reads back" {
         .workspace_root = "/work",
         .installable = "/work#packages.default",
         .expression = "(builtins.getFlake \"/work\").\"packages\".\"default\"",
-        .nix_store_program = "/nix/store/ddd-nix/bin/nix-store",
         .answer_path = chock_nix.build.answer_inside,
         .inputs = &inputs,
         .max_object_bytes = 11,
@@ -435,7 +435,6 @@ test "the request one build writes is the request this reads back" {
         "(builtins.getFlake \"/work\").\"packages\".\"default\"",
         request.expression,
     );
-    try testing.expectEqualStrings("/nix/store/ddd-nix/bin/nix-store", request.nix_store_program);
 
     try testing.expectEqualStrings(chock_nix.build.answer_inside, request.answer_path);
     try testing.expectEqual(@as(u64, 11), request.max_object_bytes);
@@ -526,27 +525,24 @@ test "a path that is not an object of the store, or that holds a newline, is ref
     try testing.expectEqual(@as(usize, 0), subject.records.items.len);
 }
 
-test "a registration with no program to run it is a refusal and never a silent pass" {
+test "the offline evaluator stages registration for the phase worker" {
     const gpa = testing.allocator;
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-
-    var env: std.process.Environ.Map = .init(gpa);
-    defer env.deinit();
-
-    var subject: StoreDirWriter = .{ .arena = arena, .io = testing.io };
-    // Nothing written, so there is nothing to register and no program is run.
-    try subject.register("", &env);
-
-    try chock_nix.build.appendRegistration(
-        arena,
-        &subject.records,
-        "/nix/store/aaa-example.drv",
-        "an archive",
-        &.{},
-    );
-    try testing.expectError(error.NoRegistrationProgram, subject.register("nix-store", &env));
+    var temp = testing.tmpDir(.{});
+    defer temp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buffer[0..try temp.dir.realPath(io, &buffer)];
+    const path = try std.fs.path.join(arena, &.{ root, "registration" });
+    var subject: StoreDirWriter = .{ .arena = arena, .io = io };
+    try subject.stageRegistration(path);
+    try testing.expectError(error.FileNotFound, temp.dir.statFile(io, "registration", .{}));
+    try chock_nix.build.appendRegistration(arena, &subject.records, "/nix/store/aaa-example.drv", "an archive", &.{});
+    const content = try arena.dupe(u8, subject.records.items);
+    try subject.stageRegistration(path);
+    try testing.expectEqualStrings(content, try temp.dir.readFileAlloc(io, "registration", arena, .limited(4096)));
 }
 
 test {

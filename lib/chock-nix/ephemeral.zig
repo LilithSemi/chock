@@ -64,48 +64,6 @@ pub fn loadArgv(arena: std.mem.Allocator) std.mem.Allocator.Error![]const []cons
     return argv;
 }
 
-/// The session's own store, as nix names a store that is not the host's. Nix
-/// looks under this root for `nix/store` and for the database beside it, which
-/// is what `Layout` makes.
-pub fn storeArg(arena: std.mem.Allocator, layout: Layout) std.mem.Allocator.Error![]u8 {
-    return std.fmt.allocPrint(arena, "local?root={s}", .{layout.session});
-}
-
-/// Asks the session's own store what one derivation built. A query reads the
-/// database and writes nothing, so it needs no daemon and no build user.
-pub fn outputsArgv(
-    arena: std.mem.Allocator,
-    layout: Layout,
-    drv_path: []const u8,
-) std.mem.Allocator.Error![]const []const u8 {
-    const argv = try arena.alloc([]const u8, 6);
-    argv[0] = "--store";
-    argv[1] = try storeArg(arena, layout);
-    argv[2] = "--query";
-    argv[3] = "--outputs";
-    argv[4] = "--";
-    argv[5] = drv_path;
-    return argv;
-}
-
-/// Asks the session's own store for everything the given paths need to run.
-/// An output names its dependencies by store path, so the output alone cannot
-/// run.
-pub fn requisitesArgv(
-    arena: std.mem.Allocator,
-    layout: Layout,
-    paths: []const []const u8,
-) std.mem.Allocator.Error![]const []const u8 {
-    const argv = try arena.alloc([]const u8, paths.len + 5);
-    argv[0] = "--store";
-    argv[1] = try storeArg(arena, layout);
-    argv[2] = "--query";
-    argv[3] = "--requisites";
-    argv[4] = "--";
-    @memcpy(argv[5..], paths);
-    return argv;
-}
-
 /// Copies the registration of exactly `paths` into the session's database. It
 /// reads the host's own database file and asks the host daemon for nothing.
 pub fn transferRegistration(
@@ -124,11 +82,25 @@ pub fn transferRegistration(
     defer dumped.deinit(arena);
     if (!dumped.succeeded()) return error.RegistrationRefused;
 
+    return loadRegistration(arena, io, runner, layout, dumped.stdout);
+}
+
+pub fn loadRegistration(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    runner: provision.Runner,
+    layout: Layout,
+    registration: []const u8,
+) TransferError!void {
+    if (registration.len == 0) return;
     var loaded = try runner.runInvocation(arena, io, .{
         .program = .nix_store,
         .args = try loadArgv(arena),
-        .pins = &.{.{ .name = "NIX_STATE_DIR", .value = layout.state }},
-        .stdin = dumped.stdout,
+        .pins = &.{
+            .{ .name = "NIX_STATE_DIR", .value = layout.state },
+            .{ .name = "NIX_REMOTE", .value = "local" },
+        },
+        .stdin = registration,
     });
     defer loaded.deinit(arena);
     if (!loaded.succeeded()) return error.RegistrationRefused;
@@ -194,7 +166,6 @@ pub const state_inside = "/nix/var/nix";
 pub fn environFor(
     arena: std.mem.Allocator,
     phase: Phase,
-    daemon: bool,
 ) std.mem.Allocator.Error![]const provision.Variable {
     var config: std.ArrayList(u8) = .empty;
     try config.appendSlice(arena, "sandbox = true\n");
@@ -217,8 +188,8 @@ pub fn environFor(
         return vars.items;
     }
 
-    // The phase maps one uid, including when it uses a private daemon. Nix
-    // still makes the inner builder sandbox with its own namespaces.
+    // The phase maps one uid. Nix still makes the inner builder sandbox
+    // with its own namespaces.
     try config.appendSlice(arena, "build-users-group =\n");
     // With no build users, nix drops supplementary groups with `setgroups`,
     // which a user namespace refuses.
@@ -229,7 +200,6 @@ pub fn environFor(
 
     try vars.append(arena, .{ .name = "NIX_STATE_DIR", .value = state_inside });
     try vars.append(arena, .{ .name = "NIX_CONFIG", .value = config.items });
-    if (daemon) try vars.append(arena, .{ .name = "NIX_REMOTE", .value = "daemon" });
     return vars.items;
 }
 
@@ -338,36 +308,7 @@ test "the dump names exactly the closure, and the load is fed by stdin" {
     try testing.expectEqualStrings("", fake.seen.items[0].stdin);
     try testing.expectEqualStrings("the database dump", fake.seen.items[1].stdin);
     try testing.expectEqualStrings("--load-db", fake.seen.items[1].args[0]);
-    try testing.expectEqual(@as(usize, 1), fake.seen.items[1].pins);
-}
-
-test "a query of what a build produced names the session's own store and never the host's" {
-    const gpa = testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const layout = try layoutFor(arena, "/sessions/01ABC.work");
-    try testing.expectEqualStrings("local?root=/sessions/01ABC.work", try storeArg(arena, layout));
-
-    const outputs = try outputsArgv(arena, layout, "/nix/store/aaa-p.drv");
-    try testing.expectEqualStrings("--store", outputs[0]);
-    try testing.expectEqualStrings("local?root=/sessions/01ABC.work", outputs[1]);
-    try testing.expectEqualStrings("--query", outputs[2]);
-    try testing.expectEqualStrings("--outputs", outputs[3]);
-    try testing.expectEqualStrings("/nix/store/aaa-p.drv", outputs[5]);
-
-    const paths = [_][]const u8{ "/nix/store/bbb-one", "/nix/store/ccc-two" };
-    const requisites = try requisitesArgv(arena, layout, &paths);
-    try testing.expectEqualStrings("--requisites", requisites[3]);
-    try testing.expectEqualStrings("/nix/store/bbb-one", requisites[5]);
-    try testing.expectEqualStrings("/nix/store/ccc-two", requisites[6]);
-    try testing.expectEqual(@as(usize, 7), requisites.len);
-
-    // The separator is there, because a store path may not be read as a flag.
-    for ([_][]const []const u8{ outputs, requisites }) |argv| {
-        try testing.expectEqualStrings("--", argv[4]);
-    }
+    try testing.expectEqual(@as(usize, 2), fake.seen.items[1].pins);
 }
 
 test "a dump the host refuses is a refusal and never an empty database" {
@@ -510,7 +451,7 @@ test "the build phase names no substituter and no host daemon" {
     const arena = arena_state.allocator();
 
     const layout = try layoutFor(arena, "/sessions/01ABC.work");
-    const vars = try environFor(arena, .build, false);
+    const vars = try environFor(arena, .build);
 
     const config = valueOf(vars, "NIX_CONFIG").?;
     try testing.expect(setsLine(config, "substituters ="));
@@ -531,7 +472,7 @@ test "the eval phase names no host daemon and no substituter" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const vars = try environFor(arena, .eval, false);
+    const vars = try environFor(arena, .eval);
 
     try testing.expectEqual(@as(?[]const u8, null), valueOf(vars, "NIX_REMOTE"));
     try testing.expectEqual(@as(?[]const u8, null), valueOf(vars, "NIX_STATE_DIR"));
@@ -550,29 +491,10 @@ test "the bootstrap phase may substitute and the build phase may not" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const config = valueOf(try environFor(arena, .bootstrap, false), "NIX_CONFIG").?;
+    const config = valueOf(try environFor(arena, .bootstrap), "NIX_CONFIG").?;
     try testing.expect(!setsLine(config, "substituters ="));
     // The inner sandbox is never given up to let a phase fetch.
     try testing.expect(setsLine(config, "sandbox = true"));
-}
-
-test "a daemon inside uses the mapped uid and retains the inner sandbox" {
-    const gpa = testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const layout = try layoutFor(arena, "/sessions/01ABC.work");
-    const vars = try environFor(arena, .build, true);
-    try testing.expectEqualStrings("daemon", valueOf(vars, "NIX_REMOTE").?);
-
-    const config = valueOf(vars, "NIX_CONFIG").?;
-    try testing.expect(setsLine(config, "build-users-group ="));
-    try testing.expect(setsLine(config, "sandbox = true"));
-
-    // The phase reaches its state at /nix and its socket in the private /tmp.
-    // The environment holds only paths visible from inside the sandbox.
-    for (vars) |one| try testing.expect(std.mem.indexOf(u8, one.value, layout.session) == null);
 }
 
 test {

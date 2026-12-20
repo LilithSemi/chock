@@ -308,7 +308,7 @@ records.
 | `git.branch.delete` | delete a branch |
 | `net.fetch` | read one page over http or https |
 | `web.search` | put one query to the configured search engine |
-| `nix.build` | realise a package, outside the sandbox |
+| `nix.build` | allow the session to provision packages |
 | `file.write` | write a file on the host |
 | `workspace.apply` | carry the session's commit into your repository |
 | `model.select` | which provider instance and which model a session uses |

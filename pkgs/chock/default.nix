@@ -11,6 +11,7 @@
   mcp-server-time,
   flakever,
   pkg-config,
+  sqlite,
   vulkan-loader,
   jdk17,
   gradle_8,
@@ -122,10 +123,13 @@ stdenv.mkDerivation (finalAttrs: {
 
   zigDeps = zig.fetchDeps {
     inherit (finalAttrs) src pname version;
-    hash = "sha256-WxiVxuR6cZSrtLOJymv0VAzkuXTGdd80Vwyl1TEhii0=";
+    hash = "sha256-RDRxDY7clkOo3TUwgPALsFeccAIdC4atLY9Q+8qbb+o=";
   };
 
+  buildInputs = [ sqlite ];
+
   nativeBuildInputs = [
+    pkg-config
     zig
     git
     # git hands an ssh signature to ssh-keygen to make and to check, so the
@@ -167,6 +171,7 @@ stdenv.mkDerivation (finalAttrs: {
         mcp-probe-http
         tree-sitter
         pkg-config
+        sqlite
         vulkan-loader
       ]
       ++ lib.optionals useAndroidSdk [

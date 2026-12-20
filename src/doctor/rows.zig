@@ -275,7 +275,7 @@ pub fn rowsFor(arena: std.mem.Allocator, m: Measured) std.mem.Allocator.Error![]
 
     try rows.append(arena, gitRow(m));
     try rows.append(arena, nixRow(m));
-    try rows.append(arena, try nixBuildRow(arena, m));
+    try rows.append(arena, nixBuildRow(m));
     try rows.append(arena, try devShellRow(arena, m.dev_shell));
     if (try containerRow(arena, m.container, m.toolchain)) |row| try rows.append(arena, row);
     try rows.append(arena, try toolchainRow(arena, m.toolchain));
@@ -668,7 +668,7 @@ pub fn nixRow(m: Measured) Row {
 /// mount for the store it builds in, and a user namespace for the sandbox nix
 /// gives a builder. macos has neither, so there the row says what the microvm
 /// driver would give instead.
-pub fn nixBuildRow(arena: std.mem.Allocator, m: Measured) std.mem.Allocator.Error!Row {
+pub fn nixBuildRow(m: Measured) Row {
     if (m.nix_program == null) return .{
         .name = "nix build",
         .state = .off,
@@ -688,10 +688,7 @@ pub fn nixBuildRow(arena: std.mem.Allocator, m: Measured) std.mem.Allocator.Erro
     return .{
         .name = "nix build",
         .state = .on,
-        .means = try std.fmt.allocPrint(arena, "a build gets {s}", .{switch (m.nix_uids) {
-            .daemon => "a uid range, so nix-daemon runs inside and a builder takes a uid of its own",
-            .single => "one uid, which every builder shares",
-        }}),
+        .means = "the session builds in its own store with one mapped uid",
     };
 }
 pub fn devShellRow(arena: std.mem.Allocator, state: DevShellState) std.mem.Allocator.Error!Row {

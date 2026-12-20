@@ -65,15 +65,11 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, options: Options) Error!?DevShel
     if (options.on_evaluate) |report| report(options.project_root);
 
     const allocator = arena.allocator();
-    const nix_program = try proc.resolve(allocator, io, options.host_env, "nix");
     const env_program = try proc.resolve(allocator, io, options.host_env, "env");
 
-    // Evaluated in this process. `nix` is still the program that builds what
-    // the evaluation named, and nothing else.
     const script = try dev_env.evaluate(allocator, io, .{
         .project_root = options.project_root,
         .shell_name = options.shell_name,
-        .nix_program = nix_program,
         .host_env = options.host_env,
         .proxy = options.proxy,
         .diag = sink,
@@ -94,7 +90,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, options: Options) Error!?DevShel
     });
 
     const roots = try store.pathsIn(allocator, io, variables);
-    const store_paths = try store.closureOf(allocator, io, nix_program, options.host_env, roots, sink);
+    const store_paths = try store.closureOf(allocator, io, options.host_env, store.prefixIn(variables), roots, sink);
 
     rootPaths(allocator, io, options, roots) catch |err| {
         _ = diagnostic.note(sink, .{ .toolchain_not_rooted = err });
@@ -163,12 +159,11 @@ fn rootPaths(
     options: Options,
     roots: []const []const u8,
 ) Error!void {
-    const nix_store_program = try proc.resolve(allocator, io, options.host_env, "nix-store");
     const link_prefix = try std.fs.path.join(allocator, &.{ options.cache_dir, root_link_name });
 
     removeOldRoots(allocator, io, options.cache_dir);
 
-    try store.addRoots(allocator, io, nix_store_program, options.host_env, link_prefix, roots, null);
+    try store.addRoots(allocator, io, options.host_env, link_prefix, roots, null);
 }
 
 fn removeOldRoots(allocator: std.mem.Allocator, io: std.Io, cache_dir: []const u8) void {

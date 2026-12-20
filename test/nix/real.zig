@@ -738,20 +738,22 @@ test "an evaluation that wanted an input asks about its hosts, and evaluates aft
     }
 
     var env = std.process.Environ.Map.init(arena);
-    var host = chock_nix.provision.Host{ .nix_program = nix_path, .env = &env };
 
     var gate = RecordingGate{ .gpa = gpa, .permitted = true };
     defer gate.deinit();
 
-    const answer = chock_nix.inputs.fetchAll(
+    const answer = try chock_nix.inputs.fetchAll(
         arena,
         io,
-        host.runner(),
+        &env,
         gate.gate(),
         try project.reference(arena),
         lock_bytes,
-    ) catch return error.SkipZigTest;
-    if (answer != .fetched) return error.SkipZigTest;
+    );
+    if (answer == .refused) {
+        std.log.err("Fix prefetch refused the pinned input: {s}", .{answer.refused});
+        return error.TestUnexpectedResult;
+    }
 
     try testing.expectEqual(@as(usize, 2), gate.asked.items.len);
     try testing.expectEqualStrings("api.github.com", gate.asked.items[0]);
@@ -793,7 +795,6 @@ test "a no refuses the fetch, and every host of the lock was in the one question
     const lock_bytes = try project.lock(arena, io);
 
     var env = std.process.Environ.Map.init(arena);
-    var host = chock_nix.provision.Host{ .nix_program = nix_path, .env = &env };
 
     var gate = RecordingGate{ .gpa = gpa, .permitted = false };
     defer gate.deinit();
@@ -801,7 +802,7 @@ test "a no refuses the fetch, and every host of the lock was in the one question
     const answer = try chock_nix.inputs.fetchAll(
         arena,
         io,
-        host.runner(),
+        &env,
         gate.gate(),
         try project.reference(arena),
         lock_bytes,
@@ -813,7 +814,48 @@ test "a no refuses the fetch, and every host of the lock was in the one question
     try testing.expect(std.mem.indexOf(u8, answer.refused, "api.github.com") != null);
 }
 
-test "an input flake.nix names and the lock does not is refused before any fetch" {
+test "Fix prefetch materializes a locked workspace path without evaluating its flake" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "dep", .default_dir);
+    try writeAt(io, tmp.dir, "dep/flake.nix", "throw \"the prefetch must not evaluate me\"");
+
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const workspace = buffer[0..try tmp.dir.realPath(io, &buffer)];
+    var env: std.process.Environ.Map = .init(arena);
+    defer env.deinit();
+    var gate = RecordingGate{ .gpa = gpa, .permitted = true };
+    defer gate.deinit();
+
+    const lock =
+        \\{"nodes":{"dep":{"locked":{"type":"path","path":"dep"}},"root":{"inputs":{"dep":"dep"}}},"root":"root","version":7}
+    ;
+    const answer = try chock_nix.inputs.fetchAll(arena, io, &env, gate.gate(), workspace, lock);
+    if (answer == .refused) {
+        std.log.err("Fix refused a locked workspace path: {s}", .{answer.refused});
+        return error.TestUnexpectedResult;
+    }
+    try testing.expectEqual(@as(usize, 0), gate.asked.items.len);
+    try testing.expectEqual(@as(usize, 1), answer.fetched.len);
+    const materialized = try std.fs.path.join(arena, &.{ answer.fetched[0], "flake.nix" });
+    const contents = try std.Io.Dir.cwd().readFileAlloc(io, materialized, arena, .limited(128));
+    try testing.expectEqualStrings("throw \"the prefetch must not evaluate me\"", contents);
+
+    const wrong_pin =
+        \\{"nodes":{"dep":{"locked":{"type":"path","path":"dep","narHash":"sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}},"root":{"inputs":{"dep":"dep"}}},"root":"root","version":7}
+    ;
+    const refused = try chock_nix.inputs.fetchAll(arena, io, &env, gate.gate(), workspace, wrong_pin);
+    try testing.expect(refused == .refused);
+    try testing.expect(std.mem.indexOf(u8, refused.refused, "FlakeNarHashMismatch") != null);
+}
+
+test "prefetch stages nothing for an input absent from the lock" {
     if (nix_path.len == 0) return error.SkipZigTest;
 
     const gpa = testing.allocator;
@@ -849,7 +891,6 @@ test "an input flake.nix names and the lock does not is refused before any fetch
     const empty_lock = "{\"nodes\":{\"root\":{}},\"root\":\"root\",\"version\":7}";
 
     var env = std.process.Environ.Map.init(arena);
-    var host = chock_nix.provision.Host{ .nix_program = nix_path, .env = &env };
 
     var gate = RecordingGate{ .gpa = gpa, .permitted = true };
     defer gate.deinit();
@@ -857,13 +898,15 @@ test "an input flake.nix names and the lock does not is refused before any fetch
     const answer = try chock_nix.inputs.fetchAll(
         arena,
         io,
-        host.runner(),
+        &env,
         gate.gate(),
         try std.fmt.allocPrint(arena, "path:{s}", .{root_path}),
         empty_lock,
     );
 
-    try testing.expect(answer == .refused);
+    try testing.expect(answer == .fetched);
+    try testing.expectEqual(@as(usize, 0), answer.fetched.len);
+    try testing.expectEqual(@as(usize, 0), gate.asked.items.len);
 }
 
 test "the provenance this machine records is read by the reader that judges it" {
@@ -923,7 +966,69 @@ test "the provenance this machine records is read by the reader that judges it" 
 // The dev environment, end to end against the real store: fix evaluates the
 // flake in this process, writes the get-env derivation, and `nix build` runs
 // it. A machine with no `nix`, or a bash outside the store, is a skip.
-test "a dev shell's environment is evaluated in this process and built by nix" {
+test "package provisioning realizes and reuses outputs through the Unix daemon" {
+    if (nix_path.len == 0) return error.SkipZigTest;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var env = try testing.environ.createMap(arena);
+    defer env.deinit();
+    const bash = chock_nix.proc.resolve(arena, io, &env, "bash") catch return error.SkipZigTest;
+    if (!std.mem.startsWith(u8, bash, chock_nix.store.default_prefix)) return error.SkipZigTest;
+    const bash_package = std.fs.path.dirname(std.fs.path.dirname(bash) orelse return error.SkipZigTest) orelse
+        return error.SkipZigTest;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buffer[0..try tmp.dir.realPath(io, &buffer)];
+    const package_name = try std.fmt.allocPrint(arena, "chock-native-provision-{s}", .{std.fs.path.basename(root)});
+    const target_system = @tagName(@import("builtin").cpu.arch) ++ "-" ++ @tagName(@import("builtin").os.tag);
+    try writeAt(io, tmp.dir, "flake.nix", try std.fmt.allocPrint(arena,
+        \\{{ outputs = {{ self }}: {{
+        \\  packages."{s}".probe = derivation {{
+        \\    name = "{s}";
+        \\    system = "{s}";
+        \\    builder = "${{builtins.appendContext "{s}" {{ "{s}" = {{ path = true; }}; }}}}/bin/bash";
+        \\    args = [ "-c" "echo provisioned > $out" ];
+        \\  }};
+        \\}}; }}
+    , .{ target_system, package_name, target_system, bash_package, bash_package }));
+    const registry = try std.fmt.allocPrint(arena, "path:{s}", .{root});
+    // Any attempt to run the Nix CLI must fail. The daemon is already running.
+    const resolver = try std.fs.path.join(arena, &.{ root, "deny-nix" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "deny-nix",
+        .data = try std.fmt.allocPrint(arena, "#!{s}\nexit 91\n", .{bash}),
+        .flags = .{ .permissions = .executable_file },
+    });
+    var host = chock_nix.provision.Host{ .nix_program = resolver, .env = &env };
+    const answer = try chock_nix.provision.resolve(arena, io, host.runner(), .{
+        .program = "probe",
+        .registry = registry,
+    });
+    if (answer == .refused) {
+        std.log.err("package provisioning refused the fixture: {s}", .{answer.refused});
+        return error.TestUnexpectedResult;
+    }
+    const reused = try chock_nix.provision.resolve(arena, io, host.runner(), .{
+        .program = "probe",
+        .registry = registry,
+    });
+    try testing.expect(reused == .provided);
+    try testing.expectEqualDeep(answer.provided.store_paths, reused.provided.store_paths);
+    for (answer.provided.store_paths) |path| {
+        if (!std.mem.endsWith(u8, path, package_name)) continue;
+        const contents = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(32));
+        try testing.expectEqualStrings("provisioned\n", contents);
+        return;
+    }
+    return error.TestMissingStoreRoot;
+}
+
+test "a dev shell's environment is evaluated with Fix and built through the daemon" {
     if (nix_path.len == 0) return error.SkipZigTest;
 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
@@ -966,12 +1071,24 @@ test "a dev shell's environment is evaluated in this process and built by nix" {
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     const root = buffer[0..try tmp.dir.realPath(testing.io, &buffer)];
 
+    const closure = try chock_nix.store.closureOf(arena, testing.io, &env, chock_nix.store.default_prefix, &.{bash_package}, null);
+    for (closure) |path| {
+        if (std.mem.eql(u8, path, bash_package)) break;
+    } else return error.TestMissingStoreRoot;
+
+    const root_prefix = try std.fs.path.join(arena, &.{ root, "gcroot" });
+    try chock_nix.store.addRoots(arena, testing.io, &env, root_prefix, &.{bash_package}, null);
+    try chock_nix.store.addRoots(arena, testing.io, &env, root_prefix, &.{bash_package}, null);
+    const link = try std.fmt.allocPrint(arena, "gcroot-{s}", .{std.fs.path.basename(bash_package)[0..32]});
+    var link_target: [std.fs.max_path_bytes]u8 = undefined;
+    const read = try tmp.dir.readLink(testing.io, link, &link_target);
+    try testing.expectEqualStrings(bash_package, link_target[0..read]);
+
     var diag: ?chock_nix.Diagnostic = null;
     defer if (diag) |*d| d.deinit(arena);
 
     const script = chock_nix.dev_env.evaluate(arena, testing.io, .{
         .project_root = root,
-        .nix_program = nix_path,
         .host_env = &env,
         .diag = chock_nix.diagnostic.sinkOf(arena, &diag),
     }) catch {

@@ -1,15 +1,18 @@
 //! A flake's inputs are fetched on the host, once, before anything evaluates.
 
 const std = @import("std");
+const flake_lock = @import("nix").flake_lock;
 
 const fetch = @import("fetch.zig");
-const provision = @import("provision.zig");
+const eval = @import("eval.zig");
+const dev_env = @import("dev_env.zig");
+const store = @import("store.zig");
+const derivation = @import("store").derivation;
 
-pub const Error = provision.Error;
+pub const Error = std.mem.Allocator.Error;
 
-pub const max_lock_bytes: usize = 4 << 20;
-
-pub const max_nodes: usize = 1024;
+pub const max_lock_bytes = flake_lock.max_lock_bytes;
+pub const max_nodes = flake_lock.max_nodes;
 
 pub const Unreadable = struct {
     input: []const u8,
@@ -33,32 +36,41 @@ pub const Wants = union(enum) {
 };
 
 pub fn wantsOf(allocator: std.mem.Allocator, lock_bytes: []const u8) std.mem.Allocator.Error!Wants {
-    if (lock_bytes.len > max_lock_bytes) return .{ .not_a_lock = "the lock file is too long to read" };
+    var lock = flake_lock.parse(allocator, lock_bytes) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return .{ .not_a_lock = lockProblem(err) };
+    };
+    defer lock.deinit();
+    return switch (try wantsFromLock(allocator, lock)) {
+        .hosts => |list| .{ .hosts = list },
+        .unreadable => |one| .{ .unreadable = one },
+    };
+}
 
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, lock_bytes, .{}) catch
-        return .{ .not_a_lock = "the lock file is not JSON" };
-    defer parsed.deinit();
+fn lockProblem(err: flake_lock.Error) []const u8 {
+    return switch (err) {
+        error.LockTooLarge => "the lock file is too long to read",
+        error.TooManyNodes => "the lock file holds more nodes than this reads",
+        error.InvalidJson => "the lock file is not JSON",
+        error.UnsupportedVersion => "the lock file uses an unsupported version",
+        else => "the lock file has an invalid structure",
+    };
+}
 
-    if (parsed.value != .object) return .{ .not_a_lock = "the lock file is not an object" };
-    const nodes_value = parsed.value.object.get("nodes") orelse
-        return .{ .not_a_lock = "the lock file names no nodes" };
-    if (nodes_value != .object) return .{ .not_a_lock = "the lock file names no nodes" };
-    const nodes = nodes_value.object;
-    if (nodes.count() > max_nodes) return .{ .not_a_lock = "the lock file holds more nodes than this reads" };
+const LockWants = union(enum) {
+    hosts: []const fetch.Fetch,
+    unreadable: Unreadable,
+};
 
-    const root_name = if (parsed.value.object.get("root")) |one|
-        (if (one == .string) one.string else "root")
-    else
-        "root";
-
+fn wantsFromLock(allocator: std.mem.Allocator, lock: flake_lock.Lock) std.mem.Allocator.Error!LockWants {
     var found: std.ArrayList(fetch.Fetch) = .empty;
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     defer seen.deinit(allocator);
 
-    var each = nodes.iterator();
+    var each = lock.nodes.iterator();
     while (each.next()) |entry| {
         const name = entry.key_ptr.*;
-        if (std.mem.eql(u8, name, root_name)) continue;
+        if (std.mem.eql(u8, name, lock.root)) continue;
 
         const targets = switch (try targetsOf(allocator, name, entry.value_ptr.*)) {
             .targets => |list| list,
@@ -180,29 +192,41 @@ pub const Answer = union(enum) {
 pub fn fetchAll(
     allocator: std.mem.Allocator,
     io: std.Io,
-    runner: provision.Runner,
+    env: *const std.process.Environ.Map,
     gate: fetch.Gate,
-    reference: []const u8,
+    workspace: []const u8,
     lock_bytes: []const u8,
 ) Error!Answer {
-    if (try pathOutside(allocator, io, reference, lock_bytes)) |input| return .{ .refused = try std.fmt.allocPrint(
+    var lock = flake_lock.parse(allocator, lock_bytes) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return .{ .refused = try std.fmt.allocPrint(
+            allocator,
+            "the flake inputs were not fetched, because {s}",
+            .{lockProblem(err)},
+        ) };
+    };
+    defer lock.deinit();
+    const reference = if (std.mem.startsWith(u8, workspace, "path:")) workspace["path:".len..] else workspace;
+    if (try pathOutside(allocator, io, reference, lock)) |input| return .{ .refused = try std.fmt.allocPrint(
         allocator,
         "the flake inputs were not fetched: the lock file pins {s} to a path outside the workspace.",
         .{input},
     ) };
-    switch (try wantsOf(allocator, lock_bytes)) {
+    switch (try wantsFromLock(allocator, lock)) {
         .hosts => |list| switch (try gate.permitAll(allocator, list)) {
             .permitted => {},
             .refused => |why| return .{ .refused = why },
         },
         .unreadable => |one| return .{ .refused = try unreadableRefusal(allocator, one) },
-        .not_a_lock => |said| return .{ .refused = try std.fmt.allocPrint(
-            allocator,
-            "the flake inputs were not fetched, because {s}",
-            .{said},
-        ) },
     }
-    return archive(allocator, io, runner, reference);
+    return archive(allocator, io, env, reference, lock) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .refused = try std.fmt.allocPrint(
+            allocator,
+            "the flake inputs were not fetched by Fix ({t})",
+            .{err},
+        ) },
+    };
 }
 
 /// The name of the first `path` input whose directory is not inside `root`, if any.
@@ -210,16 +234,9 @@ fn pathOutside(
     allocator: std.mem.Allocator,
     io: std.Io,
     root: []const u8,
-    lock_bytes: []const u8,
+    lock: flake_lock.Lock,
 ) std.mem.Allocator.Error!?[]const u8 {
-    if (lock_bytes.len > max_lock_bytes) return null;
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, lock_bytes, .{}) catch return null;
-    defer parsed.deinit();
-    if (parsed.value != .object) return null;
-    const nodes = parsed.value.object.get("nodes") orelse return null;
-    if (nodes != .object) return null;
-
-    var each = nodes.object.iterator();
+    var each = lock.nodes.iterator();
     while (each.next()) |entry| {
         if (entry.value_ptr.* != .object) continue;
         const locked = entry.value_ptr.object.get("locked") orelse continue;
@@ -227,12 +244,12 @@ fn pathOutside(
         const kind = stringOf(locked.object, "type") orelse continue;
         if (!std.mem.eql(u8, kind, "path")) continue;
 
-        const named = stringOf(locked.object, "path") orelse return try allocator.dupe(u8, entry.key_ptr.*);
+        const named = stringOf(locked.object, "path") orelse return entry.key_ptr.*;
         const full = if (std.fs.path.isAbsolute(named))
             named
         else
             try std.fs.path.join(allocator, &.{ root, named });
-        if (!resolvesWithin(io, root, full)) return try allocator.dupe(u8, entry.key_ptr.*);
+        if (!resolvesWithin(io, root, full)) return entry.key_ptr.*;
     }
     return null;
 }
@@ -276,61 +293,141 @@ pub fn setProxy(env: *std.process.Environ.Map, url: []const u8) std.mem.Allocato
     _ = env.swapRemove("NO_PROXY");
 }
 
-pub fn archive(
+fn archive(
     allocator: std.mem.Allocator,
     io: std.Io,
-    runner: provision.Runner,
-    reference: []const u8,
-) Error!Answer {
-    const archived = try runner.run(allocator, io, &.{
-        "flake",
-        "archive",
-        "--json",
-        // The gate read the lock file, so nix may fetch only what the lock names.
-        // This flag also stops a write. --no-write-lock-file would switch the refusal off.
-        "--no-update-lock-file",
-        "--",
-        reference,
+    env: *const std.process.Environ.Map,
+    workspace: []const u8,
+    lock: flake_lock.Lock,
+) !Answer {
+    var scratch_state = std.heap.ArenaAllocator.init(allocator);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
+
+    if ((try lock.validate(scratch)).len != 0) return error.InvalidLockGraph;
+    const nodes = try reachableInputs(scratch, lock);
+    if (nodes.len == 0) return .{ .fetched = &.{} };
+
+    const prefix = env.get("NIX_STORE_DIR") orelse store.default_prefix;
+    var client = try store.connectHost(scratch, io, env, prefix, null);
+    defer client.deinit();
+    var session = try eval.Session.init(std.heap.page_allocator, .{
+        // Only generated fetchTree calls over the approved lock run here.
+        // Project source is evaluated by the separate offline evaluator.
+        .pure = false,
+        .roots = &.{workspace},
+        .io = io,
+        .network = true,
+        .flakes = true,
+        .store_writes = true,
+        .store_dir = prefix,
+        .daemon_socket = try dev_env.daemonSocketOf(scratch, env),
+        .ssl_cert_file = env.get("NIX_SSL_CERT_FILE") orelse env.get("SSL_CERT_FILE"),
+        .environment = env,
+        .fetch_environment = env,
     });
-    if (!archived.succeeded()) return .{ .refused = try std.fmt.allocPrint(
-        allocator,
-        "the flake inputs were not fetched. Nix said: {s}",
-        .{provision.lastLine(archived.stderr)},
-    ) };
+    defer session.deinit();
 
-    const parsed = std.json.parseFromSlice(
-        std.json.Value,
-        allocator,
-        archived.stdout,
-        .{},
-    ) catch return .{ .refused = "the flake inputs were fetched and what Nix wrote about them " ++
-        "could not be read, so none of them can be used" };
-    defer parsed.deinit();
+    var held: std.StringHashMapUnmanaged(void) = .empty;
+    for (nodes) |name| {
+        const locked = try lock.node(name).?.locked();
+        const path = try fetchLocked(scratch, io, &session, &client, prefix, workspace, locked);
+        try held.put(scratch, path, {});
+    }
 
-    var paths: std.ArrayList([]const u8) = .empty;
-    try collectPaths(allocator, parsed.value, &paths);
-    const owned = try paths.toOwnedSlice(allocator);
-    std.mem.sort([]const u8, owned, {}, lessThanPath);
-    return .{ .fetched = owned };
+    const paths = try allocator.alloc([]const u8, held.count());
+    var copied: usize = 0;
+    errdefer {
+        for (paths[0..copied]) |path| allocator.free(path);
+        allocator.free(paths);
+    }
+    var keys = held.keyIterator();
+    while (keys.next()) |path| : (copied += 1) paths[copied] = try allocator.dupe(u8, path.*);
+    std.mem.sort([]const u8, paths, {}, lessThanPath);
+    return .{ .fetched = paths };
+}
+
+fn reachableInputs(arena: std.mem.Allocator, lock: flake_lock.Lock) ![]const []const u8 {
+    var seen: std.StringArrayHashMapUnmanaged(void) = .empty;
+    try seen.put(arena, lock.root, {});
+    var index: usize = 0;
+    while (index < seen.count()) : (index += 1) {
+        const owner = seen.keys()[index];
+        const inputs = (try lock.node(owner).?.inputs()) orelse continue;
+        for (inputs.keys()) |input| {
+            const resolved = try lock.resolveInput(owner, input);
+            try seen.put(arena, resolved.name, {});
+        }
+    }
+    return seen.keys()[1..];
+}
+
+fn fetchLocked(
+    scratch: std.mem.Allocator,
+    io: std.Io,
+    session: *eval.Session,
+    client: *@import("nix").daemon.Client,
+    prefix: []const u8,
+    workspace: []const u8,
+    locked: flake_lock.Locked,
+) ![]const u8 {
+    var attrs = try locked.attributes.clone(scratch);
+    // Legacy metadata supplies pins, never the routing fields approved above.
+    for ([_][]const u8{ "narHash", "rev", "revCount", "lastModified" }) |key| {
+        if (locked.get(key)) |value| try attrs.put(scratch, key, value);
+    }
+
+    if (locked.kind == .path) {
+        const path = locked.string("path") orelse return error.MissingInputPath;
+        const absolute = if (std.fs.path.isAbsolute(path)) path else try std.fs.path.join(scratch, &.{ workspace, path });
+        const resolved = try std.Io.Dir.cwd().realPathFileAlloc(io, absolute, scratch);
+        if (!resolvesWithin(io, workspace, resolved)) return error.InputOutsideWorkspace;
+        try attrs.put(scratch, "path", .{ .string = resolved });
+    }
+    if (locked.kind == .git and !attrs.contains("shallow"))
+        try attrs.put(scratch, "shallow", .{ .bool = false });
+
+    const pin = locked.string("narHash");
+    if (locked.kind != .path and pin == null) return error.UnlockedFlakeInput;
+    const expected = if (pin) |hash| try derivation.hashToBase16(scratch, "sha256", hash) else null;
+    if (expected) |hash| {
+        if (locked.kind != .file and locked.kind != .mercurial) {
+            const name = if (locked.kind == .path) "source" else locked.string("name") orelse "source";
+            const path = try derivation.sourcePath(scratch, prefix, name, hash);
+            const valid = try client.queryValidPaths(scratch, &.{path}, null);
+            if (valid.len != 0) return path;
+        }
+    }
+
+    const json = try std.json.Stringify.valueAlloc(scratch, std.json.Value{ .object = attrs }, .{});
+    var expression: std.ArrayList(u8) = .empty;
+    try expression.appendSlice(scratch, "builtins.fetchTree (builtins.fromJSON \"");
+    try dev_env.appendNixEscaped(scratch, &expression, json);
+    try expression.appendSlice(scratch, "\")");
+    const tree = try session.engine.evaluate(expression.items);
+    const path = (try session.engine.stringAttr(tree, "outPath")) orelse return error.UnexpectedFetchResult;
+    _ = try @import("nix").store.Path.parse(prefix, path);
+    if (expected) |hash| {
+        if (locked.kind != .file and locked.kind != .mercurial) {
+            const fetched = (try session.engine.stringAttr(tree, "narHash")) orelse return error.MissingFetchedHash;
+            const actual = try derivation.hashToBase16(scratch, "sha256", fetched);
+            if (!std.mem.eql(u8, hash, actual)) return error.FlakeNarHashMismatch;
+        }
+    }
+    // Fetching records a source recipe. Force it into the selected store
+    // before returning a path that the offline evaluator has to be able to mount.
+    try session.engine.store.realization.ensureClosure(path);
+    if (expected) |hash| {
+        var info = try client.queryPathInfo(scratch, path, null);
+        defer info.deinit(scratch);
+        const actual = try derivation.hashToBase16(scratch, "sha256", info.nar_hash);
+        if (!std.mem.eql(u8, hash, actual)) return error.FlakeNarHashMismatch;
+    }
+    return path;
 }
 
 fn lessThanPath(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.lessThan(u8, a, b);
-}
-
-fn collectPaths(
-    allocator: std.mem.Allocator,
-    value: std.json.Value,
-    into: *std.ArrayList([]const u8),
-) std.mem.Allocator.Error!void {
-    if (value != .object) return;
-    if (value.object.get("path")) |one| {
-        if (one == .string) try into.append(allocator, try allocator.dupe(u8, one.string));
-    }
-    const inputs = value.object.get("inputs") orelse return;
-    if (inputs != .object) return;
-    var each = inputs.object.iterator();
-    while (each.next()) |entry| try collectPaths(allocator, entry.value_ptr.*, into);
 }
 
 pub fn unreadableRefusal(
@@ -521,17 +618,23 @@ test "a path input outside the workspace is named, one inside is not" {
     const inside = try std.fmt.allocPrint(arena,
         \\{{"nodes":{{"dep":{{"locked":{{"type":"path","path":"in"}}}}}},"root":"root"}}
     , .{});
-    try testing.expect((try pathOutside(arena, testing.io, root, inside)) == null);
+    var inside_lock = try flake_lock.parse(arena, inside);
+    defer inside_lock.deinit();
+    try testing.expect((try pathOutside(arena, testing.io, root, inside_lock)) == null);
 
     const absolute = try std.fmt.allocPrint(arena,
         \\{{"nodes":{{"dep":{{"locked":{{"type":"path","path":"{s}"}}}}}},"root":"root"}}
     , .{other});
-    try testing.expectEqualStrings("dep", (try pathOutside(arena, testing.io, root, absolute)).?);
+    var absolute_lock = try flake_lock.parse(arena, absolute);
+    defer absolute_lock.deinit();
+    try testing.expectEqualStrings("dep", (try pathOutside(arena, testing.io, root, absolute_lock)).?);
 
     const climbs = try std.fmt.allocPrint(arena,
         \\{{"nodes":{{"dep":{{"locked":{{"type":"path","path":"../other"}}}}}},"root":"root"}}
     , .{});
-    try testing.expectEqualStrings("dep", (try pathOutside(arena, testing.io, root, climbs)).?);
+    var climbs_lock = try flake_lock.parse(arena, climbs);
+    defer climbs_lock.deinit();
+    try testing.expectEqualStrings("dep", (try pathOutside(arena, testing.io, root, climbs_lock)).?);
 }
 
 test "the fetch environment drops credentials and keeps what nix needs" {
@@ -605,49 +708,6 @@ test "bytes that are not a lock answer one sentence and never a host" {
     try testing.expect(try wantsOf(arena, "[]") == .not_a_lock);
 }
 
-const FakeRunner = struct {
-    gpa: std.mem.Allocator,
-    code: u8 = 0,
-    stdout: []const u8 = "",
-    stderr: []const u8 = "",
-    calls: usize = 0,
-    seen: std.ArrayList([]const []const u8) = .empty,
-
-    fn deinit(self: *FakeRunner) void {
-        for (self.seen.items) |args| {
-            for (args) |one| self.gpa.free(one);
-            self.gpa.free(args);
-        }
-        self.seen.deinit(self.gpa);
-    }
-
-    fn runner(self: *FakeRunner) provision.Runner {
-        return .{ .ptr = self, .vtable = &vtable };
-    }
-
-    const vtable = provision.Runner.VTable{ .run = runFn };
-
-    fn runFn(
-        ptr: *anyopaque,
-        allocator: std.mem.Allocator,
-        _: std.Io,
-        call: provision.Invocation,
-    ) provision.Error!@import("proc.zig").Output {
-        const self: *FakeRunner = @ptrCast(@alignCast(ptr));
-        const args = call.args;
-        const copy = try self.gpa.alloc([]const u8, args.len);
-        errdefer self.gpa.free(copy);
-        for (args, copy) |one, *slot| slot.* = try self.gpa.dupe(u8, one);
-        try self.seen.append(self.gpa, copy);
-        self.calls += 1;
-        return .{
-            .term = .{ .exited = self.code },
-            .stdout = try allocator.dupe(u8, self.stdout),
-            .stderr = try allocator.dupe(u8, self.stderr),
-        };
-    }
-};
-
 const AnsweringGate = struct {
     gpa: std.mem.Allocator,
     permitted: bool = true,
@@ -707,74 +767,33 @@ const AnsweringGate = struct {
     }
 };
 
-const archived_json =
-    \\{"inputs":{"nixpkgs":{"inputs":{},"path":"/nix/store/bbbb-source"},
-    \\ "treefmt":{"inputs":{"nixpkgs":{"inputs":{},"path":"/nix/store/cccc-source"}},
-    \\ "path":"/nix/store/dddd-source"}},"path":"/nix/store/aaaa-source"}
-;
-
-test "every host of the lock is asked about once, and then the inputs are fetched" {
-    const gpa = testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
+test "prefetch follows the locked graph and ignores unreachable sources" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-
-    var gate = AnsweringGate{ .gpa = gpa };
-    defer gate.deinit();
-    var fake = FakeRunner{ .gpa = gpa, .stdout = archived_json };
-    defer fake.deinit();
-
-    const answer = try fetchAll(arena, testing.io, fake.runner(), gate.gate(), "/work", one_github_input);
-    try testing.expect(answer == .fetched);
-
-    try testing.expectEqual(@as(usize, 4), answer.fetched.len);
-    try testing.expectEqualStrings("/nix/store/aaaa-source", answer.fetched[0]);
-    try testing.expectEqualStrings("/nix/store/dddd-source", answer.fetched[3]);
-
-    try testing.expectEqual(@as(usize, 2), gate.asked.items.len);
-    try testing.expectEqualStrings("flake", fake.seen.items[0][0]);
-    try testing.expectEqualStrings("archive", fake.seen.items[0][1]);
-    try testing.expectEqualStrings("--no-update-lock-file", fake.seen.items[0][3]);
-    try testing.expectEqualStrings("/work", fake.seen.items[0][5]);
+    var lock = try flake_lock.parse(arena,
+        \\{"nodes":{"root":{"inputs":{"a":"dep","alias":["a"]}},"dep":{},"unused":{}},"root":"root","version":7}
+    );
+    defer lock.deinit();
+    const nodes = try reachableInputs(arena, lock);
+    try testing.expectEqual(@as(usize, 1), nodes.len);
+    try testing.expectEqualStrings("dep", nodes[0]);
 }
 
-test "a host nobody allowed refuses the fetch, and nix is never run" {
-    const gpa = testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
+test "a host nobody allowed refuses the fetch before opening the daemon socket" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-
-    var gate = AnsweringGate{ .gpa = gpa, .permitted = false };
+    var gate = AnsweringGate{ .gpa = testing.allocator, .permitted = false };
     defer gate.deinit();
-    var fake = FakeRunner{ .gpa = gpa, .stdout = archived_json };
-    defer fake.deinit();
+    var env: std.process.Environ.Map = .init(arena);
+    defer env.deinit();
+    try env.put("NIX_DAEMON_SOCKET_PATH", "/missing/chock-test-socket");
 
-    const answer = try fetchAll(arena, testing.io, fake.runner(), gate.gate(), "/work", one_github_input);
+    const answer = try fetchAll(arena, testing.io, &env, gate.gate(), "/work", one_github_input);
     try testing.expect(answer == .refused);
     try testing.expect(std.mem.indexOf(u8, answer.refused, "github.com") != null);
-
     try testing.expectEqual(@as(usize, 2), gate.asked.items.len);
-    try testing.expectEqual(@as(usize, 0), fake.calls);
-}
-
-test "a nix that would not archive answers one sentence and no path" {
-    const gpa = testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    var gate = AnsweringGate{ .gpa = gpa };
-    defer gate.deinit();
-    var fake = FakeRunner{
-        .gpa = gpa,
-        .code = 1,
-        .stderr = "error: cannot connect to socket at '/nix/var/nix/daemon-socket'",
-    };
-    defer fake.deinit();
-
-    const answer = try fetchAll(arena, testing.io, fake.runner(), gate.gate(), "/work", one_github_input);
-    try testing.expect(answer == .refused);
-    try testing.expect(std.mem.indexOf(u8, answer.refused, "daemon-socket") != null);
 }
 
 test "the sentence a later build reads names the input and the host, and reads as prose" {

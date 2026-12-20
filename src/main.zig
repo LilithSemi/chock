@@ -30,6 +30,7 @@ const askpass_cmd = @import("askpass.zig");
 const worker_cmd = @import("worker.zig");
 const guest_cmd = @import("guest.zig");
 const derive_cmd = @import("derive.zig");
+pub const nix_eval_worker = @import("run/nix_eval.zig");
 const interrupt = @import("interrupt.zig");
 const tty = @import("tty.zig");
 const ui = @import("ui.zig");
@@ -347,6 +348,10 @@ pub fn main(init: std.process.Init) !u8 {
     const arena = init.arena.allocator();
 
     const args = try init.minimal.args.toSlice(arena);
+
+    if (args.len > 1 and std.mem.eql(u8, args[1], nix_eval_worker.worker_command)) {
+        return nix_eval_worker.workerMain(init, args[2..]);
+    }
 
     var stdout_buffer: [stdout_buffer_size]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(init.io, &stdout_buffer);

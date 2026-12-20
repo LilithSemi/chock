@@ -17,6 +17,7 @@ pub const inputs = @import("chock-nix/inputs.zig");
 pub const proc = @import("chock-nix/proc.zig");
 pub const provenance = @import("chock-nix/provenance.zig");
 pub const provision = @import("chock-nix/provision.zig");
+pub const registration = @import("chock-nix/registration.zig");
 pub const store = @import("chock-nix/store.zig");
 pub const uidmap = @import("chock-nix/uidmap.zig");
 

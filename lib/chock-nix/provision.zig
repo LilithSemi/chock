@@ -8,6 +8,11 @@ pub const Diagnostic = diagnostic.Diagnostic;
 const proc = @import("proc.zig");
 pub const provenance = @import("provenance.zig");
 const store = @import("store.zig");
+const backend = @import("backend.zig");
+const eval = @import("eval.zig");
+const dev_env = @import("dev_env.zig");
+const nix = @import("nix");
+const builtin = @import("builtin");
 
 pub const Error = std.mem.Allocator.Error || error{
     RunnerFailed,
@@ -80,6 +85,7 @@ pub const Invocation = struct {
 pub const Runner = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
+    store_env: ?*const std.process.Environ.Map = null,
 
     pub const VTable = struct {
         run: *const fn (
@@ -120,13 +126,13 @@ pub const Runner = struct {
 };
 
 pub const Host = struct {
-    nix_program: []const u8,
+    nix_program: []const u8 = "",
     env: *const std.process.Environ.Map,
     timeout_ns: u64 = default_timeout_ns,
     diag: ?*?Diagnostic = null,
 
     pub fn runner(self: *const Host) Runner {
-        return .{ .ptr = @constCast(self), .vtable = &vtable };
+        return .{ .ptr = @constCast(self), .vtable = &vtable, .store_env = self.env };
     }
 
     const vtable = Runner.VTable{ .run = runFn };
@@ -137,6 +143,7 @@ pub const Host = struct {
         io: std.Io,
         call: Invocation,
     ) Error!proc.Output {
+        if (!builtin.is_test) return error.RunnerFailed;
         const self: *Host = @ptrCast(@alignCast(ptr));
 
         const sink = diagnostic.sinkOf(allocator, self.diag);
@@ -226,17 +233,49 @@ pub fn resolve(
 
     const installable = try installableFor(allocator, request.registry, request.program);
 
-    const built = try runner.run(allocator, io, &.{
-        "build",
-        "--no-link",
-        "--print-out-paths",
-        installable,
-    });
-    if (!built.succeeded()) {
-        return .{ .refused = try explainFailure(allocator, request, built.stderr) };
-    }
+    const env = runner.store_env orelse {
+        if (!@import("builtin").is_test) return error.RunnerFailed;
+        var output = try runner.run(allocator, io, &.{ "build", "--no-link", "--print-out-paths", installable });
+        defer output.deinit(allocator);
+        if (!output.succeeded()) return .{ .refused = try explainFailure(allocator, request, output.stderr) };
+        const paths = try store.parsePathList(allocator, output.stdout);
+        return providedFromOutputs(allocator, io, runner, request, installable, paths);
+    };
+    const recipe = evaluatePackage(allocator, io, env, installable, .startup) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .refused = try explainFailure(allocator, request, @errorName(err)) },
+    };
+    return realizePackage(allocator, io, runner, env, request, installable, recipe);
+}
 
-    const out_paths = try store.parsePathList(allocator, built.stdout);
+pub fn realizePackage(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    runner: Runner,
+    env: *const std.process.Environ.Map,
+    request: Request,
+    installable: []const u8,
+    recipe: Recipe,
+) Error!Answer {
+    const prepared = inspectPackage(allocator, io, env, recipe) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .refused = try explainFailure(allocator, request, @errorName(err)) },
+    } orelse return .{ .refused = try explainFailure(allocator, request, "The package has no selected store outputs.") };
+    const out_paths: []const []const u8 = if (prepared.cached) |cached| cached else store.realizeHostOutputs(allocator, io, env, prepared.derivation, prepared.outputs) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .refused = try explainFailure(allocator, request, @errorName(err)) },
+    };
+    return providedFromOutputs(allocator, io, runner, request, installable, out_paths);
+}
+
+pub fn providedFromOutputs(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    runner: Runner,
+    request: Request,
+    installable: []const u8,
+    out_paths: []const []const u8,
+) Error!Answer {
     if (out_paths.len == 0) {
         return .{ .refused = try std.fmt.allocPrint(
             allocator,
@@ -268,6 +307,152 @@ pub fn resolve(
     } };
 }
 
+/// Resolve the installable and inspect its outputs without requesting a
+/// build or substitution from the host daemon.
+pub const PreparedPackage = struct {
+    derivation: []const u8,
+    outputs: []const []const u8,
+    cached: ?[][]u8 = null,
+};
+
+pub const PackageLookup = enum { offline, startup };
+
+pub const Recipe = struct { drvPath: []const u8, outputs: []const []const u8 };
+
+pub fn evaluatePackage(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    installable: []const u8,
+    lookup: PackageLookup,
+) !Recipe {
+    const split = std.mem.indexOfScalar(u8, installable, '#') orelse return error.InvalidInstallable;
+    const reference = installable[0..split];
+    const name = installable[split + 1 ..];
+    try checkName(name);
+    const prefix = env.get("NIX_STORE_DIR") orelse store.default_prefix;
+    var daemon = try store.connectHost(allocator, io, env, prefix, null);
+    defer daemon.deinit();
+    const endpoint = (try dev_env.daemonSocketOf(allocator, env)) orelse "daemon";
+    var writer: RecipeStore = .{ .client = &daemon, .allocator = allocator, .io = io, .prefix = prefix, .endpoint = endpoint };
+    var driver = backend.Driver.init(allocator, .{ .context = &writer, .vtable = &RecipeStore.operations });
+    defer driver.deinit();
+    const system = @tagName(builtin.cpu.arch) ++ "-" ++ @tagName(builtin.os.tag);
+    var expression: std.ArrayList(u8) = .empty;
+    defer expression.deinit(allocator);
+    try expression.appendSlice(allocator, "let f = builtins.getFlake \"");
+    try dev_env.appendNixEscaped(allocator, &expression, reference);
+    try expression.appendSlice(allocator, "\"; p = ");
+    for ([_][]const u8{ "packages", "legacyPackages", "" }) |namespace| {
+        try expression.append(allocator, 'f');
+        if (namespace.len != 0) try expression.print(allocator, ".{s}.\"{s}\"", .{ namespace, system });
+        var parts = std.mem.splitScalar(u8, name, '.');
+        while (parts.next()) |part| try expression.print(allocator, ".\"{s}\"", .{part});
+        if (namespace.len != 0) try expression.appendSlice(allocator, " or ");
+    }
+    try expression.appendSlice(allocator, "; in { inherit (p) drvPath; outputs = p.meta.outputsToInstall or [ (p.outputName or \"out\") ]; }");
+    var session = try eval.Session.init(allocator, .{
+        .io = io,
+        .pure = true,
+        .network = lookup == .startup,
+        .flakes = true,
+        .store_writes = true,
+        .store_dir = prefix,
+        .store_backend = driver.backend(),
+        .environment = env,
+        .fetch_environment = env,
+        .ssl_cert_file = env.get("SSL_CERT_FILE"),
+    });
+    defer session.deinit();
+    var json = std.Io.Writer.Allocating.init(allocator);
+    defer json.deinit();
+    try session.engine.writeJsonValue(&json.writer, try session.engine.evaluate(expression.items));
+    const recipe = try std.json.parseFromSliceLeaky(Recipe, allocator, json.written(), .{ .allocate = .alloc_always });
+    try session.ensureDerivation(recipe.drvPath);
+    return recipe;
+}
+
+const RecipeStore = struct {
+    client: *nix.daemon.Client,
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    prefix: []const u8,
+    endpoint: []const u8,
+
+    const operations: backend.Seam.VTable = .{
+        .is_valid_path = isValid,
+        .add_object = add,
+        .read_file = read,
+    };
+
+    fn isValid(context: *anyopaque, path: []const u8) !bool {
+        const self: *RecipeStore = @ptrCast(@alignCast(context));
+        const valid = try self.client.queryValidPaths(self.allocator, &.{path}, null);
+        defer self.allocator.free(valid);
+        for (valid) |item| self.allocator.free(item);
+        return valid.len != 0;
+    }
+
+    fn add(context: *anyopaque, allocator: std.mem.Allocator, object: backend.AddObject) ![]u8 {
+        const self: *RecipeStore = @ptrCast(@alignCast(context));
+        return switch (object) {
+            .text => |one| self.client.addText(allocator, one.name, one.bytes, one.references, null),
+            .flat => flat: {
+                var fallback = try @import("build.zig").DaemonWriter.connect(allocator, self.io, self.endpoint);
+                defer fallback.deinit();
+                break :flat fallback.writer().addObject(allocator, object);
+            },
+            .nar => |one| nar: {
+                var reader: std.Io.Reader = .fixed(one.bytes);
+                break :nar self.client.addFromReader(allocator, one.name, &reader, .{}, null);
+            },
+        };
+    }
+
+    fn read(context: *anyopaque, allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+        const self: *RecipeStore = @ptrCast(@alignCast(context));
+        _ = try nix.store.Path.parse(self.prefix, path);
+        return std.Io.Dir.cwd().readFileAlloc(self.io, path, allocator, .limited(backend.default_max_object_bytes));
+    }
+};
+
+pub fn inspectPackage(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    recipe: Recipe,
+) !?PreparedPackage {
+    if (recipe.outputs.len == 0) return null;
+    var prepared = PreparedPackage{ .derivation = recipe.drvPath, .outputs = recipe.outputs };
+
+    var client = try store.connectHost(allocator, io, env, env.get("NIX_STORE_DIR") orelse store.default_prefix, null);
+    defer client.deinit();
+    var drv = try client.readDerivation(allocator, recipe.drvPath, .{}, null);
+    defer drv.deinit();
+    var paths: std.StringArrayHashMapUnmanaged(void) = .empty;
+    defer paths.deinit(allocator);
+    for (recipe.outputs) |name| {
+        const path = for (drv.outputs) |output| {
+            if (std.mem.eql(u8, name, output.name)) break output.path orelse return prepared;
+        } else return null;
+        try paths.put(allocator, path, {});
+    }
+
+    const valid = try client.queryValidPaths(allocator, paths.keys(), null);
+    if (valid.len != paths.count()) {
+        for (valid) |path| allocator.free(path);
+        allocator.free(valid);
+        return prepared;
+    }
+    std.mem.sort([]u8, valid, {}, struct {
+        fn lessThan(_: void, lhs: []u8, rhs: []u8) bool {
+            return std.mem.lessThan(u8, lhs, rhs);
+        }
+    }.lessThan);
+    prepared.cached = valid;
+    return prepared;
+}
+
 /// The sentence that keeps a tool out, or null when the project asked nothing
 /// or every path answered it. A call that nix refuses lands here too: its
 /// stderr is read as the answer, which `check` reports as an unreadable one.
@@ -280,11 +465,15 @@ fn refusedProvenance(
 ) Error!?[]u8 {
     if (request.provenance.asksNothing()) return null;
 
-    const args = try provenance.argsFor(allocator, out_paths);
-    const answered = try runner.run(allocator, io, args);
-    const text = if (answered.succeeded()) answered.stdout else answered.stderr;
+    const verdict = if (runner.store_env) |env|
+        try provenance.checkDaemon(allocator, io, env, request.provenance, out_paths)
+    else fixture: {
+        const args = try provenance.argsFor(allocator, out_paths);
+        const answered = try runner.run(allocator, io, args);
+        break :fixture try provenance.check(allocator, request.provenance, if (answered.succeeded()) answered.stdout else answered.stderr);
+    };
 
-    return switch (try provenance.check(allocator, request.provenance, text)) {
+    return switch (verdict) {
         .allowed => null,
         .refused => |one| try provenance.explain(allocator, request.provenance, one),
     };
@@ -302,16 +491,26 @@ pub fn mountsFor(
     out_paths: []const []const u8,
     said: *[]const u8,
 ) Error!?Mounts {
-    var closure_args: std.ArrayList([]const u8) = .empty;
-    defer closure_args.deinit(allocator);
-    try closure_args.appendSlice(allocator, &.{ "path-info", "-r", "--" });
-    for (out_paths) |path| try closure_args.append(allocator, path);
-
-    const listed = try runner.run(allocator, io, closure_args.items);
-    if (!listed.succeeded()) {
-        said.* = lastLine(listed.stderr);
-        return null;
-    }
+    const paths = if (runner.store_env) |env|
+        store.strictHostClosure(allocator, io, env, out_paths) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                said.* = @errorName(err);
+                return null;
+            },
+        }
+    else fixture: {
+        var closure_args: std.ArrayList([]const u8) = .empty;
+        defer closure_args.deinit(allocator);
+        try closure_args.appendSlice(allocator, &.{ "path-info", "-r", "--" });
+        try closure_args.appendSlice(allocator, out_paths);
+        const listed = try runner.run(allocator, io, closure_args.items);
+        if (!listed.succeeded()) {
+            said.* = lastLine(listed.stderr);
+            return null;
+        }
+        break :fixture try store.parsePathList(allocator, listed.stdout);
+    };
 
     const bin_dirs = try allocator.alloc([]const u8, out_paths.len);
     for (out_paths, bin_dirs) |path, *slot| {
@@ -320,7 +519,7 @@ pub fn mountsFor(
 
     return .{
         .bin_dirs = bin_dirs,
-        .store_paths = try store.parsePathList(allocator, listed.stdout),
+        .store_paths = paths,
     };
 }
 

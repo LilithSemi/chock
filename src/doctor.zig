@@ -194,7 +194,6 @@ pub const Measured = struct {
     /// Which uids a nix build of a session gets. A range needs both a line in
     /// /etc/subuid and a privileged helper to apply it, so one uid is what a
     /// build gets anywhere else.
-    nix_uids: chock_nix.uidmap.Choice = .single,
     /// The sandbox a tool call gets. On macos this is what says whether a build
     /// has a linux kernel to make its own sandbox in.
     nix_driver: chock_policy.sandbox.Driver = .native,
@@ -425,9 +424,6 @@ fn measureHost(
 ) void {
     m.git_program = measureProgram(arena, io, env, "git", &m.git_probe_failure);
     m.nix_program = measureProgram(arena, io, env, "nix", &m.nix_probe_failure);
-    if (m.nix_program != null) {
-        m.nix_uids = chock_nix.uidmap.choose(arena, io, env, userNameIn(env)) catch .single;
-    }
     m.nix_driver = driverChoice(arena, io, env);
     m.dev_shell = measureDevShell(arena, gpa, io, env, project_root, m.nix_program != null);
     m.container = measureContainer(arena, io, env);
@@ -467,10 +463,6 @@ fn measureHost(
     if (m.driver.contains(.network_isolated)) {
         m.resolver_files = measureResolverFiles(io, m.toolchain, "");
     }
-}
-
-fn userNameIn(env: *const std.process.Environ.Map) []const u8 {
-    return env.get("USER") orelse env.get("LOGNAME") orelse "";
 }
 
 /// The sandbox driver this machine's configuration names, and `native` where it

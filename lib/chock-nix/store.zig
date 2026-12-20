@@ -2,6 +2,8 @@
 //! keeps them alive.
 
 const std = @import("std");
+const nix_daemon = @import("nix").daemon;
+const store = @import("nix").store;
 
 const diagnostic = @import("diagnostic.zig");
 pub const Diagnostic = diagnostic.Diagnostic;
@@ -9,48 +11,10 @@ const proc = @import("proc.zig");
 
 pub const Error = proc.Error || error{
     QueryFailed,
+    UnsupportedStoreRemote,
 };
 
-pub const default_prefix = "/nix/store";
-
-fn isNameCharacter(character: u8) bool {
-    if (std.ascii.isAlphanumeric(character)) return true;
-    return switch (character) {
-        '+', '-', '.', '_', '?', '=' => true,
-        else => false,
-    };
-}
-
-const hash_alphabet = "0123456789abcdfghijklmnpqrsvwxyz";
-const hash_length = 32;
-
-fn isStorePathName(name: []const u8) bool {
-    if (name.len < hash_length + 2) return false;
-    for (name[0..hash_length]) |character| {
-        if (std.mem.indexOfScalar(u8, hash_alphabet, character) == null) return false;
-    }
-    return name[hash_length] == '-';
-}
-
-fn nameIn(io: std.Io, prefix: []const u8, run: []const u8) ?[]const u8 {
-    if (std.mem.indexOfScalar(u8, run, '=') == null) {
-        return if (isStorePathName(run)) run else null;
-    }
-
-    var candidate = run;
-    while (true) {
-        if (isStorePathName(candidate) and holdsName(io, prefix, candidate)) return candidate;
-        const equals = std.mem.lastIndexOfScalar(u8, candidate, '=') orelse return null;
-        candidate = candidate[0..equals];
-    }
-}
-
-fn holdsName(io: std.Io, prefix: []const u8, name: []const u8) bool {
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const path = std.fmt.bufPrint(&buffer, "{s}/{s}", .{ prefix, name }) catch return false;
-    _ = std.Io.Dir.cwd().statFile(io, path, .{}) catch return false;
-    return true;
-}
+pub const default_prefix = store.default_prefix;
 
 pub fn prefixIn(records: []const []const u8) []const u8 {
     for (records) |record| {
@@ -64,143 +28,255 @@ pub fn prefixIn(records: []const []const u8) []const u8 {
 }
 
 pub fn pathsIn(allocator: std.mem.Allocator, io: std.Io, records: []const []const u8) Error![][]u8 {
-    const prefix = prefixIn(records);
-
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
-    defer seen.deinit(allocator);
-
-    var found: std.ArrayList([]u8) = .empty;
-    errdefer {
-        for (found.items) |item| allocator.free(item);
-        found.deinit(allocator);
-    }
-
-    for (records) |record| {
-        var rest = record;
-        while (std.mem.indexOf(u8, rest, prefix)) |at| {
-            const after = rest[at + prefix.len ..];
-            rest = after;
-            if (after.len == 0 or after[0] != '/') continue;
-
-            var end: usize = 1;
-            while (end < after.len and isNameCharacter(after[end])) end += 1;
-            const name = nameIn(io, prefix, after[1..end]) orelse continue;
-
-            const path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ prefix, name });
-            const entry = try seen.getOrPut(allocator, path);
-            if (entry.found_existing) {
-                allocator.free(path);
-            } else {
-                entry.key_ptr.* = path;
-                try found.append(allocator, path);
-            }
-            rest = after[1 + name.len ..];
-        }
-    }
-
-    const result = try found.toOwnedSlice(allocator);
-    std.mem.sort([]u8, result, {}, lessThanPath);
-    return result;
+    return store.pathsIn(allocator, io, prefixIn(records), records) catch |err| switch (err) {
+        error.InvalidStorePath => allocator.alloc([]u8, 0),
+        error.OutOfMemory => error.OutOfMemory,
+        else => unreachable,
+    };
 }
 
 fn lessThanPath(_: void, a: []u8, b: []u8) bool {
     return std.mem.lessThan(u8, a, b);
 }
 
-const max_closure_bytes: usize = 10 * 1024 * 1024;
+const max_closure_paths = 65536;
 
-const max_refusals: usize = 32;
+/// Query the session store through its explicitly supplied daemon socket.
+pub fn daemonClosure(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    socket: []const u8,
+    roots: []const []const u8,
+) ![][]u8 {
+    var client = try nix_daemon.Client.connect(allocator, io, .daemon, .{ .default_socket = socket }, null);
+    defer client.deinit();
+    return store.queryRequisites(allocator, client.backend(), default_prefix, roots, max_closure_paths, null);
+}
+
+/// Read already realized outputs whose paths are present in the recipe.
+/// A deferred output needs the daemon's realization mapping instead.
+pub fn daemonOutputs(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    socket: []const u8,
+    drv_path: []const u8,
+) ![][]u8 {
+    var client = try nix_daemon.Client.connect(allocator, io, .daemon, .{ .default_socket = socket }, null);
+    defer client.deinit();
+    var recipe = try client.readDerivation(allocator, drv_path, .{}, null);
+    defer recipe.deinit();
+
+    var paths: std.StringArrayHashMapUnmanaged(void) = .empty;
+    defer paths.deinit(allocator);
+    for (recipe.outputs) |output| {
+        const path = output.path orelse return error.UnresolvedOutput;
+        try paths.put(allocator, path, {});
+    }
+    const valid = try client.queryValidPaths(allocator, paths.keys(), null);
+    errdefer store.freePaths(allocator, valid);
+    if (valid.len != paths.count()) return error.UnresolvedOutput;
+    std.mem.sort([]u8, valid, {}, lessThanPath);
+    return valid;
+}
+
+pub const Realization = struct {
+    outputs: []const []const u8,
+    requisites: []const []const u8,
+};
+
+/// Run in a build phase against that phase's daemon. The caller supplies
+/// an arena for the result and live log output for the phase's capture.
+pub fn initializePhase(arena: std.mem.Allocator, io: std.Io, socket: []const u8) !void {
+    var client = try nix_daemon.Client.connect(arena, io, .daemon, .{ .default_socket = socket }, null);
+    defer client.deinit();
+}
+
+pub fn realize(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    socket: []const u8,
+    drv_path: []const u8,
+    output_names: []const []const u8,
+    log: *std.Io.Writer,
+    diag: *?nix_daemon.Diagnostic,
+) !Realization {
+    var client = try nix_daemon.Client.connect(arena, io, .daemon, .{ .default_socket = socket }, diag);
+    defer client.deinit();
+    const selection: nix_daemon.OutputSelection = if (output_names.len == 0) .all else .{ .named = output_names };
+    var realized = try client.realizeDerivationOutputsWithEvents(arena, drv_path, selection, .{ .log_writer = log }, diag);
+    defer realized.deinit(arena);
+    const paths = try sortedOutputs(arena, &realized);
+    const needed = try store.queryRequisites(arena, client.backend(), default_prefix, paths, max_closure_paths, diag);
+    const requisites = try arena.alloc([]const u8, needed.len);
+    for (needed, requisites) |path, *entry| entry.* = path;
+    return .{ .outputs = paths, .requisites = requisites };
+}
+
+pub fn realizeHostOutputs(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    drv_path: []const u8,
+    output_names: []const []const u8,
+) ![]const []const u8 {
+    var client = try connectHost(allocator, io, env, env.get("NIX_STORE_DIR") orelse default_prefix, null);
+    defer client.deinit();
+    var realized = try client.realizeDerivationOutputs(allocator, drv_path, .{ .named = output_names }, null);
+    defer realized.deinit(allocator);
+    return sortedOutputs(allocator, &realized);
+}
+
+fn sortedOutputs(allocator: std.mem.Allocator, realized: *const nix_daemon.DerivationOutputs) ![][]const u8 {
+    const paths = try allocator.alloc([]const u8, realized.entries.count());
+    errdefer allocator.free(paths);
+    var entries = realized.entries.valueIterator();
+    var used: usize = 0;
+    errdefer for (paths[0..used]) |path| allocator.free(path);
+    for (paths) |*path| {
+        path.* = try allocator.dupe(u8, entries.next().?.*);
+        used += 1;
+    }
+    std.mem.sort([]const u8, paths, {}, struct {
+        fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
+            return std.mem.lessThan(u8, lhs, rhs);
+        }
+    }.lessThan);
+    return paths;
+}
+
+pub fn validatePaths(paths: []const []const u8) error{InvalidStorePath}!void {
+    for (paths) |path| _ = try store.Path.parse(default_prefix, path);
+}
+
+pub const DaemonDiagnostic = nix_daemon.Diagnostic;
+
+/// Connect to the host store explicitly over a Unix socket. An unspecified
+/// selector uses the daemon socket named by the environment or Nix's default.
+pub fn connectHost(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    prefix: []const u8,
+    diag: ?*?nix_daemon.Diagnostic,
+) !nix_daemon.Client {
+    const remote = try hostRemote(env);
+    const configured_socket = env.get("NIX_DAEMON_SOCKET_PATH") orelse "";
+    const socket = if (configured_socket.len == 0) nix_daemon.default_socket_path else configured_socket;
+    return nix_daemon.Client.connect(allocator, io, remote, .{
+        .default_socket = socket,
+        .store_prefix = prefix,
+    }, diag);
+}
+
+fn hostRemote(env: *const std.process.Environ.Map) error{UnsupportedStoreRemote}!store.Remote {
+    const configured = store.Remote.parse(env.get("NIX_REMOTE") orelse "") catch return error.UnsupportedStoreRemote;
+    return switch (configured) {
+        .auto, .daemon => .daemon,
+        .unix => configured,
+        .local, .other => return error.UnsupportedStoreRemote,
+    };
+}
+
+pub fn requireUnixDaemon(env: *const std.process.Environ.Map) error{UnsupportedStoreRemote}!void {
+    _ = try hostRemote(env);
+}
 
 pub fn closureOf(
     allocator: std.mem.Allocator,
     io: std.Io,
-    nix_program: []const u8,
     host_env: *const std.process.Environ.Map,
+    prefix: []const u8,
     roots: []const []const u8,
     diag: ?diagnostic.Sink,
 ) Error![][]u8 {
     if (roots.len == 0) return allocator.alloc([]u8, 0);
 
-    var answered: std.ArrayList(u8) = .empty;
-    defer answered.deinit(allocator);
+    var fault: ?nix_daemon.Diagnostic = null;
+    defer if (fault) |*value| value.deinit(allocator);
+    var client = connectHost(allocator, io, host_env, prefix, &fault) catch |err|
+        return queryRefusal(diag, fault, err);
+    defer client.deinit();
 
-    var refused: Refused = .{ .allocator = allocator };
-    defer refused.deinit();
-
-    try askClosure(allocator, io, nix_program, host_env, roots, &answered, &refused);
-
-    if (refused.roots == roots.len) {
-        try diagnostic.noteRefusal(diag, .nix_path_info, refused.said orelse "");
-        return error.QueryFailed;
+    var held: std.ArrayList([]u8) = .empty;
+    defer {
+        for (held.items) |path| allocator.free(path);
+        held.deinit(allocator);
     }
-    if (refused.roots != 0) {
-        try diagnostic.noteDropped(diag, refused.roots, refused.said orelse "");
+    var index: usize = 0;
+    while (index < roots.len) {
+        const count = @min(roots.len - index, nix_daemon.max_batch_paths);
+        const batch = client.queryValidPaths(allocator, roots[index..][0..count], &fault) catch |err|
+            return queryRefusal(diag, fault, err);
+        defer allocator.free(batch);
+        held.appendSlice(allocator, batch) catch |err| {
+            for (batch) |path| allocator.free(path);
+            return err;
+        };
+        index += count;
     }
-    return parsePathList(allocator, answered.items);
+    if (held.items.len == 0) return queryRefusal(diag, null, error.PathNotFound);
+    if (held.items.len < roots.len)
+        try diagnostic.noteDropped(diag, roots.len - held.items.len, "the daemon did not find those store paths");
+
+    return store.queryRequisites(allocator, client.backend(), prefix, held.items, max_closure_paths, &fault) catch |err|
+        return queryRefusal(diag, fault, err);
 }
 
-const Refused = struct {
-    allocator: std.mem.Allocator,
-    roots: usize = 0,
-    calls: usize = 0,
-    said: ?[]u8 = null,
+fn queryRefusal(diag: ?diagnostic.Sink, fault: ?nix_daemon.Diagnostic, err: anyerror) Error {
+    if (err == error.OutOfMemory) return error.OutOfMemory;
+    diagnostic.noteRefusal(diag, .nix_path_info, if (fault) |value| value.message else @errorName(err)) catch
+        return error.OutOfMemory;
+    return if (err == error.UnsupportedStoreRemote) error.UnsupportedStoreRemote else error.QueryFailed;
+}
 
-    fn keep(self: *Refused, stderr: []const u8) std.mem.Allocator.Error!void {
-        self.calls += 1;
-        if (self.said != null) return;
-        const tail = if (stderr.len > diagnostic.max_shown_bytes)
-            stderr[stderr.len - diagnostic.max_shown_bytes ..]
-        else
-            stderr;
-        self.said = try self.allocator.dupe(u8, tail);
-    }
-
-    fn deinit(self: *Refused) void {
-        if (self.said) |said| self.allocator.free(said);
-        self.* = undefined;
-    }
-};
-
-fn askClosure(
+pub fn strictHostClosure(
     allocator: std.mem.Allocator,
     io: std.Io,
-    nix_program: []const u8,
-    host_env: *const std.process.Environ.Map,
+    env: *const std.process.Environ.Map,
     roots: []const []const u8,
-    answered: *std.ArrayList(u8),
-    refused: *Refused,
-) Error!void {
-    if (refused.calls >= max_refusals) {
-        refused.roots += roots.len;
-        return;
+) ![][]u8 {
+    const prefix = env.get("NIX_STORE_DIR") orelse default_prefix;
+    var client = try connectHost(allocator, io, env, prefix, null);
+    defer client.deinit();
+    return store.queryRequisites(allocator, client.backend(), prefix, roots, max_closure_paths, null);
+}
+
+/// Read the registration metadata for host paths without exporting their
+/// contents. The session mounts the contents read-only.
+pub fn hostRegistration(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    paths: []const []const u8,
+) ![]const u8 {
+    if (paths.len == 0) return "";
+    var client = try connectHost(arena, io, env, default_prefix, null);
+    defer client.deinit();
+
+    var records: std.ArrayList(u8) = .empty;
+    var index: usize = 0;
+    while (index < paths.len) {
+        const count = @min(paths.len - index, nix_daemon.max_batch_paths);
+        const batch = paths[index..][0..count];
+        var metadata = try client.queryPathInfos(arena, batch, null);
+        defer metadata.deinit(arena);
+        for (batch) |path| {
+            const info = metadata.get(path) orelse return error.PathNotFound;
+            var digest: [32]u8 = undefined;
+            if (info.nar_hash.len != digest.len * 2) return error.InvalidRegistrationHash;
+            _ = std.fmt.hexToBytes(&digest, info.nar_hash) catch return error.InvalidRegistrationHash;
+            if (info.deriver) |deriver| _ = try store.Path.parse(default_prefix, deriver);
+            for (info.references) |reference| _ = try store.Path.parse(default_prefix, reference);
+            const hex = std.fmt.bytesToHex(digest, .lower);
+            try records.print(arena, "{s}\n{s}\n{d}\n{s}\n{d}\n", .{
+                path, &hex, info.nar_size, info.deriver orelse "", info.references.len,
+            });
+            for (info.references) |reference| try records.print(arena, "{s}\n", .{reference});
+            if (records.items.len > 10 * 1024 * 1024) return error.OutputTooLong;
+        }
+        index += count;
     }
-
-    var argv: std.ArrayList([]const u8) = .empty;
-    defer argv.deinit(allocator);
-    try argv.appendSlice(allocator, &.{ nix_program, "path-info", "-r", "--" });
-    try argv.appendSlice(allocator, roots);
-
-    var output = try proc.run(allocator, io, .{
-        .argv = argv.items,
-        .env = host_env,
-        .max_output_bytes = max_closure_bytes,
-    });
-    defer output.deinit(allocator);
-
-    if (output.succeeded()) {
-        try answered.appendSlice(allocator, output.stdout);
-        return;
-    }
-
-    try refused.keep(output.stderr);
-    if (roots.len == 1) {
-        refused.roots += 1;
-        return;
-    }
-
-    const middle = roots.len / 2;
-    try askClosure(allocator, io, nix_program, host_env, roots[0..middle], answered, refused);
-    try askClosure(allocator, io, nix_program, host_env, roots[middle..], answered, refused);
+    return records.items;
 }
 
 pub fn parsePathList(allocator: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![][]u8 {
@@ -237,35 +313,45 @@ pub fn parsePathList(allocator: std.mem.Allocator, text: []const u8) std.mem.All
 pub fn addRoots(
     allocator: std.mem.Allocator,
     io: std.Io,
-    nix_store_program: []const u8,
     host_env: *const std.process.Environ.Map,
     link_prefix: []const u8,
     paths: []const []const u8,
     diag: ?*?Diagnostic,
 ) Error!void {
     if (paths.len == 0) return;
-
     const sink = diagnostic.sinkOf(allocator, diag);
+    const prefix = host_env.get("NIX_STORE_DIR") orelse default_prefix;
+    var fault: ?nix_daemon.Diagnostic = null;
+    defer if (fault) |*value| value.deinit(allocator);
+    var client = connectHost(allocator, io, host_env, prefix, &fault) catch |err|
+        return rootRefusal(sink, fault, err);
+    defer client.deinit();
 
-    var argv: std.ArrayList([]const u8) = .empty;
-    defer argv.deinit(allocator);
-    try argv.appendSlice(allocator, &.{
-        nix_store_program,
-        "--realise",
-        "--add-root",
-        link_prefix,
-        "--indirect",
-        "--",
-    });
-    try argv.appendSlice(allocator, paths);
+    const parent_path = std.fs.path.dirname(link_prefix) orelse ".";
+    const parent = std.Io.Dir.cwd().openDir(io, parent_path, .{}) catch |err| return rootRefusal(sink, null, err);
+    defer parent.close(io);
+    const basename = std.fs.path.basename(link_prefix);
 
-    var output = try proc.run(allocator, io, .{ .argv = argv.items, .env = host_env, .diag = sink });
-    defer output.deinit(allocator);
-
-    if (!output.succeeded()) {
-        try diagnostic.noteRefusal(sink, .nix_store_add_root, output.stderr);
-        return error.QueryFailed;
+    for (paths) |path| {
+        const parsed = store.Path.parse(prefix, path) catch |err| return rootRefusal(sink, null, err);
+        const name = try std.fmt.allocPrint(allocator, "{s}-{s}", .{ basename, parsed.hash });
+        defer allocator.free(name);
+        client.addGcRoot(allocator, path, parent, name, &fault) catch |err| {
+            if (err == error.PathAlreadyExists) {
+                var buffer: [std.fs.max_path_bytes]u8 = undefined;
+                const len = parent.readLink(io, name, &buffer) catch return rootRefusal(sink, fault, err);
+                if (std.mem.eql(u8, buffer[0..len], path)) continue;
+            }
+            return rootRefusal(sink, fault, err);
+        };
     }
+}
+
+fn rootRefusal(diag: ?diagnostic.Sink, fault: ?nix_daemon.Diagnostic, err: anyerror) Error {
+    if (err == error.OutOfMemory) return error.OutOfMemory;
+    diagnostic.noteRefusal(diag, .nix_store_add_root, if (fault) |value| value.message else @errorName(err)) catch
+        return error.OutOfMemory;
+    return if (err == error.UnsupportedStoreRemote) error.UnsupportedStoreRemote else error.QueryFailed;
 }
 
 test "a store path in a PATH entry is found, and cut at its own package" {
@@ -446,136 +532,14 @@ test "a run with an equals sign the store holds nothing for names nothing" {
     try std.testing.expectEqual(@as(usize, 0), paths.len);
 }
 
-const TestNix = struct {
-    allocator: std.mem.Allocator,
-    tmp: std.testing.TmpDir,
-    program: []u8,
-    calls_path: []u8,
-    host_env: std.process.Environ.Map,
-
-    fn init(allocator: std.mem.Allocator) !TestNix {
-        var tmp = std.testing.tmpDir(.{});
-        errdefer tmp.cleanup();
-
-        var buffer: [std.fs.max_path_bytes]u8 = undefined;
-        const len = try tmp.dir.realPath(std.testing.io, &buffer);
-        const dir_path = buffer[0..len];
-
-        const calls_path = try std.fmt.allocPrint(allocator, "{s}/calls", .{dir_path});
-        errdefer allocator.free(calls_path);
-
-        const text = try std.fmt.allocPrint(allocator,
-            \\#!/bin/sh
-            \\echo call >> {s}
-            \\shift 3
-            \\for p in "$@"; do
-            \\  case "$p" in *bad*) echo "error: path '$p' is not valid" >&2; exit 1;; esac
-            \\done
-            \\for p in "$@"; do echo "$p"; echo "$p-dep"; done
-            \\
-        , .{calls_path});
-        defer allocator.free(text);
-        {
-            var file = try tmp.dir.createFile(std.testing.io, "nix", .{ .permissions = .fromMode(0o755) });
-            defer file.close(std.testing.io);
-            try file.writeStreamingAll(std.testing.io, text);
-        }
-
-        const program = try std.fmt.allocPrint(allocator, "{s}/nix", .{dir_path});
-        errdefer allocator.free(program);
-
-        return .{
-            .allocator = allocator,
-            .tmp = tmp,
-            .program = program,
-            .calls_path = calls_path,
-            .host_env = std.process.Environ.Map.init(allocator),
-        };
-    }
-
-    fn deinit(self: *TestNix) void {
-        self.allocator.free(self.program);
-        self.allocator.free(self.calls_path);
-        self.host_env.deinit();
-        self.tmp.cleanup();
-        self.* = undefined;
-    }
-
-    fn callCount(self: *TestNix) !usize {
-        const text = std.Io.Dir.cwd().readFileAlloc(
-            std.testing.io,
-            self.calls_path,
-            self.allocator,
-            .limited(64 * 1024),
-        ) catch |err| switch (err) {
-            error.FileNotFound => return 0,
-            else => return err,
-        };
-        defer self.allocator.free(text);
-        return std.mem.count(u8, text, "call");
-    }
-
-    fn closure(self: *TestNix, roots: []const []const u8, diag: ?diagnostic.Sink) Error![][]u8 {
-        return closureOf(self.allocator, std.testing.io, self.program, &self.host_env, roots, diag);
-    }
-};
-
-fn freePaths(allocator: std.mem.Allocator, paths: [][]u8) void {
-    for (paths) |path| allocator.free(path);
-    allocator.free(paths);
-}
-
-test "a closure every root answers for costs one command" {
+test "host queries reject non-daemon stores before opening a socket" {
     const allocator = std.testing.allocator;
-    var nix = TestNix.init(allocator) catch return error.SkipZigTest;
-    defer nix.deinit();
-
-    const roots = [_][]const u8{ "/nix/store/aaa", "/nix/store/bbb", "/nix/store/ccc" };
-    const paths = try nix.closure(&roots, null);
-    defer freePaths(allocator, paths);
-
-    try std.testing.expectEqual(@as(usize, 6), paths.len);
-    try std.testing.expectEqual(@as(usize, 1), try nix.callCount());
-}
-
-test "one root nix will not answer for costs one mount and not the closure" {
-    const allocator = std.testing.allocator;
-    var nix = TestNix.init(allocator) catch return error.SkipZigTest;
-    defer nix.deinit();
-
-    var diag: ?Diagnostic = null;
-    defer if (diag) |*d| d.deinit(allocator);
-
-    const roots = [_][]const u8{
-        "/nix/store/aaa", "/nix/store/bbb", "/nix/store/ccc", "/nix/store/ddd",
-        "/nix/store/bad", "/nix/store/fff", "/nix/store/ggg", "/nix/store/hhh",
-    };
-    const paths = try nix.closure(&roots, diagnostic.sinkOf(allocator, &diag));
-    defer freePaths(allocator, paths);
-
-    try std.testing.expectEqual(@as(usize, 14), paths.len);
-    for (paths) |path| try std.testing.expect(std.mem.indexOf(u8, path, "bad") == null);
-
-    try std.testing.expectEqual(@as(usize, 1), diag.?.store_paths_dropped.count);
-    var line: [512]u8 = undefined;
-    const text = try std.fmt.bufPrint(&line, "{f}", .{&diag.?});
-    try std.testing.expect(std.mem.indexOf(u8, text, "/nix/store/bad") != null);
-}
-
-test "a nix that answers for no root at all is a refusal, not a mount set of nothing" {
-    const allocator = std.testing.allocator;
-    var nix = TestNix.init(allocator) catch return error.SkipZigTest;
-    defer nix.deinit();
-
-    var diag: ?Diagnostic = null;
-    defer if (diag) |*d| d.deinit(allocator);
-
-    const roots = [_][]const u8{ "/nix/store/bad-one", "/nix/store/bad-two" };
-    try std.testing.expectError(
-        error.QueryFailed,
-        nix.closure(&roots, diagnostic.sinkOf(allocator, &diag)),
-    );
-    try std.testing.expectEqual(Diagnostic.What.nix_path_info, diag.?.command_refused.what);
+    var env: std.process.Environ.Map = .init(allocator);
+    defer env.deinit();
+    for ([_][]const u8{ "local", "ssh-ng://builder" }) |remote| {
+        try env.put("NIX_REMOTE", remote);
+        try std.testing.expectError(error.UnsupportedStoreRemote, connectHost(allocator, std.testing.io, &env, default_prefix, null));
+    }
 }
 
 test "a path list from nix is sorted, deduplicated, and free of blank lines" {

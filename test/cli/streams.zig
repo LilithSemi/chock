@@ -1360,3 +1360,66 @@ test "chock doctor leaves nothing of its own behind" {
         try testing.expectEqualStrings("", entry.name);
     }
 }
+
+test "nix_eval reads the workspace through a sandboxed evaluator process" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var box = try Sandbox.init(gpa, io);
+    defer box.deinit(gpa);
+    const workspace = try std.fs.path.join(gpa, &.{ box.root, "workspace" });
+    defer gpa.free(workspace);
+    const root = try std.fs.path.join(gpa, &.{ box.root, "root" });
+    defer gpa.free(root);
+    try box.tmp.dir.createDirPath(io, "workspace");
+    try box.tmp.dir.createDirPath(io, "root");
+    try box.tmp.dir.writeFile(io, .{ .sub_path = "workspace/note", .data = "from the evaluator workspace" });
+
+    const cwd = if (builtin.os.tag == .macos) workspace else "/work";
+    const executable = try std.Io.Dir.cwd().realPathFileAlloc(io, chock_path, gpa);
+    defer gpa.free(executable);
+    var runner: @import("chock_main").nix_eval_worker.NixEvalToolRunner = .{
+        .inner = undefined,
+        .settings = .{
+            .workspace_root = cwd,
+            .caps = .{ .max_object_bytes = 1024, .max_session_bytes = 1024, .max_store_bytes = 1024 },
+            .executable = executable,
+            .sandbox = .{
+                .root = if (builtin.os.tag == .macos) "/" else root,
+                .cwd = cwd,
+                .env = &.{},
+                .mounts = &.{.{ .bind = .{ .source = workspace, .target = cwd, .read_only = false } }},
+                .rules = &.{},
+            },
+        },
+    };
+
+    const answer = try runner.evaluate(gpa, io, .{
+        .call_id = "eval",
+        .tool = "nix_eval",
+        .arguments = "{\"expression\":\"builtins.readFile ./note\"}",
+    });
+    defer gpa.free(answer.text);
+    if (answer.refused) std.debug.print("nix_eval refused: {s}\n", .{answer.text});
+    try testing.expect(!answer.refused);
+    try testing.expectEqualStrings("\"from the evaluator workspace\"", answer.text);
+
+    try box.tmp.dir.writeFile(io, .{ .sub_path = "outside", .data = "outside fixture" });
+    var work_dir = try box.tmp.dir.openDir(io, "workspace", .{});
+    defer work_dir.close(io);
+    try work_dir.symLink(io, "../outside", "outside-link", .{});
+    const outside = try std.fmt.allocPrint(gpa, "builtins.readFile {s}/outside", .{box.root});
+    defer gpa.free(outside);
+
+    for ([_][]const u8{ outside, "builtins.readFile ./../outside", "builtins.readFile ./outside-link" }) |source| {
+        const arguments = try std.json.Stringify.valueAlloc(gpa, .{ .expression = source }, .{});
+        defer gpa.free(arguments);
+        const refusal = try runner.evaluate(gpa, io, .{
+            .call_id = "outside",
+            .tool = "nix_eval",
+            .arguments = arguments,
+        });
+        defer gpa.free(refusal.text);
+        try testing.expect(refusal.refused);
+        try testing.expect(std.mem.indexOf(u8, refusal.text, "outside fixture") == null);
+    }
+}
