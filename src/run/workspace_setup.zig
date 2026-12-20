@@ -184,6 +184,7 @@ pub fn loadDevShell(
     cache_dir: ?[]const u8,
     shell_name: ?[]const u8,
     staging_dir: ?[]const u8,
+    proxy: ?[]const u8,
 ) StartError!?chock_nix.DevShell {
     const dir = cache_dir orelse return null;
 
@@ -201,6 +202,7 @@ pub fn loadDevShell(
         .host_env = env,
         .on_evaluate = reportEvaluatingDevShell,
         .staging_dir = staging_dir,
+        .proxy = proxy,
         .diag = &diag,
     }) catch |err| loaded: {
         if (err == error.OutOfMemory) return error.OutOfMemory;

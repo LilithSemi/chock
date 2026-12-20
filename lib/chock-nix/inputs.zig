@@ -251,7 +251,8 @@ pub fn resolvesWithin(io: std.Io, root: []const u8, candidate: []const u8) bool 
     return rest.len == 0 or rest[0] == '/' or std.mem.eql(u8, real_root, "/");
 }
 
-/// A copy of `base` with only what nix needs to run. Tokens, the ssh agent, proxies and git settings of the person stay out of a fetch nobody approved.
+/// A copy of `base` with only what nix needs to run. The operator's explicit
+/// Chock proxy, when configured, is added by the caller.
 pub fn fetchEnv(
     allocator: std.mem.Allocator,
     base: *const std.process.Environ.Map,
@@ -262,6 +263,17 @@ pub fn fetchEnv(
         if (base.get(name)) |value| try copy.put(name, value);
     }
     return copy;
+}
+
+/// Pass the selected Chock proxy to Nix and to fixed-output builders that
+/// declare the conventional proxy variables in impureEnvVars.
+pub fn setProxy(env: *std.process.Environ.Map, url: []const u8) std.mem.Allocator.Error!void {
+    for ([_][]const u8{
+        "http_proxy", "https_proxy", "ftp_proxy", "all_proxy",
+        "HTTP_PROXY", "HTTPS_PROXY", "FTP_PROXY", "ALL_PROXY",
+    }) |name| try env.put(name, url);
+    _ = env.swapRemove("no_proxy");
+    _ = env.swapRemove("NO_PROXY");
 }
 
 pub fn archive(
@@ -538,6 +550,18 @@ test "the fetch environment drops credentials and keeps what nix needs" {
     try testing.expect(copy.get("SSH_AUTH_SOCK") == null);
     try testing.expect(copy.get("GITHUB_TOKEN") == null);
     try testing.expect(copy.get("NIX_CONFIG") == null);
+}
+
+test "an explicit proxy replaces Nix subprocess proxy settings" {
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("http_proxy", "http://old.example:8080");
+    try env.put("NO_PROXY", "*");
+    const endpoint = "socks5h://127.0.0.1:1080";
+    try setProxy(&env, endpoint);
+    try testing.expectEqualStrings(endpoint, env.get("http_proxy").?);
+    try testing.expectEqualStrings(endpoint, env.get("ALL_PROXY").?);
+    try testing.expect(env.get("NO_PROXY") == null);
 }
 
 test "a node nothing can name is a refusal that names the input" {

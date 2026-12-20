@@ -4,6 +4,37 @@ Chock reads `~/.config/chock/config.zon`. The `config init` operation can create
 it, but never replaces it, so you can still give the whole directory to
 home-manager.
 
+## Proxy configuration
+
+The optional `.proxy` block accepts SOCKS5 endpoints in the user's `config.zon`.
+
+```zig
+.proxy = .{
+    .main = "socks5h://127.0.0.1:1080",
+    .internal = "socks5h://127.0.0.1:1081",
+    .provider = "socks5h://127.0.0.1:1082",
+},
+```
+
+`main` is the default route. `internal` is the route for egress from Chock's
+tool network namespace and for internal fetches such as Nix fixed-output
+fetches and page fetches. `provider` is for AI provider requests. Either
+override can be omitted to inherit `main`. Both `socks5://` and `socks5h://`
+URLs are accepted.
+
+`chock config check` validates the block. `chock run` and `chock models --probe`
+use the effective provider proxy. Use `socks5h://` to resolve the provider
+hostname at the proxy. A failed proxy connection fails the provider request.
+The namespace router and page fetch tool tunnel to the IP address Chock's
+policy checks approved, so Chock needs a resolver for those destinations.
+Local Nix subprocesses receive the internal proxy for
+supported fetchers. The daemon Chock starts inside a Nix build sandbox and
+its fixed-output builders use the internal proxy through the broker, under
+the session's Nix network rules. A daemon running separately on the host
+uses its own proxy settings.
+
+## Create or check the configuration
+
 The exact path uses an absolute `$XDG_CONFIG_HOME`, or `$HOME/.config` when
 that variable is absent. Chock ignores a relative value, as the XDG base
 directory rules require. Ask Chock for the path when you create or link the

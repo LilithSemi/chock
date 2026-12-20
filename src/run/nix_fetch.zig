@@ -176,6 +176,7 @@ pub fn fetchFlakeInputs(
     chain_links: []const chock_proto.event.SpawnLink,
     agent_kind: []const u8,
     model: []const u8,
+    proxy: ?[]const u8,
 ) std.mem.Allocator.Error!FlakeInputs {
     const lock_bytes = (try readProjectLock(arena, io, project_root)) orelse return .{};
 
@@ -200,6 +201,7 @@ pub fn fetchFlakeInputs(
     };
     var diag: ?chock_nix.Diagnostic = null;
     var fetch_env = try chock_nix.inputs.fetchEnv(arena, env);
+    if (proxy) |url| try chock_nix.inputs.setProxy(&fetch_env, url);
     var host = chock_nix.provision.Host{ .nix_program = nix_program, .env = &fetch_env, .diag = &diag };
 
     const answer = chock_nix.inputs.fetchAll(

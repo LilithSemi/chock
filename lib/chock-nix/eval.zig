@@ -27,6 +27,8 @@ pub const Options = struct {
     ssl_cert_file: ?[]const u8 = null,
     /// What `builtins.getEnv` answers from. Only an impure evaluation reads it.
     environment: ?*const std.process.Environ.Map = null,
+    /// Transport settings kept separate from the environment that Nix code reads.
+    fetch_environment: ?*const std.process.Environ.Map = null,
 };
 
 pub const default_call_depth: u32 = (expr.LanguagePolicy{}).max_call_depth;
@@ -63,6 +65,7 @@ pub const Session = struct {
         if (options.daemon_socket) |socket| try engine.setDaemonSocket(socket);
         if (options.ssl_cert_file) |path| try engine.setSslCertFile(path);
         if (options.environment) |env| try engine.setEnvironment(env);
+        if (options.fetch_environment) |env| try engine.sources.fetchers.setEnvironment(env);
         if (options.store_backend) |driver| try engine.setStoreBackend(driver);
         if (options.store_writes) engine.enableStoreWrites();
         if (options.derivation_debug) engine.setDerivationDebug(true);
@@ -145,6 +148,17 @@ test "a pure evaluation cannot read the environment, and cannot read a path outs
     var session = try Session.init(testing.allocator, .{});
     defer session.deinit();
     try testing.expectError(error.RestrictedInPureEval, session.evaluate(&buffer, "builtins.readFile /etc/hostname"));
+}
+
+test "proxy credentials for the fetcher are outside the evaluator environment" {
+    const gpa = testing.allocator;
+    var fetch_env: std.process.Environ.Map = .init(gpa);
+    defer fetch_env.deinit();
+    try fetch_env.put("all_proxy", "socks5h://user:password@localhost:1080");
+    var session = try Session.init(gpa, .{ .pure = false, .fetch_environment = &fetch_env });
+    defer session.deinit();
+    var buffer: [32]u8 = undefined;
+    try testing.expectEqualStrings("\"\"", try session.evaluate(&buffer, "builtins.getEnv \"all_proxy\""));
 }
 
 test "a file inside a root is read, and the same file outside every root is not" {

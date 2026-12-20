@@ -284,9 +284,8 @@ fn probeFor(
 
     // Built by the production constructor, so the programs it resolves and the
     // store layout it names are the ones a session gets. Two fields are the
-    // test's: `/proc/self/exe` here is the test runner and not chock, and
-    // palisade maps one uid, so `.single` is the arm a phase really runs under
-    // while the daemon arm would set NIX_REMOTE with no nix-daemon inside.
+    // test's: the current executable is the test runner, and these probes
+    // exercise the direct local store with the phase's mapped uid.
     var settings = (try nix_build.nixBuildFor(arena, io, tool_env, null, work, session, .{
         .max_object_bytes = 16 << 20,
         .max_session_bytes = 64 << 20,

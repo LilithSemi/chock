@@ -441,6 +441,7 @@ pub const ToolNetwork = struct {
     const seam_vtable = chock_core.tools.NetSeam.VTable{
         .router = routerFn,
         .background_router = backgroundRouterFn,
+        .nix_build_router = nixBuildRouterFn,
     };
 
     const BackgroundNet = struct {
@@ -463,6 +464,8 @@ pub const ToolNetwork = struct {
         @memcpy(slot.id[0..slot.id_len], call_id[0..slot.id_len]);
 
         slot.network = self.network;
+        if (slot.network.nix_build) slot.network.handed_out = .{};
+        slot.network.nix_build = false;
         slot.network.asker = null;
         slot.network.tool = tool;
         slot.network.tool_call_id = slot.id[0..slot.id_len];
@@ -474,11 +477,21 @@ pub const ToolNetwork = struct {
 
     pub fn routerFn(ptr: *anyopaque, tool: []const u8, call_id: []const u8) chock_net.NetRouter {
         const self: *ToolNetwork = @ptrCast(@alignCast(ptr));
+        if (self.network.nix_build) self.network.handed_out = .{};
+        self.network.nix_build = false;
         self.network.tool = tool;
         self.network.tool_call_id = call_id;
         self.approval_wait_ns.store(0, .monotonic);
         self.network.self_policy = refreshToolPromises(self.gpa, self.io, self.started.storage, &self.session, &self.folded_at);
         return self.network.netRouter();
+    }
+
+    fn nixBuildRouterFn(ptr: *anyopaque, tool: []const u8, call_id: []const u8) chock_net.NetRouter {
+        const self: *ToolNetwork = @ptrCast(@alignCast(ptr));
+        const router = routerFn(ptr, tool, call_id);
+        self.network.handed_out = .{};
+        self.network.nix_build = true;
+        return router;
     }
 
     pub fn giveFn(self: *ToolNetwork, locked: *chock_core.arbiter.Locked) void {

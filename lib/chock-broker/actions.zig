@@ -751,6 +751,7 @@ fn systemLookup(
 
 pub const Context = struct {
     env: *const std.process.Environ.Map,
+    fetch_proxy: ?@import("chock-net").SocksProxy = null,
     roster: []const []const u8 = &.{},
     resolver: Resolver = .system,
     /// Only a test sets this, for a loopback server; no project file can name one.

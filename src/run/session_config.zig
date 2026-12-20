@@ -73,6 +73,8 @@ pub const Started = struct {
     backing: *chock_proto.storage.JsonLines,
     storage: chock_proto.storage.Storage,
     base_url: []const u8,
+    provider_proxy: ?[]const u8 = null,
+    internal_proxy: ?[]const u8 = null,
     adapter: chock_provider.Client.Adapter,
     budget: ?chock_cost.budget.Budget,
     billing: chock_cost.prices.Billing,

@@ -16,7 +16,7 @@ pub const min_range: u32 = 2;
 pub const Range = struct { base: u32, count: u32 };
 
 pub const Choice = union(enum) {
-    /// `nix-daemon` runs inside and builders take uids from this range.
+    /// The host has a subordinate uid range. The session starts a private daemon.
     daemon: Range,
     /// No daemon. Nix runs as one non-root uid and builders share it.
     single,

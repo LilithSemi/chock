@@ -235,6 +235,7 @@ pub const Network = struct {
     asker: ?Asker = null,
 
     self_policy: []const chock_policy.ratchet.Restriction = &.{},
+    nix_build: bool = false,
 
     /// An empty id makes the red team log scan report a gap, not an answer.
     tool_call_id: []const u8 = "",
@@ -276,10 +277,12 @@ pub const Network = struct {
     /// A query is a resource question: a port-only rule still resolves the bare host; an address isn't a connection granted.
     pub fn resolveName(self: *Network, host: []const u8, want: NetRouter.Family) NetRouter.Resolution {
         var buffer: [max_action_bytes]u8 = undefined;
-        const action = classActionInto(&buffer, host) orelse {
+        const prefix = if (self.nix_build) NixPhase.build.prefix() else action_prefix;
+        const written = hostActionInto(&buffer, prefix, host) orelse {
             _ = self.refuse(.{ .net_host_not_a_name = .{ .host = "", .port = 0 } });
             return .refused;
         };
+        const action = buffer[0..written];
 
         const key = table.Key{
             .agent_kind = self.agent_kind,
@@ -289,10 +292,22 @@ pub const Network = struct {
         };
 
         var fault: ?table.ChainFault = null;
-        const ceiling = chock_policy.ratchet.ceilingFor(self.self_policy, action)
-            .intersect(chock_policy.ratchet.ceilingFor(self.self_policy, action_prefix))
+        var ceiling = chock_policy.ratchet.ceilingFor(self.self_policy, action)
+            .intersect(chock_policy.ratchet.ceilingFor(self.self_policy, prefix))
             .intersect(self.table.ceilingChain(self.chain, key, &fault));
-        if (ceiling != .allow or !self.table.permitsSomethingUnder(key)) {
+        var permits = self.table.permitsSomethingUnder(key);
+        if (self.nix_build) {
+            var generic: [max_action_bytes]u8 = undefined;
+            const generic_len = hostActionInto(&generic, nix_action_prefix, host).?;
+            var generic_key = key;
+            generic_key.action = generic[0..generic_len];
+            ceiling = ceiling
+                .intersect(chock_policy.ratchet.ceilingFor(self.self_policy, nix_action_prefix))
+                .intersect(chock_policy.ratchet.ceilingFor(self.self_policy, generic_key.action))
+                .intersect(self.table.ceilingChain(self.chain, generic_key, &fault));
+            permits = permits or self.table.permitsSomethingUnder(generic_key);
+        }
+        if (ceiling != .allow or !permits) {
             _ = self.refuse(.{ .net_host_not_permitted = .{
                 .host = self.copy(host),
                 .port = 0,
@@ -340,26 +355,52 @@ pub const Network = struct {
         known: ?Transport.Address,
     ) NetBroker.Grant {
         var buffer: [max_action_bytes]u8 = undefined;
+        var generic: [max_action_bytes]u8 = undefined;
+        const names = if (self.nix_build) nixActionsInto(&buffer, &generic, .build, host, port) else null;
         // The name failed the shape rule, so it is not kept for a diagnostic.
-        const action = actionInto(&buffer, host, port) orelse
+        const action = (if (names) |n| n.phase else if (!self.nix_build) actionInto(&buffer, host, port) else null) orelse
             return self.refuse(.{ .net_host_not_a_name = .{ .host = "", .port = port } });
 
         var fault: ?table.ChainFault = null;
-        // The session's own promises fold in here too, since an `allow` never reaches the broker.
-        const decision = chock_policy.ratchet.narrow(
-            self.table.evaluateChain(self.chain, .{
-                .agent_kind = self.agent_kind,
-                .model = self.model,
-                .tool = self.tool,
-                .action = action,
-            }, &fault),
-            self.self_policy,
-            action,
-        ).intersect(chock_policy.ratchet.ceilingFor(self.self_policy, action_prefix));
+        var key = table.Key{
+            .agent_kind = self.agent_kind,
+            .model = self.model,
+            .tool = self.tool,
+            .action = action,
+        };
+        var decision: table.Decision = undefined;
+        var asked_action = action;
+        if (names) |n| {
+            const phase = self.table.decideChain(self.chain, key, &fault);
+            const phase_ceiling = self.table.ceilingChain(self.chain, key, &fault);
+            key.action = n.either_phase;
+            const generic_answer = self.table.decideChain(self.chain, key, &fault);
+            if (!phase.named and generic_answer.named) asked_action = n.either_phase;
+            const named_decision: table.Decision = if (phase.named)
+                phase.decision
+            else if (generic_answer.named)
+                generic_answer.decision
+            else
+                .ask;
+            decision = named_decision
+                .intersect(phase_ceiling)
+                .intersect(self.table.ceilingChain(self.chain, key, &fault))
+                .intersect(chock_policy.ratchet.ceilingFor(self.self_policy, n.phase))
+                .intersect(chock_policy.ratchet.ceilingFor(self.self_policy, n.either_phase))
+                .intersect(chock_policy.ratchet.ceilingFor(self.self_policy, NixPhase.build.prefix()))
+                .intersect(chock_policy.ratchet.ceilingFor(self.self_policy, nix_action_prefix));
+        } else {
+            // A direct allow skips the broker, so fold in the session's promises here too.
+            decision = chock_policy.ratchet.narrow(
+                self.table.evaluateChain(self.chain, key, &fault),
+                self.self_policy,
+                action,
+            ).intersect(chock_policy.ratchet.ceilingFor(self.self_policy, action_prefix));
+        }
         if (decision != .allow) {
             if (decision == .ask) {
                 if (self.asker) |asker| {
-                    if (self.askPermits(asker, action, host, port)) return self.finishConnect(host, port, known);
+                    if (self.askPermits(asker, asked_action, host, port)) return self.finishConnect(host, port, known);
                     return .refused;
                 }
             }
@@ -536,6 +577,7 @@ fn addressesEqual(a: NetRouter.Address, b: NetRouter.Address) bool {
 pub const System = struct {
     /// Nothing reads this today. It is the value a dial bound wants.
     timeout_ms: u64 = 10_000,
+    proxy: ?chock_net.SocksProxy = null,
 
     pub fn transport(self: *System) Transport {
         return .{ .ptr = self, .vtable = &vtable };
@@ -576,8 +618,16 @@ pub const System = struct {
     /// No deadline on this connect: a timeout on `netConnectIpPosix` panics
     /// in Zig 0.16, so the kernel's two-minute SYN retry is the only bound.
     fn dialFn(ptr: *anyopaque, io: std.Io, address: Transport.Address) Transport.DialError!std.posix.fd_t {
-        _ = ptr;
-        const stream = address.connect(io, .{ .mode = .stream }) catch return error.NotConnected;
+        const self: *System = @ptrCast(@alignCast(ptr));
+        // The broker has already checked this address. The proxy receives the
+        // same IP instead of resolving the hostname once more.
+        const stream = if (self.proxy) |*proxy| tunnel: {
+            // The session I/O disables worker allocation across sandbox forks.
+            // The SOCKS deadline needs workers only for this one dial.
+            var threaded: std.Io.Threaded = .init(std.heap.page_allocator, .{});
+            defer threaded.deinit();
+            break :tunnel proxy.openAddress(threaded.io(), address) catch return error.NotConnected;
+        } else address.connect(io, .{ .mode = .stream }) catch return error.NotConnected;
         return stream.socket.handle;
     }
 };
@@ -857,6 +907,27 @@ test "a host the table does not permit is never looked up at all" {
 
     try testing.expectEqual(NetBroker.Grant.refused, network.answer("a..b.evil.test", 443));
     try testing.expectEqual(@as(usize, 0), bench.fake.lookups);
+}
+
+test "a Nix builder uses Nix network rules and an approved IP" {
+    var bench = try Bench.init(testing.allocator,
+        \\.{ .policy = .{ .rules = .{
+        \\    .{ .action = "net.connect.test.regular.443", .decision = .allow },
+        \\    .{ .action = "nix.net.build.test.source.443", .decision = .allow },
+        \\} } }
+    , &.{
+        .{ .host = "source.test", .address = .{ .ip4 = .{ .bytes = .{ 192, 0, 2, 1 }, .port = 0 } } },
+    });
+    defer bench.deinit();
+    const network = bench.ready(&.{"main"});
+    network.nix_build = true;
+
+    try testing.expect(network.resolveName("regular.test", .ipv4) == .refused);
+    const found = network.resolveName("source.test", .ipv4);
+    try testing.expect(found == .granted);
+    try testing.expect(network.openAddress(found.granted, 443) == .granted);
+    try testing.expect(network.openAddress(found.granted, 80) == .refused);
+    try testing.expectEqual(@as(usize, 1), bench.fake.dials);
 }
 
 test "only allow permits, and every other decision is a refusal" {

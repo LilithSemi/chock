@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const config = @import("config.zig");
+const ProviderProxy = @import("chock-net").HttpProxy;
 
 pub const max_body_bytes: usize = 1024 * 1024;
 
@@ -53,6 +54,20 @@ pub fn credential(
     token: []const u8,
 ) Error!Outcome {
     return credentialWithTimeout(gpa, io, kind, base_url, token, request_timeout);
+}
+
+pub fn credentialViaProxy(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    kind: config.Kind,
+    base_url: []const u8,
+    token: []const u8,
+    proxy_url: ?[]const u8,
+) Error!Outcome {
+    const url = proxy_url orelse return credential(gpa, io, kind, base_url, token);
+    var proxy = ProviderProxy.init(gpa, base_url, url) catch |err| return .{ .not_reached = @errorName(err) };
+    defer proxy.deinit();
+    return credential(gpa, proxy.io(), kind, base_url, token);
 }
 
 /// Performs the same check with a caller-selected bound. This is useful for
@@ -306,6 +321,58 @@ test "a provider that cannot be reached is not reported as a wrong credential" {
     var outcome = try credential(gpa, testing.io, .openai_compat, "http://127.0.0.1:1/v1", "sk-not-a-real-key");
     defer outcome.deinit(gpa);
     try testing.expectEqual(std.meta.activeTag(outcome), Outcome.not_reached);
+}
+
+test "the provider catalogue reaches an unresolved hostname through SOCKS5h" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const loopback: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try loopback.listen(io, .{});
+    defer server.deinit(io);
+
+    const proxy_url = try std.fmt.allocPrint(gpa, "socks5h://127.0.0.1:{d}", .{server.socket.address.getPort()});
+    defer gpa.free(proxy_url);
+    var serving = try io.concurrent(serveSocksCatalogue, .{ io, &server });
+    defer serving.cancel(io) catch {};
+
+    var outcome = try credentialViaProxy(gpa, io, .openai_compat, "http://provider.invalid/v1", "probe-token", proxy_url);
+    defer outcome.deinit(gpa);
+    try testing.expectEqual(Outcome.ok, std.meta.activeTag(outcome));
+    try testing.expectEqualStrings("proxied", outcome.ok.models.?[0]);
+    try serving.await(io);
+}
+
+fn serveSocksCatalogue(io: std.Io, server: *std.Io.net.Server) !void {
+    const stream = try server.accept(io);
+    defer stream.close(io);
+    var receive_buffer: [1024]u8 = undefined;
+    var send_buffer: [256]u8 = undefined;
+    var reader = stream.reader(io, &receive_buffer);
+    var writer = stream.writer(io, &send_buffer);
+    const request = &reader.interface;
+    const response = &writer.interface;
+
+    try testing.expectEqualSlices(u8, &.{ 5, 1, 0 }, try request.takeArray(3));
+    try response.writeAll(&.{ 5, 0 });
+    try response.flush();
+    const origin = "provider.invalid";
+    try testing.expectEqualSlices(u8, &.{ 5, 1, 0, 3, origin.len }, try request.takeArray(5));
+    try testing.expectEqualStrings(origin, try request.takeArray(origin.len));
+    try testing.expectEqualSlices(u8, &.{ 0, 80 }, try request.takeArray(2));
+    try response.writeAll(&.{ 5, 0, 0, 1, 127, 0, 0, 1, 0, 80 });
+    try response.flush();
+
+    try testing.expectEqualStrings("GET /v1/models HTTP/1.1\r\n", try request.takeDelimiterInclusive('\n'));
+    var authorized = false;
+    while (true) {
+        const line = try request.takeDelimiterInclusive('\n');
+        if (std.mem.eql(u8, line, "\r\n")) break;
+        authorized = authorized or std.ascii.eqlIgnoreCase(line, "authorization: Bearer probe-token\r\n");
+    }
+    try testing.expect(authorized);
+    const body = "{\"data\":[{\"id\":\"proxied\"}]}";
+    try response.print("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body });
+    try response.flush();
 }
 
 test {

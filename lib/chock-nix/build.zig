@@ -88,12 +88,13 @@ pub fn expressionFor(
     flake_ref: []const u8,
     attr_path: []const []const u8,
 ) std.mem.Allocator.Error![]u8 {
-    checkFlakeRef(flake_ref) catch unreachable;
     checkAttrPath(attr_path) catch unreachable;
 
     var text: std.ArrayList(u8) = .empty;
     errdefer text.deinit(allocator);
-    try text.print(allocator, "(builtins.getFlake \"{s}\")", .{flake_ref});
+    try text.appendSlice(allocator, "(builtins.getFlake \"");
+    try @import("dev_env.zig").appendNixEscaped(allocator, &text, flake_ref);
+    try text.appendSlice(allocator, "\")");
     for (attr_path) |segment| try text.print(allocator, ".\"{s}\"", .{segment});
     return text.toOwnedSlice(allocator);
 }

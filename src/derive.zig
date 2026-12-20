@@ -55,6 +55,10 @@ pub fn main(
 
     _ = exe_path;
 
+    if (args.len > 0 and std.mem.eql(u8, args[0], "--nix-daemon")) {
+        return buildWithDaemon(init, args[1..]);
+    }
+
     const request = readArgs(arena, args) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.HelpWanted => {
@@ -127,6 +131,62 @@ pub fn main(
     };
 
     return say(arena, io, request.answer_path, "derivation {s}\n", .{drv_path});
+}
+
+fn buildWithDaemon(init: std.process.Init, argv: []const []const u8) !u8 {
+    if (argv.len < 2 or !std.fs.path.isAbsolute(argv[0]) or !std.mem.eql(u8, argv[1], "build"))
+        return Exit.usage.code();
+
+    // The phase has a private /tmp. Keep the socket off the shared store and
+    // fail if a socket already exists so the client only reaches this daemon.
+    const socket = "/tmp/chock-nix-daemon.sock";
+    const io = init.io;
+    if (std.Io.Dir.cwd().statFile(io, socket, .{})) |_| {
+        return error.NixDaemonSocketInUse;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
+
+    var env = try init.environ_map.clone(init.gpa);
+    defer env.deinit();
+    try env.put("NIX_DAEMON_SOCKET_PATH", socket);
+    try env.put("NIX_REMOTE", "local");
+    var daemon = try std.process.spawn(io, .{
+        .argv = &.{ argv[0], "daemon" },
+        .environ_map = &env,
+        .stdin = .ignore,
+        .stdout = .ignore,
+    });
+    defer std.Io.Dir.deleteFileAbsolute(io, socket) catch {};
+    defer daemon.kill(io);
+
+    const clock = std.Io.Clock.awake;
+    const deadline = std.Io.Clock.Timestamp.now(io, clock).addDuration(.{
+        .raw = .fromSeconds(5),
+        .clock = clock,
+    });
+    const address = try std.Io.net.UnixAddress.init(socket);
+    while (true) {
+        if (address.connect(io)) |stream| {
+            stream.close(io);
+            break;
+        } else |err| switch (err) {
+            error.FileNotFound, error.ConnectionRefused => {},
+            else => return err,
+        }
+        if (std.Io.Clock.Timestamp.now(io, clock).compare(.gte, deadline))
+            return error.NixDaemonDidNotStart;
+        try std.Io.sleep(io, .fromMilliseconds(20), clock);
+    }
+
+    try env.put("NIX_REMOTE", "daemon");
+    var client = try std.process.spawn(io, .{ .argv = argv, .environ_map = &env, .stdin = .ignore });
+    defer client.kill(io);
+    return switch (try client.wait(io)) {
+        .exited => |code| code,
+        else => Exit.faulted.code(),
+    };
 }
 
 fn readArgs(arena: std.mem.Allocator, args: []const []const u8) ReadError!Request {

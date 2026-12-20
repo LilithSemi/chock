@@ -583,7 +583,8 @@ pub const Lowered = struct {
     /// The host end of the router's control socket. Chock reads the counts off
     /// it and closes it after the call.
     router_control_fd: i32 = -1,
-    owned: [1]palisade.linux.namespace.OwnedDirectory = undefined,
+    owned: []palisade.linux.namespace.OwnedDirectory = &.{},
+    substitutions: []palisade.linux.namespace.Substitution = &.{},
     /// The caller's rules plus the resolver reads, when the call is routed.
     rules: []palisade.Sandbox.Rule = &.{},
 
@@ -609,15 +610,24 @@ pub const Lowered = struct {
 
         if (set.net_router) |seam| {
             // A routed call reads its own resolver files, so it takes /etc for
-            // itself, writes them there, and is granted the reads to match.
-            config.substitutions = &links.resolver_substitutions;
-            self.owned = .{links.owned_etc};
-            config.owned_directories = &self.owned;
+            // itself. Keep the substitutions the caller already needs, such
+            // as the private /dev/ptmx link used by Nix builders.
+            const substitutions = try std.mem.concat(gpa, palisade.linux.namespace.Substitution, &.{
+                config.substitutions,
+                &links.resolver_substitutions,
+            });
+            errdefer gpa.free(substitutions);
+            const owned = try std.mem.concat(gpa, palisade.linux.namespace.OwnedDirectory, &.{
+                config.owned_directories,
+                &.{links.owned_etc},
+            });
+            errdefer gpa.free(owned);
 
             const rules = gpa.alloc(
                 palisade.Sandbox.Rule,
                 config.rules.len + links.resolver_reads.len,
             ) catch return error.OutOfMemory;
+            errdefer gpa.free(rules);
             @memcpy(rules[0..config.rules.len], config.rules);
             for (links.resolver_reads, rules[config.rules.len..]) |path, *rule| {
                 rule.* = .{
@@ -625,9 +635,6 @@ pub const Lowered = struct {
                     .access = palisade.linux.landlock.AccessFs.read_only_file,
                 };
             }
-            self.rules = rules;
-            config.rules = rules;
-
             var pair: [2]i32 = undefined;
             const made = linux.socketpair(
                 linux.AF.UNIX,
@@ -636,6 +643,23 @@ pub const Lowered = struct {
                 &pair,
             );
             if (linux.errno(made) != .SUCCESS) return error.SocketFailed;
+            errdefer _ = linux.close(pair[0]);
+            errdefer _ = linux.close(pair[1]);
+
+            // Palisade assigns fixed descriptors to helper channels and the
+            // ready pipe. A kernel-assigned socket can land in that range.
+            if (pair[1] <= palisade.Sandbox.helper_ready_fd) {
+                const moved = linux.fcntl(pair[1], linux.F.DUPFD_CLOEXEC, palisade.Sandbox.helper_ready_fd + 1);
+                if (linux.errno(moved) != .SUCCESS) return error.SocketFailed;
+                _ = linux.close(pair[1]);
+                pair[1] = @intCast(moved);
+            }
+            self.substitutions = substitutions;
+            config.substitutions = substitutions;
+            self.owned = owned;
+            config.owned_directories = owned;
+            self.rules = rules;
+            config.rules = rules;
             self.router_control_fd = pair[0];
             self.router = .{ .seam = seam, .control_fd = pair[1] };
             self.channels[channels] = self.router.channel();
@@ -668,11 +692,14 @@ pub const Lowered = struct {
 
     /// Says what the router did and drops what it held. Call once, after spawn.
     pub fn finish(self: *Lowered, gpa: std.mem.Allocator, stderr_fd: i32) void {
+        gpa.free(self.substitutions);
+        gpa.free(self.owned);
         if (self.rules.len != 0) {
             gpa.free(self.rules);
             self.rules = &.{};
         }
         if (self.router_control_fd < 0) return;
+        _ = linux.close(self.router.control_fd);
         reportRouterCounts(self.router_control_fd, stderr_fd);
         _ = linux.close(self.router_control_fd);
         self.router_control_fd = -1;

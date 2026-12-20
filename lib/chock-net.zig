@@ -3,6 +3,8 @@
 //! around it.
 
 pub const links = @import("chock-net/links.zig");
+pub const SocksProxy = @import("chock-net/SocksProxy.zig");
+pub const HttpProxy = @import("chock-net/HttpProxy.zig");
 
 pub const NetBroker = links.NetBroker;
 pub const NetRouter = links.NetRouter;

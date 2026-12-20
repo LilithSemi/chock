@@ -730,6 +730,8 @@ pub const NixBuildToolRunner = struct {
     /// The call every tool of this session runs under. Each phase is derived
     /// from it, so a phase can hold less than the session does and never more.
     session_call: chock_net.Call,
+    internal_proxy: ?[]const u8 = null,
+    build_network: ?chock_core.tools.NetSeam = null,
     asker: ?chock_core.arbiter.Asker = null,
     rule: ?NixFetchGate.Rule = null,
     /// The host's own nix, as the registration of the closure reaches it. A
@@ -821,7 +823,13 @@ pub const NixBuildToolRunner = struct {
         };
 
         const installable = try chock_nix.build.installableFor(self.arena, flake_ref, attr_path);
-        const expression = try chock_nix.build.expressionFor(self.arena, flake_ref, attr_path);
+        // The host worktree is mounted at the sandbox cwd, which is the
+        // only name the offline evaluator can read.
+        const visible_flake = try std.mem.concat(self.arena, u8, &.{
+            self.session_call.config.cwd,
+            flake_ref[settings.workspace_root.len..],
+        });
+        const expression = try chock_nix.build.expressionFor(self.arena, visible_flake, attr_path);
 
         settings.layout.create(io) catch return .{
             .text = try layoutRefusal(gpa, installable, settings.layout),
@@ -963,21 +971,28 @@ pub const NixBuildToolRunner = struct {
         argv[4] = "--print-build-logs";
         argv[5] = try std.fmt.allocPrint(self.arena, "{s}^*", .{drv_path});
 
+        const daemon = settings.uid_choice == .daemon;
+        const phase_argv = if (daemon)
+            try std.mem.concat(self.arena, []const u8, &.{ &.{ own_exe, "derive", "--nix-daemon" }, argv })
+        else
+            argv;
+
         for ([_]chock_nix.ephemeral.Phase{ .bootstrap, .build }) |phase| {
+            const base = try self.phaseBase(phase, call);
             var phase_call = try chock_nix.ephemeral.mountsFor(
                 self.arena,
                 io,
-                try self.phaseBase(phase, call),
+                if (daemon) try withOwnPrograms(self.arena, io, base, &.{own_exe}) else base,
                 settings.layout,
                 closure,
             );
             phase_call.config.env = try renderedEnv(self.arena, try chock_nix.ephemeral.environFor(
                 self.arena,
                 phase,
-                settings.uid_choice == .daemon,
+                daemon,
             ));
 
-            const ran = self.run_phase(self, gpa, io, phase_call, argv, phase) catch |err| return .{
+            const ran = self.run_phase(self, gpa, io, phase_call, phase_argv, phase) catch |err| return .{
                 .text = try innerSandboxRefusal(gpa, installable, err),
                 .refused = true,
             };
@@ -1117,8 +1132,9 @@ pub const NixBuildToolRunner = struct {
 
     /// The call one phase runs under, taken from the session's own. Bootstrap
     /// keeps the route to the host and drops every mount, so no workspace, no
-    /// bind and no secret of the session reaches it. Eval and build keep the
-    /// mounts, because both read the project, and hold no route of any kind.
+    /// bind and no secret of the session reaches it. Eval stays offline.
+    /// Builds with an internal proxy can give Nix's fixed-output builders
+    /// the brokered route. Regular Nix builders use their own network namespace.
     fn phaseBase(
         self: *NixBuildToolRunner,
         phase: chock_nix.ephemeral.Phase,
@@ -1136,7 +1152,12 @@ pub const NixBuildToolRunner = struct {
                 base.config.owned_directories = &.{};
                 base.config.cwd = "/";
                 base.config.network = .none;
-                if (self.mounts.context.net) |net| {
+                if (self.build_network) |net| {
+                    if (net.nixBuildRouter(call.tool, call.call_id)) |router| {
+                        base.config.network = .{ .isolated = chock_net.netns.params };
+                        base.links.net_router = router;
+                    }
+                } else if (self.mounts.context.net) |net| {
                     base.config.network = .{ .isolated = chock_net.netns.params };
                     base.links.net_router = net.router(call.tool, call.call_id);
                 }
@@ -1144,6 +1165,12 @@ pub const NixBuildToolRunner = struct {
             .eval => base.config.network = .none,
             .build => {
                 base.config.network = .none;
+                if (self.build_network) |net| {
+                    if (net.nixBuildRouter(call.tool, call.call_id)) |router| {
+                        base.config.network = .{ .isolated = chock_net.netns.params };
+                        base.links.net_router = router;
+                    }
+                }
                 // The build phase is the one that runs a builder, and nix gives
                 // every builder a sandbox of its own, which it makes by
                 // unsharing and mounting. No other phase may make a namespace.
@@ -1239,6 +1266,7 @@ pub const NixBuildToolRunner = struct {
         var diag: ?chock_nix.Diagnostic = null;
         defer if (diag) |*one| one.deinit(self.arena);
         var fetch_env = try chock_nix.inputs.fetchEnv(self.arena, self.host_env);
+        if (self.internal_proxy) |url| try chock_nix.inputs.setProxy(&fetch_env, url);
         var host = chock_nix.provision.Host{
             .nix_program = settings.nix_program,
             .env = &fetch_env,
@@ -1288,7 +1316,7 @@ pub const NixBuildToolRunner = struct {
         installable: []const u8,
     ) std.mem.Allocator.Error!Derivation {
         const argv = try chock_nix.build.deriveArgv(self.arena, phase.own_exe, .{
-            .workspace_root = settings.workspace_root,
+            .workspace_root = self.session_call.config.cwd,
             .installable = installable,
             .expression = expression,
             .nix_store_program = settings.nix_store_program,
@@ -2282,6 +2310,7 @@ const FakeNet = struct {
     const vtable = chock_core.tools.NetSeam.VTable{
         .router = routerFn,
         .background_router = backgroundRouterFn,
+        .nix_build_router = routerFn,
     };
 
     fn routerFn(ptr: *anyopaque, _: []const u8, _: []const u8) chock_net.NetRouter {
@@ -2405,6 +2434,60 @@ fn buildRunnerOverFake(
         .run_phase = PhaseLog.run,
         .run_phase_ptr = seen,
     };
+}
+
+test "a configured Nix proxy gives the build phase a router without opening eval" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var nix: AlwaysRuns = .{};
+    var seen: PhaseLog = .{};
+    defer seen.cleanup();
+    var subject = try buildRunnerOverFake(arena_state.allocator(), &seen, &nix);
+    subject.build_network = subject.mounts.context.net;
+
+    const evaluated = try subject.phaseBase(.eval, secret_free_call);
+    try std.testing.expect(evaluated.links.net_router == null);
+    const building = try subject.phaseBase(.build, secret_free_call);
+    try std.testing.expect(building.links.net_router != null);
+    try std.testing.expect(building.config.network == .isolated);
+    try std.testing.expect(building.config.seccomp_options.nested_sandbox);
+
+    subject.session_call.config.cwd = "/project";
+    const answer = try subject.build(std.testing.allocator, std.testing.io, secret_free_call);
+    defer std.testing.allocator.free(answer.text);
+    try std.testing.expect(!answer.refused);
+    const argv = seen.phases[0].argv;
+    const workspace = find: {
+        for (argv, 0..) |arg, index| {
+            if (std.mem.eql(u8, arg, "--workspace")) break :find index;
+        }
+        return error.TestUnexpectedResult;
+    };
+    try std.testing.expectEqualStrings("/project", argv[workspace + 1]);
+    try std.testing.expect(std.mem.indexOf(u8, argv[argv.len - 1], "getFlake \"/project\"") != null);
+}
+
+test "the Nix daemon starts inside both routed phases" {
+    const gpa = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    var nix: AlwaysRuns = .{};
+    var seen: PhaseLog = .{};
+    defer seen.cleanup();
+    var subject = try buildRunnerOverFake(arena_state.allocator(), &seen, &nix);
+    subject.settings.?.uid_choice = .{ .daemon = .{ .base = 100_000, .count = 65_536 } };
+    subject.build_network = subject.mounts.context.net;
+
+    const answer = try subject.build(gpa, std.testing.io, secret_free_call);
+    defer gpa.free(answer.text);
+    try std.testing.expect(!answer.refused);
+    try std.testing.expect(!seen.phases[0].has_broker);
+    for (seen.phases[1..]) |phase| {
+        try std.testing.expect(phase.has_broker);
+        try std.testing.expectEqualStrings("derive", phase.argv[1]);
+        try std.testing.expectEqualStrings("--nix-daemon", phase.argv[2]);
+        try std.testing.expectEqualStrings("build", phase.argv[4]);
+    }
 }
 
 /// Answers every nix the host would run with success, however many the

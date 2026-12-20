@@ -124,11 +124,15 @@ pub fn build(b: *std.Build) void {
     // the network router, the device link and the guest wire. It imports no
     // other chock library. It has no build.zig of its own, though: this root
     // build script is the only thing that builds and tests it.
+    const zurl = b.dependency("zurl", .{ .target = target, .optimize = optimize });
     const chock_net = b.addModule("chock-net", .{
         .root_source_file = b.path("lib/chock-net.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "palisade", .module = palisade }},
+        .imports = &.{
+            .{ .name = "palisade", .module = palisade },
+            .{ .name = "zurl-net", .module = zurl.module("zurl-net") },
+        },
     });
 
     const net_tests = b.addTest(.{ .root_module = chock_net });
@@ -862,16 +866,16 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&run_broker_fetch_tests.step);
     }
 
-    // The provider instances a user configured, and where a credential for one
-    // of them is found. Like chock-net, chock-io and chock-policy, it
-    // imports no other chock library and has no build.zig of its own: `chock
-    // login` runs before a session, a workspace, or a sandbox exists, so it
-    // must not need any of them.
+    // Configured provider instances and credentials, plus their catalogue
+    // probes. The probes share the SOCKS transport with the network broker.
     const chock_auth = b.addModule("chock-auth", .{
         .root_source_file = b.path("lib/chock-auth.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "chock-zon", .module = chock_zon }},
+        .imports = &.{
+            .{ .name = "chock-zon", .module = chock_zon },
+            .{ .name = "chock-net", .module = chock_net },
+        },
     });
 
     // The Darwin credential driver calls the Keychain through the Security
@@ -1900,9 +1904,6 @@ pub fn build(b: *std.Build) void {
     // keeps only the credential a flow produced. So chock-auth imports none of
     // these and no library test binary links them.
     const oauth = b.dependency("oauth", .{ .target = target, .optimize = optimize });
-    // The service's OIDC transport uses the host's configured trust store,
-    // allowing enterprise identity providers with administrator-installed CAs.
-    const zurl = b.dependency("zurl", .{ .target = target, .optimize = optimize });
     // Daemon-owned identity, membership, and placement state. The personal
     // deployment uses SQLite and a hosted daemon may use PostgreSQL through
     // this same Quarry import.

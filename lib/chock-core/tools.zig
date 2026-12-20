@@ -1054,6 +1054,7 @@ pub const NetSeam = struct {
     pub const VTable = struct {
         router: *const fn (ptr: *anyopaque, tool: []const u8, call_id: []const u8) chock_net.NetRouter,
         background_router: *const fn (ptr: *anyopaque, tool: []const u8, call_id: []const u8) ?chock_net.NetRouter,
+        nix_build_router: ?*const fn (ptr: *anyopaque, tool: []const u8, call_id: []const u8) chock_net.NetRouter = null,
     };
 
     pub fn router(self: NetSeam, tool: []const u8, call_id: []const u8) chock_net.NetRouter {
@@ -1062,6 +1063,11 @@ pub const NetSeam = struct {
 
     pub fn backgroundRouter(self: NetSeam, tool: []const u8, call_id: []const u8) ?chock_net.NetRouter {
         return self.vtable.background_router(self.ptr, tool, call_id);
+    }
+
+    pub fn nixBuildRouter(self: NetSeam, tool: []const u8, call_id: []const u8) ?chock_net.NetRouter {
+        const route = self.vtable.nix_build_router orelse return null;
+        return route(self.ptr, tool, call_id);
     }
 };
 

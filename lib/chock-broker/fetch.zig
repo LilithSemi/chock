@@ -260,6 +260,7 @@ pub const Session = struct {
     model: []const u8,
     tool: []const u8,
     env: *const std.process.Environ.Map,
+    proxy: ?chock_net.SocksProxy = null,
     resolver: actions.Resolver = .system,
     /// The address check lives only in `network.zig`: two copies of a security check would drift apart.
     reachable: *const fn (address: actions.Resolver.Address) bool = network.addressIsReachable,
@@ -529,7 +530,7 @@ pub const Session = struct {
         return actions.perform(
             self.gpa,
             io,
-            .{ .env = self.env, .resolver = self.resolver, .reachable = self.reachable },
+            .{ .env = self.env, .resolver = self.resolver, .reachable = self.reachable, .fetch_proxy = self.proxy },
             .{ .net_fetch = one },
             diag,
         );

@@ -300,8 +300,10 @@ substituters off and a fixed output derivation still fetches with it set, so
 Chock does not pass it and your binary cache keeps working. A host Chock's
 reader did not find is a host nobody was asked about.
 
-A build asks your Nix daemon for nothing. The session's own store takes the
-derivation in, and the build runs against that store.
+The build uses the session's own store. In daemon mode Chock starts a private
+Nix daemon inside the build sandbox. With an internal proxy configured, its
+connections and the connections from fixed-output builders go through the
+broker under the session's Nix network rules.
 
 A build runs on Linux. The store a session builds in is a bind mount, and the
 sandbox Nix gives a builder is a user namespace. macOS has neither, so

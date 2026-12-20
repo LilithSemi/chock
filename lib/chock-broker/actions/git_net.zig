@@ -4,6 +4,7 @@
 const std = @import("std");
 const actions_mod = @import("../actions.zig");
 const chock_workspace = @import("chock-workspace");
+const chock_net = @import("chock-net");
 const Action = actions_mod.Action;
 const Broker = @import("../Broker.zig");
 const Context = actions_mod.Context;
@@ -521,11 +522,22 @@ pub fn performNetFetch(
     var addresses: [Resolver.max_addresses]Resolver.Address = undefined;
     const found = try gateHost(gpa, io, ctx, host, port, &addresses, diag);
 
-    var client: std.http.Client = .{ .allocator = gpa, .io = io };
+    var proxy: ?chock_net.HttpProxy = if (ctx.fetch_proxy) |endpoint| route: {
+        if (found == 0) return error.FetchFailed;
+        var address = addresses[0];
+        address.setPort(port);
+        break :route chock_net.HttpProxy.initPinned(gpa, uri, endpoint, address) catch return error.FetchFailed;
+    } else null;
+    defer if (proxy) |*route| route.deinit();
+    const fetch_io = if (proxy) |*route| route.io() else io;
+    var client: std.http.Client = .{ .allocator = gpa, .io = fetch_io };
     defer client.deinit();
 
     const protocol = std.http.Client.Protocol.fromUri(uri) orelse return error.UrlNotUsable;
-    const pinned = try pinnedConnection(gpa, io, &client, host, addresses[0..found], port, protocol);
+    const pinned = if (proxy == null)
+        try pinnedConnection(gpa, io, &client, host, addresses[0..found], port, protocol)
+    else
+        null;
 
     var request = client.request(switch (a.method) {
         .get => .GET,

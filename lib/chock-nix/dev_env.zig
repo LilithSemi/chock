@@ -6,6 +6,7 @@
 //! derivation fix evaluated and wrote to the store.
 
 const std = @import("std");
+const inputs = @import("inputs.zig");
 const derivation = @import("store").derivation;
 
 const diagnostic = @import("diagnostic.zig");
@@ -103,7 +104,7 @@ pub fn installableExpression(
     return out.toOwnedSlice(allocator);
 }
 
-fn appendNixEscaped(
+pub fn appendNixEscaped(
     allocator: std.mem.Allocator,
     out: *std.ArrayList(u8),
     text: []const u8,
@@ -218,6 +219,7 @@ pub const EvalOptions = struct {
     shell_name: ?[]const u8 = null,
     nix_program: []const u8,
     host_env: *const std.process.Environ.Map,
+    proxy: ?[]const u8 = null,
     diag: ?diagnostic.Sink = null,
 };
 
@@ -227,6 +229,10 @@ pub const EvalOptions = struct {
 pub fn evaluate(allocator: std.mem.Allocator, io: std.Io, options: EvalOptions) Error![]u8 {
     const daemon_socket = try daemonSocketOf(allocator, options.host_env);
     defer if (daemon_socket) |uri| allocator.free(uri);
+
+    var fetch_env: ?std.process.Environ.Map = if (options.proxy != null) try options.host_env.clone(allocator) else null;
+    defer if (fetch_env) |*env| env.deinit();
+    if (fetch_env) |*env| try inputs.setProxy(env, options.proxy.?);
 
     var session = eval.Session.init(allocator, .{
         // A flake input is a tarball in fix's own cache, and a pure evaluation
@@ -245,6 +251,7 @@ pub fn evaluate(allocator: std.mem.Allocator, io: std.Io, options: EvalOptions) 
         .daemon_socket = daemon_socket,
         .ssl_cert_file = options.host_env.get("SSL_CERT_FILE"),
         .environment = options.host_env,
+        .fetch_environment = if (fetch_env) |*env| env else null,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return refuse(options.diag, .dev_env_evaluation, "the evaluator could not be started", err),
@@ -310,7 +317,9 @@ pub fn evaluate(allocator: std.mem.Allocator, io: std.Io, options: EvalOptions) 
         else => return refuseStore(options.diag, &session, "the get-env derivation could not be written to the store", err),
     };
 
-    try buildOutput(scratch, io, options, computed.drv_path);
+    var build_options = options;
+    if (fetch_env) |*env| build_options.host_env = env;
+    try buildOutput(scratch, io, build_options, computed.drv_path);
 
     const dump = session.engine.readStorePathFile(io, allocator, out_path) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,

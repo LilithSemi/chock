@@ -217,12 +217,12 @@ pub fn environFor(
         return vars.items;
     }
 
-    if (!daemon) {
-        try config.appendSlice(arena, "build-users-group =\n");
-        // With no build users, nix drops supplementary groups with `setgroups`,
-        // which a user namespace refuses.
-        try config.appendSlice(arena, "require-drop-supplementary-groups = false\n");
-    }
+    // The phase maps one uid, including when it uses a private daemon. Nix
+    // still makes the inner builder sandbox with its own namespaces.
+    try config.appendSlice(arena, "build-users-group =\n");
+    // With no build users, nix drops supplementary groups with `setgroups`,
+    // which a user namespace refuses.
+    try config.appendSlice(arena, "require-drop-supplementary-groups = false\n");
     // Nix reads NIX_CONFIG after every configuration file, so this one line
     // also clears what a file added with `extra-substituters`.
     if (phase == .build) try config.appendSlice(arena, "substituters =\n");
@@ -556,7 +556,7 @@ test "the bootstrap phase may substitute and the build phase may not" {
     try testing.expect(setsLine(config, "sandbox = true"));
 }
 
-test "a daemon inside is reached by the session's own socket" {
+test "a daemon inside uses the mapped uid and retains the inner sandbox" {
     const gpa = testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -566,15 +566,12 @@ test "a daemon inside is reached by the session's own socket" {
     const vars = try environFor(arena, .build, true);
     try testing.expectEqualStrings("daemon", valueOf(vars, "NIX_REMOTE").?);
 
-    // With a daemon, builders come from its own user set, so the setting that
-    // turns that set off is left out.
     const config = valueOf(vars, "NIX_CONFIG").?;
-    try testing.expect(!setsLine(config, "build-users-group ="));
+    try testing.expect(setsLine(config, "build-users-group ="));
     try testing.expect(setsLine(config, "sandbox = true"));
 
-    // The socket is the session's, which nix finds under NIX_STATE_DIR. A
-    // phase reaches that directory at `/nix`, so a value that carries the host
-    // path of the session is a leak.
+    // The phase reaches its state at /nix and its socket in the private /tmp.
+    // The environment holds only paths visible from inside the sandbox.
     for (vars) |one| try testing.expect(std.mem.indexOf(u8, one.value, layout.session) == null);
 }
 

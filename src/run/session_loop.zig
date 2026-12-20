@@ -8,6 +8,7 @@ const chock_auth = @import("chock-auth");
 const chock_broker = @import("chock-broker");
 const chock_core = @import("chock-core");
 const chock_net = @import("chock-net");
+const chock_nix = @import("chock-nix");
 const chock_policy = @import("chock-policy");
 const chock_proto = @import("chock-proto");
 const chock_provider = @import("chock-provider");
@@ -134,10 +135,17 @@ pub fn runSession(
     chock_core.tools.useDriver(chock_net.Driver.native_driver);
     defer chock_core.tools.useDriver(previous_driver);
 
+    var provider_proxy: ?chock_auth.ProviderProxy = if (started.provider_proxy) |url|
+        try chock_auth.ProviderProxy.init(gpa, started.base_url, url)
+    else
+        null;
+    defer if (provider_proxy) |*proxy| proxy.deinit();
+    const provider_io = if (provider_proxy) |*proxy| proxy.io() else io;
+
     var http = switch (started.adapter) {
-        .openai_compatible => chock_provider.Client.HttpClient.init(gpa, io, started.base_url, started.credential.token),
-        .openai_responses => chock_provider.Client.HttpClient.initOpenAi(gpa, io, started.base_url, started.credential.token),
-        .anthropic => chock_provider.Client.HttpClient.initAnthropic(gpa, io, started.base_url, started.credential.token),
+        .openai_compatible => chock_provider.Client.HttpClient.init(gpa, provider_io, started.base_url, started.credential.token),
+        .openai_responses => chock_provider.Client.HttpClient.initOpenAi(gpa, provider_io, started.base_url, started.credential.token),
+        .anthropic => chock_provider.Client.HttpClient.initAnthropic(gpa, provider_io, started.base_url, started.credential.token),
     };
     defer http.deinit();
     if (std.Uri.parse(started.base_url)) |uri| {
@@ -344,13 +352,17 @@ pub fn runSession(
         .environ = environ,
         .mounts = &session_mounts,
         .session_call = .{ .config = started.sandbox_config },
+        .internal_proxy = started.internal_proxy,
     };
 
+    var nix_env: ?std.process.Environ.Map = if (started.internal_proxy != null) try env.clone(gpa) else null;
+    defer if (nix_env) |*scoped| scoped.deinit();
+    if (nix_env) |*scoped| try chock_nix.inputs.setProxy(scoped, started.internal_proxy.?);
     var provisioning = ProvisionToolRunner{
         .inner = nix_build.runner(),
         .settings = started.provisioning,
         .arena = provision_arena.allocator(),
-        .host_env = env,
+        .host_env = if (nix_env) |*scoped| scoped else env,
         .environ = environ,
         .mounts = &session_mounts,
     };
@@ -525,6 +537,7 @@ pub fn runSession(
 
     const tool_network_chain = try policyChain(gpa, started, options);
     defer gpa.free(tool_network_chain);
+    const internal_proxy = if (started.internal_proxy) |url| try chock_net.SocksProxy.parse(url) else null;
 
     var tool_network = ToolNetwork{
         .gpa = gpa,
@@ -532,6 +545,7 @@ pub fn runSession(
         .started = started,
         .screen = screen,
         .session = .init(gpa),
+        .transport = .{ .proxy = internal_proxy },
         .network = .{
             .gpa = gpa,
             .io = io,
@@ -545,6 +559,7 @@ pub fn runSession(
     };
     tool_network.network.transport = tool_network.transport.transport();
     defer tool_network.deinit();
+    if (internal_proxy != null) nix_build.build_network = tool_network.seam();
 
     if (std.meta.activeTag(started.sandbox_config.network) == .isolated) {
         tool_runner.context.net = tool_network.seam();
@@ -692,6 +707,7 @@ pub fn runSession(
             .model = started.model,
             .tool = chock_core.Loop.fetch_tool_name,
             .env = env,
+            .proxy = internal_proxy,
         },
         .ancestors = ancestors: {
             var above = chock_proto.state.Session.init(gpa);

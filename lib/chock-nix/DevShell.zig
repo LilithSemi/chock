@@ -31,6 +31,7 @@ pub const Options = struct {
     cache_dir: []const u8,
     shell_name: ?[]const u8 = null,
     host_env: *const std.process.Environ.Map,
+    proxy: ?[]const u8 = null,
     on_evaluate: ?*const fn (project_root: []const u8) void = null,
     staging_dir: ?[]const u8 = null,
     diag: ?*?Diagnostic = null,
@@ -74,6 +75,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, options: Options) Error!?DevShel
         .shell_name = options.shell_name,
         .nix_program = nix_program,
         .host_env = options.host_env,
+        .proxy = options.proxy,
         .diag = sink,
     });
     const script_path = try std.fs.path.join(allocator, &.{ options.cache_dir, script_name });

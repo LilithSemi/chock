@@ -80,6 +80,13 @@ const FileCredentials = struct {
     store: ?[]const u8 = null,
 };
 
+pub const Proxy = struct {
+    main: ?[]const u8 = null,
+    /// Tool network namespace egress and Chock's own fetches.
+    internal: ?[]const u8 = null,
+    provider: ?[]const u8 = null,
+};
+
 pub const secret_service_available = switch (builtin.os.tag) {
     .linux => true,
     .macos => @hasDecl(@import("dbus"), "stream_client"),
@@ -157,6 +164,7 @@ pub const Diagnostic = union(enum) {
     token_file_not_valid: ZonFailure,
     token_file_readable_by_others: ReadableByOthers,
     empty_default: []const u8,
+    invalid_proxy: []const u8,
     unknown_provider_kind: []const u8,
     empty_provider_name,
     two_credential_spellings: []const u8,
@@ -222,7 +230,7 @@ pub const Diagnostic = union(enum) {
             .read_failed => |failure| gpa.free(failure.path),
             .token_file_readable_by_others => |failure| gpa.free(failure.path),
             .unknown_credential_store => |named| gpa.free(named.spelled),
-            .not_a_struct_literal, .empty_provider_name, .empty_default, .credential_store_not_here => {},
+            .not_a_struct_literal, .empty_provider_name, .empty_default, .invalid_proxy, .credential_store_not_here => {},
         }
         self.* = undefined;
     }
@@ -247,6 +255,10 @@ pub const Diagnostic = union(enum) {
             ),
             .empty_default => |field| try writer.print(
                 "{s}: .defaults.{s} holds nothing. Leave the field out instead.",
+                .{ file_name, field },
+            ),
+            .invalid_proxy => |field| try writer.print(
+                "{s}: .proxy.{s} must be a socks5:// or socks5h:// endpoint",
                 .{ file_name, field },
             ),
             .unknown_provider_kind => |kind| try writer.print(
@@ -333,7 +345,7 @@ pub const Config = struct {
     gpa: std.mem.Allocator,
     /// Backs `providers`'s slices.
     providers_arena: std.heap.ArenaAllocator,
-    /// Backs `defaults`'s slices.
+    /// Backs the defaults, audit sink, and proxy URLs.
     defaults_arena: std.heap.ArenaAllocator,
     providers: []const FileInstance,
     credential_store: CredentialStore,
@@ -344,6 +356,8 @@ pub const Config = struct {
     /// Where every session ships its log. `--export-url` names another.
     /// Backed by `defaults_arena`.
     audit_sink: ?[]const u8 = null,
+    /// Effective proxy endpoints, with omitted route overrides inherited from main.
+    proxy: Proxy = .{},
 
     pub fn deinit(self: *Config) void {
         self.gpa.free(self.instances);
@@ -395,6 +409,13 @@ pub fn parse(gpa: std.mem.Allocator, source: [:0]const u8, diag: ?*?Diagnostic) 
     else
         null;
 
+    var proxy_parsed = try parseBlock(Proxy, gpa, source, "proxy", diag);
+    defer if (proxy_parsed) |*p| p.arena.deinit();
+    const proxy = if (proxy_parsed) |p|
+        try resolveProxy(defaults_arena.allocator(), p.value, diag)
+    else
+        Proxy{};
+
     const instances = try gpa.alloc(Instance, providers.len);
     errdefer gpa.free(instances);
 
@@ -425,7 +446,74 @@ pub fn parse(gpa: std.mem.Allocator, source: [:0]const u8, diag: ?*?Diagnostic) 
         .default_provider = defaults.provider,
         .default_model = defaults.model,
         .audit_sink = audit_sink,
+        .proxy = proxy,
     };
+}
+
+fn resolveProxy(allocator: std.mem.Allocator, configured: Proxy, diag: ?*?Diagnostic) ParseError!Proxy {
+    var proxy: Proxy = .{};
+    inline for (@typeInfo(Proxy).@"struct".field_names) |field| {
+        if (@field(configured, field)) |url| {
+            if (!validProxyUrl(url)) {
+                _ = note(diag, .{ .invalid_proxy = field });
+                return error.InvalidConfig;
+            }
+            @field(proxy, field) = try allocator.dupe(u8, url);
+        }
+    }
+    proxy.internal = proxy.internal orelse proxy.main;
+    proxy.provider = proxy.provider orelse proxy.main;
+    return proxy;
+}
+
+fn validProxyUrl(url: []const u8) bool {
+    for (url) |byte| {
+        if (byte <= ' ' or byte == 0x7f) return false;
+    }
+    const uri = std.Uri.parse(url) catch return false;
+    const host = uri.host orelse return false;
+    return !host.isEmpty() and (uri.port orelse 1080) != 0 and
+        uri.path.isEmpty() and uri.query == null and uri.fragment == null and
+        (std.ascii.eqlIgnoreCase(uri.scheme, "socks5") or std.ascii.eqlIgnoreCase(uri.scheme, "socks5h"));
+}
+
+test "proxy routes inherit main unless individually configured" {
+    var config = try parse(std.testing.allocator,
+        \\.{ .proxy = .{
+        \\    .main = "socks5h://127.0.0.1:1080",
+        \\    .internal = "socks5://[::1]:1081",
+        \\} }
+    , null);
+    defer config.deinit();
+
+    try std.testing.expectEqualStrings("socks5h://127.0.0.1:1080", config.proxy.main.?);
+    try std.testing.expectEqualStrings("socks5://[::1]:1081", config.proxy.internal.?);
+    try std.testing.expectEqualStrings(config.proxy.main.?, config.proxy.provider.?);
+}
+
+test "a proxy override can be configured without a default" {
+    var config = try parse(std.testing.allocator,
+        \\.{ .proxy = .{ .provider = "socks5h://proxy.example" } }
+    , null);
+    defer config.deinit();
+
+    try std.testing.expectEqual(@as(?[]const u8, null), config.proxy.main);
+    try std.testing.expectEqual(@as(?[]const u8, null), config.proxy.internal);
+    try std.testing.expectEqualStrings("socks5h://proxy.example", config.proxy.provider.?);
+}
+
+test "an invalid proxy is diagnosed by field without exposing its URL" {
+    const gpa = std.testing.allocator;
+    var diagnostic: ?Diagnostic = null;
+    defer if (diagnostic) |*one| one.deinit(gpa);
+    try std.testing.expectError(error.InvalidConfig, parse(gpa,
+        \\.{ .proxy = .{ .provider = "http://user:private@proxy.example:3128" } }
+    , &diagnostic));
+    try std.testing.expectEqualStrings("provider", diagnostic.?.invalid_proxy);
+
+    try std.testing.expectError(error.InvalidConfig, parse(gpa,
+        \\.{ .proxy = .{ .interal = "socks5h://localhost:1080" } }
+    , null));
 }
 
 pub fn credentialStore(gpa: std.mem.Allocator, io: std.Io, config_dir: []const u8) CredentialStore {

@@ -1168,6 +1168,12 @@ pub fn start(
 
     const nix_caps = try resolveNixCaps(arena, io, project_root, config_dir, org_bundle);
     const dev_shell_name = options.dev_shell orelse nix_caps.dev_shell;
+    const nix_env = if (config.proxy.internal) |url| scoped: {
+        const scoped = try arena.create(std.process.Environ.Map);
+        scoped.* = try env.clone(arena);
+        try chock_nix.inputs.setProxy(scoped, url);
+        break :scoped scoped;
+    } else env;
 
     const flake_inputs = try fetchFlakeInputs(
         arena,
@@ -1178,6 +1184,7 @@ pub fn start(
         spawnChain(options),
         options.agent_kind,
         model,
+        config.proxy.internal,
     );
 
     var image = try loadImage(gpa, arena, io, env, project_root);
@@ -1186,7 +1193,7 @@ pub fn start(
     var dev_shell = if (image != null)
         null
     else
-        try loadDevShell(gpa, io, env, project_root, dev_shell_dir, dev_shell_name, staging_dir);
+        try loadDevShell(gpa, io, env, project_root, dev_shell_dir, dev_shell_name, staging_dir, config.proxy.internal);
     errdefer if (dev_shell) |*shell| shell.deinit();
 
     const tool_env = if (image) |*one|
@@ -1444,7 +1451,7 @@ pub fn start(
     const named_packages = try buildNamedPackages(
         arena,
         io,
-        env,
+        nix_env,
         options.packages,
         nix_caps,
         dev_shell_dir,
@@ -1597,6 +1604,8 @@ pub fn start(
         .backing = backing,
         .storage = storage,
         .base_url = instance.base_url,
+        .provider_proxy = config.proxy.provider,
+        .internal_proxy = config.proxy.internal,
         .adapter = adapter,
         .credential = credential,
         .budget = budget,
