@@ -2,7 +2,7 @@
     .name = .chock,
     .version = "0.1.0-unstable",
     .fingerprint = 0x311929c57e1c1728,
-    .minimum_zig_version = "0.17.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .vulcan = .{
             .url = "git+https://git.lilithsemi.com/LilithSemi/vulcan#cc9388ee36e133e205d2934a589292fb5f4d2c81",
@@ -17,8 +17,12 @@
             .hash = "udev-0.1.0-ZWb7H_NaBwBz8odIGbKN2hpRa-3HdrIsuNaml7VzsRTs",
         },
         .fix = .{
-            .url = "git+https://git.lilithsemi.com/LilithSemi/fix?ref=integration#bc720a509f3244929e6e5a4d55e921e33574660f",
-            .hash = "fix-0.3.0-2pqVLDsfcAB_TUw4NoTb-lO1hcrM_lKPs7W1mtl82EGR",
+            .url = "git+https://github.com/psyclyx/fix#9fac57a59dc4529fc6d95e6e88c6e440cbf58762",
+            .hash = "fix-0.3.0-2pqVLL7adgBd4RibBWppSU6G2Wc_cvIx6Pa1X-APv9Rn",
+        },
+        .nix_zig = .{
+            .url = "git+https://git.lilithsemi.com/LilithSemi/nix.zig#95512da0dee8ecad5d5b387c8cd9fb3418770a4e",
+            .hash = "nix-0.1.0-hx1fiRLWAwCFbUPXbOz2yk-E0lrzuX3UaZ9mO-LdUOf7",
         },
         .dbus = .{
             .url = "git+https://git.lilithsemi.com/LilithSemi/dbus.zig#93d41bf8ff07dc8895a85f7a0ddec31996092fce",
@@ -33,8 +37,8 @@
             .hash = "palisade-0.1.0-kI7k7_1CCQABacAs6NwXl11D31bspmnFyBPfk4Fbwyyq",
         },
         .ziggit = .{
-            .url = "git+https://git.lilithsemi.com/LilithSemi/ziggit#a5f16f5c84f17410acc4a6d9666eda5d08d01835",
-            .hash = "ziggit-0.1.0-KYLpgYGpHQCi4AIZLwVk9n_H9O5Ux90Ad-3Ba0nTi2CD",
+            .url = "git+https://git.lilithsemi.com/LilithSemi/ziggit#2e1c7a65459c5a625fc7e095213f82d6a45b4a92",
+            .hash = "ziggit-0.1.0-KYLpgVzhHQBMfKD-xjpZM1qgnIGFRNgNqwpF3KiM2Zkz",
         },
         .pcsc = .{
             .url = "git+https://git.lilithsemi.com/LilithSemi/pcsc.zig#9fa2f723e7747db81b4b238da23d85be37bcb88b",

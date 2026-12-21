@@ -9,6 +9,7 @@
 //! under each.
 
 const std = @import("std");
+const chock_zon = @import("chock-zon");
 
 const limits = @import("limits.zig");
 const table = @import("table.zig");
@@ -385,21 +386,19 @@ pub fn parseFrom(
     source_name: []const u8,
     diag: ?*?Diagnostic,
 ) ParseError!Block {
-    var ast = std.zig.Ast.parse(gpa, source, .{ .mode = .zon }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-    };
-    defer ast.deinit(gpa);
+    var doc = try chock_zon.Document.init(gpa, source, .{ .parse_str_lits = true });
+    defer doc.deinit(gpa);
 
-    var zoir = try std.zig.ZonGen.generate(gpa, ast, .{ .parse_str_lits = true });
-    defer zoir.deinit(gpa);
-
-    if (zoir.hasCompileErrors()) {
+    if (doc.zoir.hasCompileErrors()) {
         _ = note(diag, source_name, .not_a_struct_literal);
         return error.InvalidStyle;
     }
 
-    const node = try findBlock(zoir, source_name, diag) orelse return .{};
-    return readBlock(gpa, zoir, node, source_name, diag);
+    const node = (doc.find("style") catch {
+        _ = note(diag, source_name, .not_a_struct_literal);
+        return error.InvalidStyle;
+    }) orelse return .{};
+    return readBlock(gpa, doc.zoir, node, source_name, diag);
 }
 
 pub fn load(
@@ -427,29 +426,6 @@ pub fn load(
     defer gpa.free(source);
 
     return parseFrom(gpa, source, path, diag);
-}
-
-fn findBlock(
-    zoir: std.zig.Zoir,
-    source_name: []const u8,
-    diag: ?*?Diagnostic,
-) ParseError!?std.zig.Zoir.Node.Index {
-    const root: std.zig.Zoir.Node.Index = .root;
-    switch (root.get(&zoir)) {
-        .struct_literal => |fields| {
-            for (fields.names, 0..) |name, at| {
-                if (std.mem.eql(u8, name.get(&zoir), "style")) {
-                    return fields.vals.at(@intCast(at));
-                }
-            }
-            return null;
-        },
-        .empty_literal => return null,
-        else => {
-            _ = note(diag, source_name, .not_a_struct_literal);
-            return error.InvalidStyle;
-        },
-    }
 }
 
 fn readBlock(

@@ -165,7 +165,7 @@ pub fn cloneRepository(
     try repo.layout.common_dir.writeFile(io, .{ .sub_path = "config", .data = updated });
 }
 
-test "a cloned repository is one real git accepts" {
+test "cloning checks out the default branch and records its upstream" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -178,33 +178,29 @@ test "a cloned repository is one real git accepts" {
     const source = try std.fs.path.join(arena, &.{ root, "source" });
     const clone = try std.fs.path.join(arena, &.{ root, "clone" });
     const worktree = try std.fs.path.join(arena, &.{ root, "worktree" });
+    const git = @import("chock-workspace").git;
 
     try std.Io.Dir.cwd().createDirPath(io, source);
-    _ = try testGit(arena, io, source, &.{ "init", "--quiet", "--initial-branch=trunk" });
+    try git.initTestRepo(gpa, source, "trunk");
     try tmp.dir.writeFile(io, .{ .sub_path = "source/hello.txt", .data = "hello from the source\n" });
-    _ = try testGit(arena, io, source, &.{ "add", "hello.txt" });
-    _ = try testGit(arena, io, source, &.{ "-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "--quiet", "-m", "first" });
+    const source_tip = try git.commitTestFiles(arena, source, "first");
 
     try cloneRepository(gpa, io, source, clone, null, null);
 
-    try std.testing.expectEqualStrings("", try testGit(arena, io, clone, &.{ "status", "--porcelain" }));
-    try std.testing.expectEqualStrings("trunk\n", try testGit(arena, io, clone, &.{ "rev-parse", "--abbrev-ref", "HEAD" }));
-    try std.testing.expectEqualStrings("origin/trunk\n", try testGit(arena, io, clone, &.{ "rev-parse", "--abbrev-ref", "@{upstream}" }));
-    try std.testing.expectEqualStrings("hello from the source\n", try tmp.dir.readFileAlloc(io, "clone/hello.txt", arena, .limited(1024)));
-    _ = try testGit(arena, io, clone, &.{ "fsck", "--strict" });
-    _ = try testGit(arena, io, clone, &.{ "worktree", "add", "--detach", worktree });
-}
-
-pub fn testGit(arena: std.mem.Allocator, io: std.Io, cwd: []const u8, args: []const []const u8) ![]const u8 {
-    const argv = try std.mem.concat(arena, []const u8, &.{ &.{ "git", "-C", cwd }, args });
-    const result = try std.process.run(arena, io, .{ .argv = argv });
-    // The fixture's own git must succeed, and what it wrote is the reason when
-    // it does not, so the assertion carries it.
-    if (result.term != .exited or result.term.exited != 0) {
-        try std.testing.expectEqualStrings("", try std.mem.concat(arena, u8, &.{ result.stdout, result.stderr }));
-        return error.GitFailed;
-    }
-    return result.stdout;
+    var env = try git.testEnviron(arena, root);
+    defer env.deinit();
+    const changes = (try git.changes(arena, io, &env, clone, null)).?;
+    try testing.expectEqual(@as(usize, 0), changes.len);
+    try testing.expectEqualStrings(source_tip, (try git.headCommit(arena, io, &env, clone, null, null)).?);
+    try testing.expectEqualStrings(source_tip, (try git.resolveRef(arena, io, &env, clone, "refs/remotes/origin/trunk", null)).?);
+    try testing.expectEqualStrings("ref: refs/heads/trunk\n", try tmp.dir.readFileAlloc(io, "clone/.git/HEAD", arena, .limited(1024)));
+    var config = ziggit.Config.init(gpa);
+    defer config.deinit();
+    try config.addFile(io, .local, tmp.dir, "clone/.git/config", null);
+    try testing.expectEqualStrings("origin", config.getString("branch.trunk.remote").?);
+    try testing.expectEqualStrings("refs/heads/trunk", config.getString("branch.trunk.merge").?);
+    try testing.expectEqualStrings("hello from the source\n", try tmp.dir.readFileAlloc(io, "clone/hello.txt", arena, .limited(1024)));
+    try git.addWorktree(arena, io, &env, clone, "worktree", worktree, "HEAD", null);
 }
 
 pub fn handleAuthProjectCreate(daemon: *Daemon, arena: std.mem.Allocator, writer: *std.Io.Writer, one: control.Request.AuthProjectCreate) void {

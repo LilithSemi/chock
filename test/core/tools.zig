@@ -129,26 +129,11 @@ pub const GitProject = struct {
         var env = try testEnviron(allocator, tmp_path);
         errdefer env.deinit();
 
-        var init_output = try git.run(allocator, std.testing.io, &env, root_path, &.{"init"}, null);
-        defer init_output.deinit(allocator);
-        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, init_output.term);
-
-        var config_email = try git.run(allocator, std.testing.io, &env, root_path, &.{ "config", "user.email", "test@example.com" }, null);
-        defer config_email.deinit(allocator);
-        var config_name = try git.run(allocator, std.testing.io, &env, root_path, &.{ "config", "user.name", "Test" }, null);
-        defer config_name.deinit(allocator);
-
-        var tracked_buffer: [std.fs.max_path_bytes]u8 = undefined;
-        const tracked_path = try std.fmt.bufPrintSentinel(&tracked_buffer, "{s}/tracked.txt", .{root_path}, 0);
-        try writeFile(std.testing.io, tracked_path, "hello\n");
-
-        var add_output = try git.run(allocator, std.testing.io, &env, root_path, &.{ "add", "tracked.txt" }, null);
-        defer add_output.deinit(allocator);
-        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, add_output.term);
-
-        var commit_output = try git.run(allocator, std.testing.io, &env, root_path, &.{ "commit", "-m", "first commit" }, null);
-        defer commit_output.deinit(allocator);
-        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, commit_output.term);
+        try git.initTestRepo(allocator, root_path, "master");
+        var dir = try std.Io.Dir.cwd().openDir(std.testing.io, root_path, .{});
+        defer dir.close(std.testing.io);
+        try dir.writeFile(std.testing.io, .{ .sub_path = "tracked.txt", .data = "hello\n" });
+        allocator.free(try git.commitTestFiles(allocator, root_path, "first commit"));
 
         return .{
             .allocator = allocator,
@@ -164,6 +149,35 @@ pub const GitProject = struct {
         self.env.deinit();
     }
 };
+
+/// A ready-to-use workspace for tests that need no setup before it opens.
+pub fn WorkspaceFixture(comptime Project: type) type {
+    return struct {
+        tmp: std.testing.TmpDir,
+        project: Project,
+        workspace: Workspace,
+
+        const Self = @This();
+
+        pub fn init(allocator: std.mem.Allocator) !Self {
+            var tmp = std.testing.tmpDir(.{});
+            errdefer tmp.cleanup();
+            var project = try Project.init(allocator, tmp);
+            errdefer project.deinit();
+            errdefer if (Project == PlainProject) allowScratchCleanup(allocator, project.scratch_path);
+            const workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
+            return .{ .tmp = tmp, .project = project, .workspace = workspace };
+        }
+
+        pub fn deinit(self: *Self) void {
+            const allocator = self.project.allocator;
+            self.workspace.close(allocator, std.testing.io, &self.project.env, null) catch unreachable;
+            if (Project == PlainProject) allowScratchCleanup(allocator, self.project.scratch_path);
+            self.project.deinit();
+            self.tmp.cleanup();
+        }
+    };
+}
 
 fn serializeMounts(allocator: std.mem.Allocator, mounts: []const palisade.linux.namespace.Mount) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
@@ -510,14 +524,9 @@ test "a routed tool call can read the trust store it was given" {
     // A Nix build sandbox holds no `/etc/ssl`, so it has no bundle to place.
     if (!hostHasTrustStore()) return error.SkipZigTest;
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     var root_tmp = std.testing.tmpDir(.{});
     defer root_tmp.cleanup();
@@ -531,7 +540,7 @@ test "a routed tool call can read the trust store it was given" {
 
     var outcome = try runToolCallWith(
         allocator,
-        &workspace,
+        workspace,
         root_tmp,
         "run_command",
         arguments,
@@ -557,7 +566,7 @@ test "a routed tool call can read the trust store it was given" {
 
         var conventional_outcome = try runToolCallWith(
             allocator,
-            &workspace,
+            workspace,
             conventional_root_tmp,
             "run_command",
             conventional_arguments,
@@ -608,14 +617,9 @@ pub fn argvJson(allocator: std.mem.Allocator, words: []const []const u8) ![]u8 {
 test "a program built in the workspace runs by its path, and one outside the project does not" {
     // The shebang names the host's own `cat`, already inside the sandbox from the store.
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     const printer = (try findOnHostPath(allocator, "cat")) orelse return error.SkipZigTest;
     defer allocator.free(printer);
@@ -638,7 +642,7 @@ test "a program built in the workspace runs by its path, and one outside the pro
         var root_tmp = std.testing.tmpDir(.{});
         defer root_tmp.cleanup();
 
-        var outcome = try runToolCall(allocator, &workspace, root_tmp, "run_command", arguments);
+        var outcome = try runToolCall(allocator, workspace, root_tmp, "run_command", arguments);
         defer outcome.deinit(allocator);
 
         try std.testing.expectEqual(@as(?u8, null), outcome.fault);
@@ -662,7 +666,7 @@ test "a program built in the workspace runs by its path, and one outside the pro
         var root_tmp = std.testing.tmpDir(.{});
         defer root_tmp.cleanup();
 
-        var outcome = try runToolCall(allocator, &workspace, root_tmp, "run_command", arguments);
+        var outcome = try runToolCall(allocator, workspace, root_tmp, "run_command", arguments);
         defer outcome.deinit(allocator);
 
         try std.testing.expectEqual(@as(?u8, null), outcome.fault);
@@ -678,7 +682,7 @@ test "a program built in the workspace runs by its path, and one outside the pro
         var root_tmp = std.testing.tmpDir(.{});
         defer root_tmp.cleanup();
 
-        var outcome = try runToolCall(allocator, &workspace, root_tmp, "run_command", arguments);
+        var outcome = try runToolCall(allocator, workspace, root_tmp, "run_command", arguments);
         defer outcome.deinit(allocator);
 
         try std.testing.expectEqual(@as(?u8, null), outcome.fault);
@@ -697,30 +701,6 @@ pub fn rootEntryCount(root: []const u8) ?usize {
     var walker = dir.iterate();
     while (walker.next(std.testing.io) catch return null) |_| count += 1;
     return count;
-}
-
-pub fn countRealObjects(allocator: std.mem.Allocator, env: *const std.process.Environ.Map, root_path: []const u8) !usize {
-    var output = try git.run(allocator, std.testing.io, env, root_path, &.{ "count-objects", "-v" }, null);
-    defer output.deinit(allocator);
-    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, output.term);
-
-    var total: usize = 0;
-    var lines = std.mem.splitScalar(u8, output.stdout, '\n');
-    while (lines.next()) |line| {
-        inline for (.{ "count: ", "in-pack: " }) |prefix| {
-            if (std.mem.startsWith(u8, line, prefix)) {
-                total += try std.fmt.parseInt(usize, line[prefix.len..], 10);
-            }
-        }
-    }
-    return total;
-}
-
-pub fn captureRefs(allocator: std.mem.Allocator, env: *const std.process.Environ.Map, root_path: []const u8) ![]u8 {
-    var output = try git.run(allocator, std.testing.io, env, root_path, &.{"show-ref"}, null);
-    defer output.deinit(allocator);
-    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, output.term);
-    return allocator.dupe(u8, output.stdout);
 }
 
 const chock_core = @import("chock-core");
@@ -758,14 +738,9 @@ pub fn readThroughSandbox(
 test "a match inside a binary file never puts the bytes of that file in the result" {
     // `grep -I` skips a file it reads as binary, so the model is never handed raw bytes.
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     const ov = workspace.kind.overlay;
     const blob_path = try std.fs.path.join(allocator, &.{ ov.project, "object.bin" });
@@ -780,7 +755,7 @@ test "a match inside a binary file never puts the bytes of that file in the resu
 
     var root_tmp = std.testing.tmpDir(.{});
     defer root_tmp.cleanup();
-    var outcome = try runToolCall(allocator, &workspace, root_tmp, "grep", "{\"pattern\":\"needle\"}");
+    var outcome = try runToolCall(allocator, workspace, root_tmp, "grep", "{\"pattern\":\"needle\"}");
     defer outcome.deinit(allocator);
 
     try std.testing.expectEqual(@as(?u8, null), outcome.fault);
@@ -804,14 +779,9 @@ pub fn hashFromRead(output: []const u8) ![]const u8 {
 
 test "an edit anchored on a file that has since changed is refused, and writes nothing" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     const ov = workspace.kind.overlay;
     const source_path = try std.fs.path.join(allocator, &.{ ov.project, "parser.zig" });
@@ -820,7 +790,7 @@ test "an edit anchored on a file that has since changed is refused, and writes n
 
     var read_tmp = std.testing.tmpDir(.{});
     defer read_tmp.cleanup();
-    var read = try runToolCall(allocator, &workspace, read_tmp, "read_file", "{\"path\":\"parser.zig\"}");
+    var read = try runToolCall(allocator, workspace, read_tmp, "read_file", "{\"path\":\"parser.zig\"}");
     defer read.deinit(allocator);
     const hash = try allocator.dupe(u8, try hashFromRead(read.output));
     defer allocator.free(hash);
@@ -838,12 +808,12 @@ test "an edit anchored on a file that has since changed is refused, and writes n
     );
     defer allocator.free(arguments);
 
-    var edited = try runToolCall(allocator, &workspace, edit_tmp, "edit_file", arguments);
+    var edited = try runToolCall(allocator, workspace, edit_tmp, "edit_file", arguments);
     defer edited.deinit(allocator);
 
     try std.testing.expectEqual(@as(?u8, null), edited.fault);
 
-    const after = try readThroughSandbox(allocator, &workspace, "parser.zig");
+    const after = try readThroughSandbox(allocator, workspace, "parser.zig");
     defer allocator.free(after);
     try std.testing.expectEqualStrings(changed, after);
 
@@ -855,7 +825,7 @@ test "an edit anchored on a file that has since changed is refused, and writes n
     defer loose_tmp.cleanup();
     var loose = try runToolCall(
         allocator,
-        &workspace,
+        workspace,
         loose_tmp,
         "edit_file",
         "{\"path\":\"parser.zig\",\"old_string\":\"const limit = 4;\",\"new_string\":\"const limit = 8;\"}",
@@ -866,14 +836,9 @@ test "an edit anchored on a file that has since changed is refused, and writes n
 
 test "a read that was cut short carries no hash, so an edit cannot be anchored to half a file" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     const ov = workspace.kind.overlay;
     const big_path = try std.fs.path.join(allocator, &.{ ov.project, "big.txt" });
@@ -892,7 +857,7 @@ test "a read that was cut short carries no hash, so an edit cannot be anchored t
 
     var root_tmp = std.testing.tmpDir(.{});
     defer root_tmp.cleanup();
-    var read = try runToolCall(allocator, &workspace, root_tmp, "read_file", "{\"path\":\"big.txt\"}");
+    var read = try runToolCall(allocator, workspace, root_tmp, "read_file", "{\"path\":\"big.txt\"}");
     defer read.deinit(allocator);
 
     try std.testing.expect(read.truncated);
@@ -1314,14 +1279,9 @@ test "a real command that fills the capped area is stopped, and the message says
 test "a writing tool call is refused when the workspace filesystem is under its floor" {
     // The floor is `maxInt`, so every real machine is under it regardless of its disk.
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     const work_path = workspace.workPath();
 
@@ -1329,7 +1289,7 @@ test "a writing tool call is refused when the workspace filesystem is under its 
     defer refused_root.cleanup();
     var refused = try runToolCallWith(
         allocator,
-        &workspace,
+        workspace,
         refused_root,
         "run_command",
         "{\"argv\":[\"echo\",\"ran anyway\"]}",
@@ -1345,7 +1305,7 @@ test "a writing tool call is refused when the workspace filesystem is under its 
     defer write_root.cleanup();
     var write_refused = try runToolCallWith(
         allocator,
-        &workspace,
+        workspace,
         write_root,
         "write_file",
         "{\"path\":\"made.txt\",\"content\":\"x\"}",
@@ -1359,7 +1319,7 @@ test "a writing tool call is refused when the workspace filesystem is under its 
     defer read_root.cleanup();
     var read_ok = try runToolCallWith(
         allocator,
-        &workspace,
+        workspace,
         read_root,
         "list_directory",
         "{\"path\":\".\"}",
@@ -1373,7 +1333,7 @@ test "a writing tool call is refused when the workspace filesystem is under its 
     defer allowed_root.cleanup();
     var allowed = try runToolCallWith(
         allocator,
-        &workspace,
+        workspace,
         allowed_root,
         "run_command",
         "{\"argv\":[\"echo\",\"ran anyway\"]}",
@@ -1388,7 +1348,7 @@ test "a writing tool call is refused when the workspace filesystem is under its 
     defer unset_root.cleanup();
     var unset = try runToolCallWith(
         allocator,
-        &workspace,
+        workspace,
         unset_root,
         "run_command",
         "{\"argv\":[\"echo\",\"ran anyway\"]}",

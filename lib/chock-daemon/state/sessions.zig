@@ -134,17 +134,15 @@ pub fn unregisterSession(
     try connection.begin(.read_committed);
     errdefer connection.rollback() catch {};
 
-    const check_types = [_]quarry.TypeId{ self.text_type, self.text_type };
-    const check = try connection.prepare(
-        "SELECT id FROM daemon_sessions WHERE id = $1 AND owner_identity_id = $2",
-        &check_types,
-        null,
-    );
     const check_params = [_]quarry.Param{
         textParam(self.text_type, session_id),
         textParam(self.text_type, owner_identity_id),
     };
-    var check_cursor = try connection.execute(check, &check_params, null);
+    var check_cursor = try sql.execute(
+        connection,
+        "SELECT id FROM daemon_sessions WHERE id = $1 AND owner_identity_id = $2",
+        &check_params,
+    );
     const found = (try check_cursor.next()) != null;
     try check_cursor.finish();
     if (!found) {
@@ -163,12 +161,7 @@ pub fn unregisterSession(
         var child_cursor = try connection.execute(child, &child_params, null);
         try child_cursor.finish();
     }
-    const delete = try connection.prepare(
-        "DELETE FROM daemon_sessions WHERE id = $1 AND owner_identity_id = $2",
-        &check_types,
-        null,
-    );
-    var delete_cursor = try connection.execute(delete, &check_params, null);
+    var delete_cursor = try sql.execute(connection, "DELETE FROM daemon_sessions WHERE id = $1 AND owner_identity_id = $2", &check_params);
     try delete_cursor.finish();
     const removed = (delete_cursor.rowsAffected() orelse return error.UnexpectedResult) == 1;
     try connection.commit();
@@ -185,17 +178,15 @@ pub fn sessionBelongsToProject(
     const project_id = try projects.projectIdForRoot(self, project_root) orelse return false;
     const connection = try self.pool.acquire();
     defer self.pool.release(connection);
-    const types = [_]quarry.TypeId{ self.text_type, self.text_type };
-    const statement = try connection.prepare(
-        "SELECT id FROM daemon_sessions WHERE id = $1 AND project_id = $2",
-        &types,
-        null,
-    );
     const params = [_]quarry.Param{
         textParam(self.text_type, session_id),
         textParam(self.text_type, &project_id),
     };
-    var cursor = try connection.execute(statement, &params, null);
+    var cursor = try sql.execute(
+        connection,
+        "SELECT id FROM daemon_sessions WHERE id = $1 AND project_id = $2",
+        &params,
+    );
     const found = (try cursor.next()) != null;
     try cursor.finish();
     return found;
@@ -210,14 +201,12 @@ pub fn sessionPlacement(
     if (session_id.len == 0 or session_id.len > 128) return null;
     const connection = try self.pool.acquire();
     defer self.pool.release(connection);
-    const types = [_]quarry.TypeId{self.text_type};
-    const statement = try connection.prepare(
-        "SELECT placement FROM daemon_sessions WHERE id = $1",
-        &types,
-        null,
-    );
     const params = [_]quarry.Param{textParam(self.text_type, session_id)};
-    var cursor = try connection.execute(statement, &params, null);
+    var cursor = try sql.execute(
+        connection,
+        "SELECT placement FROM daemon_sessions WHERE id = $1",
+        &params,
+    );
     const row = (try cursor.next()) orelse {
         try cursor.finish();
         return null;
@@ -248,17 +237,15 @@ pub fn isClientSessionOwner(
     if (!validWorkerSessionId(session_id) or !isUuid(identity_id)) return false;
     const connection = try self.pool.acquire();
     defer self.pool.release(connection);
-    const types = [_]quarry.TypeId{ self.text_type, self.text_type };
-    const statement = try connection.prepare(
-        "SELECT id FROM daemon_sessions WHERE id = $1 AND owner_identity_id = $2 AND placement IN ('client', 'client_busy')",
-        &types,
-        null,
-    );
     const params = [_]quarry.Param{
         textParam(self.text_type, session_id),
         textParam(self.text_type, identity_id),
     };
-    var cursor = try connection.execute(statement, &params, null);
+    var cursor = try sql.execute(
+        connection,
+        "SELECT id FROM daemon_sessions WHERE id = $1 AND owner_identity_id = $2 AND placement IN ('client', 'client_busy')",
+        &params,
+    );
     const found = (try cursor.next()) != null;
     try cursor.finish();
     return found;
@@ -317,25 +304,18 @@ pub fn finishClientTurnAndFenceHost(
     defer self.pool.release(connection);
     try connection.begin(.read_committed);
     errdefer connection.rollback() catch {};
-    const types = [_]quarry.TypeId{self.text_type};
-    const finish_statement = try connection.prepare(
-        "UPDATE daemon_sessions SET placement = 'client' WHERE id = $1 AND placement = 'client_busy'",
-        &types,
-        null,
-    );
     const params = [_]quarry.Param{textParam(self.text_type, session_id)};
-    var finish_cursor = try connection.execute(finish_statement, &params, null);
+    var finish_cursor = try sql.execute(
+        connection,
+        "UPDATE daemon_sessions SET placement = 'client' WHERE id = $1 AND placement = 'client_busy'",
+        &params,
+    );
     try finish_cursor.finish();
     if ((finish_cursor.rowsAffected() orelse return error.UnexpectedResult) != 1) {
         try connection.commit();
         return false;
     }
-    const fence_statement = try connection.prepare(
-        "UPDATE session_hosts SET lease_generation = lease_generation + 1 WHERE session_id = $1 AND placement = 'client'",
-        &types,
-        null,
-    );
-    var fence_cursor = try connection.execute(fence_statement, &params, null);
+    var fence_cursor = try sql.execute(connection, "UPDATE session_hosts SET lease_generation = lease_generation + 1 WHERE session_id = $1 AND placement = 'client'", &params);
     try fence_cursor.finish();
     if ((fence_cursor.rowsAffected() orelse return error.UnexpectedResult) != 1)
         return error.UnexpectedResult;
@@ -352,14 +332,12 @@ pub fn clientTurnActive(
 ) (quarry.Error || error{UnexpectedResult})!bool {
     const connection = try self.pool.acquire();
     defer self.pool.release(connection);
-    const types = [_]quarry.TypeId{self.text_type};
-    const statement = try connection.prepare(
-        "SELECT id FROM daemon_sessions WHERE id = $1 AND placement = 'client_busy'",
-        &types,
-        null,
-    );
     const params = [_]quarry.Param{textParam(self.text_type, session_id)};
-    var cursor = try connection.execute(statement, &params, null);
+    var cursor = try sql.execute(
+        connection,
+        "SELECT id FROM daemon_sessions WHERE id = $1 AND placement = 'client_busy'",
+        &params,
+    );
     const active = (try cursor.next()) != null;
     try cursor.finish();
     return active;
@@ -374,14 +352,12 @@ pub fn projectRootForSession(
 ) (quarry.Error || error{UnexpectedResult})!?[]const u8 {
     const connection = try self.pool.acquire();
     defer self.pool.release(connection);
-    const types = [_]quarry.TypeId{self.text_type};
-    const statement = try connection.prepare(
-        "SELECT p.execution_root FROM daemon_sessions ds JOIN daemon_projects p ON p.id = ds.project_id WHERE ds.id = $1",
-        &types,
-        null,
-    );
     const params = [_]quarry.Param{textParam(self.text_type, session_id)};
-    var cursor = try connection.execute(statement, &params, null);
+    var cursor = try sql.execute(
+        connection,
+        "SELECT p.execution_root FROM daemon_sessions ds JOIN daemon_projects p ON p.id = ds.project_id WHERE ds.id = $1",
+        &params,
+    );
     const row = (try cursor.next()) orelse {
         try cursor.finish();
         return null;
@@ -416,17 +392,15 @@ pub fn claimSessionHost(
     try connection.begin(.read_committed);
     errdefer connection.rollback() catch {};
 
-    const pair_types = [_]quarry.TypeId{ self.text_type, self.text_type };
-    const owner_statement = try connection.prepare(
-        "SELECT role FROM session_members WHERE session_id = $1 AND identity_id = $2",
-        &pair_types,
-        null,
-    );
     const pair_params = [_]quarry.Param{
         textParam(self.text_type, session_id),
         textParam(self.text_type, actor_identity_id),
     };
-    var owner_cursor = try connection.execute(owner_statement, &pair_params, null);
+    var owner_cursor = try sql.execute(
+        connection,
+        "SELECT role FROM session_members WHERE session_id = $1 AND identity_id = $2",
+        &pair_params,
+    );
     const owner_row = (try owner_cursor.next()) orelse {
         try owner_cursor.finish();
         return error.NotSessionOwner;
@@ -514,15 +488,6 @@ pub fn claimSessionHost(
     const expires_text = std.fmt.bufPrint(&expires_buffer, "{d}", .{expires_ms}) catch unreachable;
     const generation_text = std.fmt.bufPrint(&generation_buffer, "{d}", .{generation}) catch unreachable;
     const now_text = std.fmt.bufPrint(&now_buffer, "{d}", .{now_ms}) catch unreachable;
-    const upsert_types = [_]quarry.TypeId{ self.text_type, self.text_type, self.text_type, self.int_type, self.int_type, self.int_type };
-    const upsert = try connection.prepare(
-        "INSERT INTO session_hosts (session_id, placement, host_id, lease_generation, lease_expires_ms) " ++
-            "VALUES ($1, $2, $3, $4, $5) ON CONFLICT (session_id) DO UPDATE SET " ++
-            "placement = $2, host_id = $3, lease_generation = $4, lease_expires_ms = $5 " ++
-            "WHERE session_hosts.host_id = $3 OR session_hosts.lease_expires_ms <= $6",
-        &upsert_types,
-        null,
-    );
     const upsert_params = [_]quarry.Param{
         textParam(self.text_type, session_id),
         textParam(self.text_type, @tagName(placement)),
@@ -531,7 +496,14 @@ pub fn claimSessionHost(
         .{ .type_id = self.int_type, .format = .text, .bytes = expires_text },
         .{ .type_id = self.int_type, .format = .text, .bytes = now_text },
     };
-    var upsert_cursor = try connection.execute(upsert, &upsert_params, null);
+    var upsert_cursor = try sql.execute(
+        connection,
+        "INSERT INTO session_hosts (session_id, placement, host_id, lease_generation, lease_expires_ms) " ++
+            "VALUES ($1, $2, $3, $4, $5) ON CONFLICT (session_id) DO UPDATE SET " ++
+            "placement = $2, host_id = $3, lease_generation = $4, lease_expires_ms = $5 " ++
+            "WHERE session_hosts.host_id = $3 OR session_hosts.lease_expires_ms <= $6",
+        &upsert_params,
+    );
     try upsert_cursor.finish();
     if ((upsert_cursor.rowsAffected() orelse return error.UnexpectedResult) != 1)
         return error.SessionLeaseHeld;
@@ -556,14 +528,6 @@ pub fn releaseSessionHost(
     const generation_text = std.fmt.bufPrint(&generation_buffer, "{d}", .{generation}) catch unreachable;
     const connection = try self.pool.acquire();
     defer self.pool.release(connection);
-    const types = [_]quarry.TypeId{ self.int_type, self.text_type, self.text_type, self.int_type, self.text_type };
-    const statement = try connection.prepare(
-        "UPDATE session_hosts SET lease_expires_ms = $1 WHERE session_id = $2 AND host_id = $3 " ++
-            "AND lease_generation = $4 AND lease_expires_ms > $1 AND EXISTS (" ++
-            "SELECT 1 FROM session_members WHERE session_id = $2 AND identity_id = $5 AND role = 'owner')",
-        &types,
-        null,
-    );
     const params = [_]quarry.Param{
         .{ .type_id = self.int_type, .format = .text, .bytes = now_text },
         textParam(self.text_type, session_id),
@@ -571,7 +535,13 @@ pub fn releaseSessionHost(
         .{ .type_id = self.int_type, .format = .text, .bytes = generation_text },
         textParam(self.text_type, actor_identity_id),
     };
-    var cursor = try connection.execute(statement, &params, null);
+    var cursor = try sql.execute(
+        connection,
+        "UPDATE session_hosts SET lease_expires_ms = $1 WHERE session_id = $2 AND host_id = $3 " ++
+            "AND lease_generation = $4 AND lease_expires_ms > $1 AND EXISTS (" ++
+            "SELECT 1 FROM session_members WHERE session_id = $2 AND identity_id = $5 AND role = 'owner')",
+        &params,
+    );
     try cursor.finish();
     return (cursor.rowsAffected() orelse return error.UnexpectedResult) == 1;
 }
@@ -596,17 +566,6 @@ pub fn sessionHostMatches(
     const now_text = std.fmt.bufPrint(&now_buffer, "{d}", .{now_ms}) catch unreachable;
     const connection = try self.pool.acquire();
     defer self.pool.release(connection);
-    const types = [_]quarry.TypeId{ self.text_type, self.text_type, self.text_type, self.text_type, self.int_type, self.int_type };
-    const statement = try connection.prepare(
-        "SELECT sh.session_id FROM session_hosts sh " ++
-            "JOIN daemon_sessions ds ON ds.id = sh.session_id " ++
-            "JOIN session_members sm ON sm.session_id = sh.session_id " ++
-            "WHERE sh.session_id = $1 AND sm.identity_id = $2 AND sm.role = 'owner' " ++
-            "AND sh.placement = $3 AND (ds.placement = $3 OR (ds.placement = 'client_busy' AND $3 = 'client')) AND sh.host_id = $4 " ++
-            "AND sh.lease_generation = $5 AND sh.lease_expires_ms > $6",
-        &types,
-        null,
-    );
     const params = [_]quarry.Param{
         textParam(self.text_type, session_id),
         textParam(self.text_type, actor_identity_id),
@@ -615,7 +574,16 @@ pub fn sessionHostMatches(
         .{ .type_id = self.int_type, .format = .text, .bytes = generation_text },
         .{ .type_id = self.int_type, .format = .text, .bytes = now_text },
     };
-    var cursor = try connection.execute(statement, &params, null);
+    var cursor = try sql.execute(
+        connection,
+        "SELECT sh.session_id FROM session_hosts sh " ++
+            "JOIN daemon_sessions ds ON ds.id = sh.session_id " ++
+            "JOIN session_members sm ON sm.session_id = sh.session_id " ++
+            "WHERE sh.session_id = $1 AND sm.identity_id = $2 AND sm.role = 'owner' " ++
+            "AND sh.placement = $3 AND (ds.placement = $3 OR (ds.placement = 'client_busy' AND $3 = 'client')) AND sh.host_id = $4 " ++
+            "AND sh.lease_generation = $5 AND sh.lease_expires_ms > $6",
+        &params,
+    );
     const matched = (try cursor.next()) != null;
     try cursor.finish();
     return matched;
@@ -641,17 +609,15 @@ pub fn setSessionMember(
     try connection.begin(.read_committed);
     errdefer connection.rollback() catch {};
 
-    const owner_types = [_]quarry.TypeId{ self.text_type, self.text_type };
-    const owner_statement = try connection.prepare(
-        "SELECT role FROM session_members WHERE session_id = $1 AND identity_id = $2",
-        &owner_types,
-        null,
-    );
     const owner_params = [_]quarry.Param{
         textParam(self.text_type, session_id),
         textParam(self.text_type, actor_identity_id),
     };
-    var owner_cursor = try connection.execute(owner_statement, &owner_params, null);
+    var owner_cursor = try sql.execute(
+        connection,
+        "SELECT role FROM session_members WHERE session_id = $1 AND identity_id = $2",
+        &owner_params,
+    );
     const owner_row = (try owner_cursor.next()) orelse {
         try owner_cursor.finish();
         return error.NotSessionOwner;
@@ -664,31 +630,18 @@ pub fn setSessionMember(
     try owner_cursor.finish();
     if (!actor_is_owner) return error.NotSessionOwner;
 
-    const identity_types = [_]quarry.TypeId{self.text_type};
-    const identity_statement = try connection.prepare(
-        "SELECT id FROM identities WHERE id = $1",
-        &identity_types,
-        null,
-    );
     const identity_params = [_]quarry.Param{textParam(self.text_type, identity_id)};
-    var identity_cursor = try connection.execute(identity_statement, &identity_params, null);
+    var identity_cursor = try sql.execute(
+        connection,
+        "SELECT id FROM identities WHERE id = $1",
+        &identity_params,
+    );
     if ((try identity_cursor.next()) == null) {
         try identity_cursor.finish();
         return error.InvalidSession;
     }
     try identity_cursor.finish();
 
-    const member_types = [_]quarry.TypeId{
-        self.text_type, self.text_type, self.text_type, self.text_type, self.int_type,
-    };
-    const member_statement = try connection.prepare(
-        "INSERT INTO session_members (session_id, identity_id, role, added_by_identity_id, added_ms) " ++
-            "VALUES ($1, $2, $3, $4, $5) ON CONFLICT (session_id, identity_id) DO UPDATE SET " ++
-            "role = $3, added_by_identity_id = $4, added_ms = $5 " ++
-            "WHERE session_members.role <> 'owner'",
-        &member_types,
-        null,
-    );
     var added_buffer: [24]u8 = undefined;
     const added_text = std.fmt.bufPrint(&added_buffer, "{d}", .{added_ms}) catch unreachable;
     const member_params = [_]quarry.Param{
@@ -698,7 +651,14 @@ pub fn setSessionMember(
         textParam(self.text_type, actor_identity_id),
         .{ .type_id = self.int_type, .format = .text, .bytes = added_text },
     };
-    var member_cursor = try connection.execute(member_statement, &member_params, null);
+    var member_cursor = try sql.execute(
+        connection,
+        "INSERT INTO session_members (session_id, identity_id, role, added_by_identity_id, added_ms) " ++
+            "VALUES ($1, $2, $3, $4, $5) ON CONFLICT (session_id, identity_id) DO UPDATE SET " ++
+            "role = $3, added_by_identity_id = $4, added_ms = $5 " ++
+            "WHERE session_members.role <> 'owner'",
+        &member_params,
+    );
     try member_cursor.finish();
     const affected = member_cursor.rowsAffected() orelse return error.UnexpectedResult;
     if (affected != 1) return error.InvalidSession;
@@ -721,17 +681,15 @@ pub fn removeSessionMember(
     try connection.begin(.read_committed);
     errdefer connection.rollback() catch {};
 
-    const owner_types = [_]quarry.TypeId{ self.text_type, self.text_type };
-    const owner_statement = try connection.prepare(
-        "SELECT role FROM session_members WHERE session_id = $1 AND identity_id = $2",
-        &owner_types,
-        null,
-    );
     const owner_params = [_]quarry.Param{
         textParam(self.text_type, session_id),
         textParam(self.text_type, actor_identity_id),
     };
-    var owner_cursor = try connection.execute(owner_statement, &owner_params, null);
+    var owner_cursor = try sql.execute(
+        connection,
+        "SELECT role FROM session_members WHERE session_id = $1 AND identity_id = $2",
+        &owner_params,
+    );
     const owner_row = (try owner_cursor.next()) orelse {
         try owner_cursor.finish();
         return error.NotSessionOwner;
@@ -744,16 +702,11 @@ pub fn removeSessionMember(
     try owner_cursor.finish();
     if (!actor_is_owner) return error.NotSessionOwner;
 
-    const remove_statement = try connection.prepare(
-        "DELETE FROM session_members WHERE session_id = $1 AND identity_id = $2 AND role <> 'owner'",
-        &owner_types,
-        null,
-    );
     const remove_params = [_]quarry.Param{
         textParam(self.text_type, session_id),
         textParam(self.text_type, identity_id),
     };
-    var removed = try connection.execute(remove_statement, &remove_params, null);
+    var removed = try sql.execute(connection, "DELETE FROM session_members WHERE session_id = $1 AND identity_id = $2 AND role <> 'owner'", &remove_params);
     try removed.finish();
     try connection.commit();
 }
@@ -766,14 +719,12 @@ pub fn listSessionMembers(
     if (session_id.len == 0 or session_id.len > 128) return error.InvalidSession;
     const connection = try self.pool.acquire();
     defer self.pool.release(connection);
-    const types = [_]quarry.TypeId{self.text_type};
-    const statement = try connection.prepare(
-        "SELECT identity_id, role FROM session_members WHERE session_id = $1 ORDER BY added_ms, identity_id",
-        &types,
-        null,
-    );
     const params = [_]quarry.Param{textParam(self.text_type, session_id)};
-    var cursor = try connection.execute(statement, &params, null);
+    var cursor = try sql.execute(
+        connection,
+        "SELECT identity_id, role FROM session_members WHERE session_id = $1 ORDER BY added_ms, identity_id",
+        &params,
+    );
     defer cursor.finish() catch {};
     var members: std.ArrayList(SessionMember) = .empty;
     while (try cursor.next()) |row| {
@@ -799,17 +750,15 @@ pub fn listSessionPeople(
         return error.InvalidSession;
     const connection = try self.pool.acquire();
     defer self.pool.release(connection);
-    const owner_types = [_]quarry.TypeId{ self.text_type, self.text_type };
-    const owner_statement = try connection.prepare(
-        "SELECT role FROM session_members WHERE session_id = $1 AND identity_id = $2",
-        &owner_types,
-        null,
-    );
     const owner_params = [_]quarry.Param{
         textParam(self.text_type, session_id),
         textParam(self.text_type, actor_identity_id),
     };
-    var owner_cursor = try connection.execute(owner_statement, &owner_params, null);
+    var owner_cursor = try sql.execute(
+        connection,
+        "SELECT role FROM session_members WHERE session_id = $1 AND identity_id = $2",
+        &owner_params,
+    );
     const owner_row = (try owner_cursor.next()) orelse {
         try owner_cursor.finish();
         return error.NotSessionOwner;
@@ -822,16 +771,14 @@ pub fn listSessionPeople(
     try owner_cursor.finish();
     if (!is_owner) return error.NotSessionOwner;
 
-    const types = [_]quarry.TypeId{self.text_type};
-    const statement = try connection.prepare(
+    const params = [_]quarry.Param{textParam(self.text_type, session_id)};
+    var cursor = try sql.execute(
+        connection,
         "SELECT i.id, i.display_name, i.email, sm.role FROM identities i " ++
             "LEFT JOIN session_members sm ON sm.identity_id = i.id AND sm.session_id = $1 " ++
             "ORDER BY i.display_name, i.id",
-        &types,
-        null,
+        &params,
     );
-    const params = [_]quarry.Param{textParam(self.text_type, session_id)};
-    var cursor = try connection.execute(statement, &params, null);
     defer cursor.finish() catch {};
     var people: std.ArrayList(SessionPerson) = .empty;
     while (try cursor.next()) |row| {

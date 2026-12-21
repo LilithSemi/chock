@@ -12,7 +12,7 @@ Start with [running.md](running.md) for a session end to end.
   every call is gated, and `provide_tool` for a program the session has not
   got.
 - [using/nix.md](using/nix.md) - `nix_eval` and `nix_build`, what a build may
-  fetch while it runs, mirrors, and where your flake inputs come from.
+  fetch while it runs and where your flake inputs come from.
 - [using/approvals.md](using/approvals.md) - what a session asks a person, how
   the question reaches them, where an approved apply lands, and what happens
   when nobody is there.

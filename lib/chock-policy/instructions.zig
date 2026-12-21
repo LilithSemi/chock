@@ -3,6 +3,7 @@
 //! under another name says so here rather than copying them.
 
 const std = @import("std");
+const chock_zon = @import("chock-zon");
 const limits_mod = @import("limits.zig");
 
 pub const file_name = limits_mod.file_name;
@@ -154,56 +155,25 @@ pub fn parseFrom(
     source_name: []const u8,
     diag: ?*?Diagnostic,
 ) ParseError!Block {
-    var ast = std.zig.Ast.parse(gpa, source, .{ .mode = .zon }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-    };
-    defer ast.deinit(gpa);
+    var doc = try chock_zon.Document.init(gpa, source, .{ .parse_str_lits = true });
+    defer doc.deinit(gpa);
 
-    var zoir = try std.zig.ZonGen.generate(gpa, ast, .{ .parse_str_lits = true });
-    defer zoir.deinit(gpa);
-
-    if (zoir.hasCompileErrors()) {
+    if (doc.zoir.hasCompileErrors()) {
         var arena: std.heap.ArenaAllocator = .init(gpa);
         var arena_owned = true;
         defer if (arena_owned) arena.deinit();
-        var zon_diag: std.zon.parse.Diagnostics = undefined;
-        _ = std.zon.parse.fromZoir(Block, .{
-            .arena = arena.allocator(),
-            .ast = &ast,
-            .zoir = &zoir,
-            .diagnostics = &zon_diag,
-        }) catch {};
+        const zon_diag = doc.syntaxDiagnostics(Block, arena.allocator());
         if (note(diag, source_name, .{ .file_not_zon = .{ .arena = arena, .diag = zon_diag } })) {
             arena_owned = false;
         }
         return error.InvalidInstructions;
     }
 
-    const node = try findBlock(zoir, source_name, diag) orelse return .{};
-    return readFiles(gpa, zoir, node, source_name, diag);
-}
-
-fn findBlock(
-    zoir: std.zig.Zoir,
-    source_name: []const u8,
-    diag: ?*?Diagnostic,
-) ParseError!?std.zig.Zoir.Node.Index {
-    const root: std.zig.Zoir.Node.Index = .root;
-    switch (root.get(&zoir)) {
-        .struct_literal => |fields| {
-            for (fields.names, 0..) |name, index| {
-                if (std.mem.eql(u8, name.get(&zoir), block_name)) {
-                    return fields.vals.at(@intCast(index));
-                }
-            }
-            return null;
-        },
-        .empty_literal => return null,
-        else => {
-            _ = note(diag, source_name, .not_a_struct_literal);
-            return error.InvalidInstructions;
-        },
-    }
+    const node = (doc.find(block_name) catch {
+        _ = note(diag, source_name, .not_a_struct_literal);
+        return error.InvalidInstructions;
+    }) orelse return .{};
+    return readFiles(gpa, doc.zoir, node, source_name, diag);
 }
 
 fn readFiles(

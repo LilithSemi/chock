@@ -24,7 +24,6 @@ no `chock.zon` at all runs them without a prompt.
 | `skill.read.<layer>` | reading a skill of that layer | `allow` for yours, `ask` for the rest |
 | `nix.build.*` | one attribute, built on your machine | none, so `ask` |
 | `nix.net.*` | a host a Nix build reaches | none, so `ask` |
-| `nix.net.build.opaque` | a build that names no URL at all | `allow` |
 | `git.<subcommand>` | one git subcommand | `allow` where it changes only the workspace |
 | `lsp.*` | starting a language server | `allow` |
 | `style.parse` | parsing a file a write would leave behind, for the project's style rules | none, so `ask` |
@@ -75,10 +74,10 @@ most often one holding a `..`. It holds no shipped rule, so it asks.
 
 ## `net.connect.*`, `net.fetch.*` and `nix.net.*`
 
-Each of the three names one source: `net.connect` is the sandbox opening a
-socket, `net.fetch` is the `fetch_url` tool, and `nix.net` is a Nix build,
-which runs on your machine rather than in the sandbox. A host allowed for one
-is not allowed for the others.
+Each policy has its own scope. `net.connect` covers ordinary sandbox
+connections, `net.fetch` covers the `fetch_url` tool, and `nix.net` covers
+flake input fetches and brokered connections from Nix build workers. Each
+scope requires its own permission.
 
 None of the three holds a shipped default, so a project that says nothing
 about a host meets `ask` there and never `allow`. What an `ask` on
@@ -308,7 +307,7 @@ records.
 | `git.branch.delete` | delete a branch |
 | `net.fetch` | read one page over http or https |
 | `web.search` | put one query to the configured search engine |
-| `nix.build` | realise a package, outside the sandbox |
+| `nix.build` | allow the session to provision packages |
 | `file.write` | write a file on the host |
 | `workspace.apply` | carry the session's commit into your repository |
 | `model.select` | which provider instance and which model a session uses |
@@ -319,35 +318,13 @@ records.
 
 ### `git.*`
 
-The three `git` actions have a shim in front of them. It reads the argument
-vector of every `run_command` call whose first word is `git`, and it sorts each
-subcommand into one that only reads and one that changes state. The shim
-prevents a mistake, and it does not prevent an attack: the sandbox layers are
-the boundary. An agent that wants to avoid the shim has several ways and none
-of them is difficult, so nothing in Chock is built as though the shim were a
-control.
+Chock runs repository operations through ziggit. Use `git_commit` to record
+work in the session, or `request_action` for `git.commit`, `git.push`, and
+`git.branch.delete`. These actions take structured arguments and use the
+session's approval policy.
 
-Every subcommand the shim classifies is asked about while the loop runs,
-through the same arbiter an MCP tool call and a plugin tool call go through. A
-read only subcommand asks nobody and runs the real git, so `git status`,
-`git log` and `git diff` cost what they always did. A subcommand the shim does
-not know asks under its own name, such as `git.frobnicate`, and an option the
-shim cannot read stops it reading the subcommand at all, so that one asks as
-`git.unknown`.
-
-Chock ships `allow` for every git action name that changes only the session's
-own workspace, `git.commit` among them, so a project with no `chock.zon` gains
-no new prompt. It ships none for `git.push`, `git.clone`, `git.fetch`,
-`git.pull` or `git.unknown`, so each of those asks.
-
-An approved `git push`, `git clone`, `git fetch`, `git pull` or `git ls-remote`
-runs. The real git runs inside the sandbox, reaches the remote through the
-network router, and gets its credential over a socket for that one call. An
-`https` remote prompts a person for a password, an `ssh` remote arms the agent
-proxy, and both are closed again when the call ends. Chock reads only known
-option shapes; if it cannot identify the remote without guessing, it refuses
-the command and asks the agent to name the remote explicitly.
-[credentials.md](../operate/credentials.md) has the rest.
+`run_command` refuses Git executables. A policy answer for a structured Git
+action applies to the corresponding broker operation.
 
 ### `model.select` and `nix.build`
 

@@ -650,20 +650,8 @@ fn absoluteDirPath(buffer: []u8, dir: std.Io.Dir) ![:0]u8 {
     return buffer[0..len :0];
 }
 
-fn testEnviron(allocator: std.mem.Allocator, scratch_path: []const u8) !std.process.Environ.Map {
-    var env = try std.testing.environ.createMap(allocator);
-    errdefer env.deinit();
-    const ceiling = std.fs.path.dirname(scratch_path) orelse scratch_path;
-    try env.put("GIT_CEILING_DIRECTORIES", ceiling);
-    return env;
-}
-
-/// A program the system could not start answers differently from one that ran and failed.
 fn ranWell(term: std.process.Child.Term) bool {
-    return switch (term) {
-        .exited => |code| code == 0,
-        else => false,
-    };
+    return term == .exited and term.exited == 0;
 }
 
 fn makeDir(path: [:0]const u8) !void {
@@ -688,7 +676,7 @@ const TestProject = struct {
         const scratch_path = try std.fmt.bufPrintSentinel(&scratch_buffer, "{s}/scratch", .{tmp_path}, 0);
         try makeDir(scratch_path);
 
-        const env = try testEnviron(allocator, tmp_path);
+        const env = try git.testEnviron(allocator, tmp_path);
 
         return .{
             .allocator = allocator,
@@ -705,26 +693,11 @@ const TestProject = struct {
     }
 
     fn makeGitRepository(self: TestProject) !void {
-        var init_output = try git.run(self.allocator, std.testing.io, &self.env, self.root_path, &.{"init"}, null);
-        defer init_output.deinit(self.allocator);
-        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, init_output.term);
-
-        var config_email = try git.run(self.allocator, std.testing.io, &self.env, self.root_path, &.{ "config", "user.email", "test@example.com" }, null);
-        defer config_email.deinit(self.allocator);
-        var config_name = try git.run(self.allocator, std.testing.io, &self.env, self.root_path, &.{ "config", "user.name", "Test" }, null);
-        defer config_name.deinit(self.allocator);
-
-        var tracked_buffer: [std.fs.max_path_bytes]u8 = undefined;
-        const tracked_path = try std.fmt.bufPrintSentinel(&tracked_buffer, "{s}/tracked.txt", .{self.root_path}, 0);
-        var tracked_file = try std.Io.Dir.createFileAbsolute(std.testing.io, tracked_path, .{});
-        try tracked_file.writeStreamingAll(std.testing.io, "hello\n");
-        tracked_file.close(std.testing.io);
-
-        var add_output = try git.run(self.allocator, std.testing.io, &self.env, self.root_path, &.{ "add", "tracked.txt" }, null);
-        defer add_output.deinit(self.allocator);
-        var commit_output = try git.run(self.allocator, std.testing.io, &self.env, self.root_path, &.{ "commit", "-m", "first commit" }, null);
-        defer commit_output.deinit(self.allocator);
-        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, commit_output.term);
+        try git.initTestRepo(self.allocator, self.root_path, "master");
+        var dir = try std.Io.Dir.cwd().openDir(std.testing.io, self.root_path, .{});
+        defer dir.close(std.testing.io);
+        try dir.writeFile(std.testing.io, .{ .sub_path = "tracked.txt", .data = "hello\n" });
+        self.allocator.free(try git.commitTestFiles(self.allocator, self.root_path, "first commit"));
     }
 
     fn commitChockZon(self: TestProject) !void {
@@ -738,19 +711,13 @@ const TestProject = struct {
         try file.writeStreamingAll(std.testing.io, source);
         file.close(std.testing.io);
 
-        var add_output = try git.run(self.allocator, std.testing.io, &self.env, self.root_path, &.{ "add", "chock.zon" }, null);
-        defer add_output.deinit(self.allocator);
-        var commit_output = try git.run(self.allocator, std.testing.io, &self.env, self.root_path, &.{ "commit", "-m", "add chock.zon" }, null);
-        defer commit_output.deinit(self.allocator);
-        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, commit_output.term);
+        self.allocator.free(try git.commitTestFiles(self.allocator, self.root_path, "add chock.zon"));
     }
 };
 
 fn headOf(allocator: std.mem.Allocator, project: *const TestProject) ![]u8 {
-    var output = try git.run(allocator, std.testing.io, &project.env, project.root_path, &.{ "rev-parse", "HEAD" }, null);
-    defer output.deinit(allocator);
-    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, output.term);
-    return allocator.dupe(u8, std.mem.trimEnd(u8, output.stdout, "\n"));
+    return (try git.headCommit(allocator, std.testing.io, &project.env, project.root_path, null, null)) orelse
+        error.TestUnexpectedResult;
 }
 
 test "open picks the worktree kind for a project that is a git repository" {

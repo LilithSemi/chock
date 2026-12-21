@@ -2,6 +2,7 @@
 //! a project's own `chock.zon`.
 
 const std = @import("std");
+const chock_zon = @import("chock-zon");
 const limits_mod = @import("limits.zig");
 
 pub const block_name = "search";
@@ -302,56 +303,25 @@ pub fn parseFrom(
     source_name: []const u8,
     diag: ?*?Diagnostic,
 ) ParseError!Search {
-    var ast = std.zig.Ast.parse(gpa, source, .{ .mode = .zon }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-    };
-    defer ast.deinit(gpa);
+    var doc = try chock_zon.Document.init(gpa, source, .{ .parse_str_lits = true });
+    defer doc.deinit(gpa);
 
-    var zoir = try std.zig.ZonGen.generate(gpa, ast, .{ .parse_str_lits = true });
-    defer zoir.deinit(gpa);
-
-    if (zoir.hasCompileErrors()) {
+    if (doc.zoir.hasCompileErrors()) {
         var arena: std.heap.ArenaAllocator = .init(gpa);
         var arena_owned = true;
         defer if (arena_owned) arena.deinit();
-        var zon_diag: std.zon.parse.Diagnostics = undefined;
-        _ = std.zon.parse.fromZoir(Search, .{
-            .arena = arena.allocator(),
-            .ast = &ast,
-            .zoir = &zoir,
-            .diagnostics = &zon_diag,
-        }) catch {};
+        const zon_diag = doc.syntaxDiagnostics(Search, arena.allocator());
         if (note(diag, source_name, .{ .file_not_zon = .{ .arena = arena, .diag = zon_diag } })) {
             arena_owned = false;
         }
         return error.InvalidSearch;
     }
 
-    const node = try findSearchNode(zoir, source_name, diag) orelse return .{};
-    return parseFields(gpa, zoir, node, source_name, diag);
-}
-
-fn findSearchNode(
-    zoir: std.zig.Zoir,
-    source_name: []const u8,
-    diag: ?*?Diagnostic,
-) ParseError!?std.zig.Zoir.Node.Index {
-    const root: std.zig.Zoir.Node.Index = .root;
-    switch (root.get(&zoir)) {
-        .struct_literal => |fields| {
-            for (fields.names, 0..) |name, index| {
-                if (std.mem.eql(u8, name.get(&zoir), block_name)) {
-                    return fields.vals.at(@intCast(index));
-                }
-            }
-            return null;
-        },
-        .empty_literal => return null,
-        else => {
-            _ = note(diag, source_name, .not_a_struct_literal);
-            return error.InvalidSearch;
-        },
-    }
+    const node = (doc.find(block_name) catch {
+        _ = note(diag, source_name, .not_a_struct_literal);
+        return error.InvalidSearch;
+    }) orelse return .{};
+    return parseFields(gpa, doc.zoir, node, source_name, diag);
 }
 
 const forbidden_secret_fields = [_][]const u8{ "key", "token", "api_key", "secret" };

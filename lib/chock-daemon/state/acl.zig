@@ -169,18 +169,16 @@ pub fn listAclRules(
         return error.NotAclManager;
     const connection = try self.pool.acquire();
     defer self.pool.release(connection);
-    const types = [_]quarry.TypeId{ self.text_type, self.text_type };
-    const statement = try connection.prepare(
-        "SELECT id, principal_kind, principal_id, capability, effect FROM acl_rules " ++
-            "WHERE resource_kind = $1 AND resource_id = $2 ORDER BY principal_kind, principal_id, capability",
-        &types,
-        null,
-    );
     const params = [_]quarry.Param{
         textParam(self.text_type, resource_kind),
         textParam(self.text_type, resource_id),
     };
-    var cursor = try connection.execute(statement, &params, null);
+    var cursor = try sql.execute(
+        connection,
+        "SELECT id, principal_kind, principal_id, capability, effect FROM acl_rules " ++
+            "WHERE resource_kind = $1 AND resource_id = $2 ORDER BY principal_kind, principal_id, capability",
+        &params,
+    );
     defer cursor.finish() catch {};
     var rows: std.ArrayList(AclRecord) = .empty;
     while (try cursor.next()) |row| {
@@ -287,14 +285,12 @@ pub fn removeAclRule(
     if (!isUuid(rule_id)) return error.InvalidAclRule;
     const connection = try self.pool.acquire();
     defer self.pool.release(connection);
-    const types = [_]quarry.TypeId{self.text_type};
-    const statement = try connection.prepare(
-        "SELECT resource_kind, resource_id, capability FROM acl_rules WHERE id = $1",
-        &types,
-        null,
-    );
     const params = [_]quarry.Param{textParam(self.text_type, rule_id)};
-    var cursor = try connection.execute(statement, &params, null);
+    var cursor = try sql.execute(
+        connection,
+        "SELECT resource_kind, resource_id, capability FROM acl_rules WHERE id = $1",
+        &params,
+    );
     const row = (try cursor.next()) orelse {
         try cursor.finish();
         return false;
@@ -325,8 +321,7 @@ pub fn removeAclRule(
     };
     try cursor.finish();
     if (!try self.authorize(actor_identity_id, copied_kind, copied_resource, manage)) return error.NotAclManager;
-    const deletion = try connection.prepare("DELETE FROM acl_rules WHERE id = $1", &types, null);
-    var deleted = try connection.execute(deletion, &params, null);
+    var deleted = try sql.execute(connection, "DELETE FROM acl_rules WHERE id = $1", &params);
     try deleted.finish();
     return (deleted.rowsAffected() orelse return error.UnexpectedResult) == 1;
 }

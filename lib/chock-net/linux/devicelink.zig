@@ -1,6 +1,7 @@
 //! The channel a device passthrough uses to cross the sandbox boundary: a
 //! fixed size message carrying two paths, over a SOCK_SEQPACKET pair.
 const std = @import("std");
+const packet = @import("packet.zig");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 
@@ -70,27 +71,13 @@ pub const Outcome = enum {
 pub fn serveOne(fd: i32, seam: DeviceSeam) Outcome {
     // SOCK_SEQPACKET keeps message boundaries, so a shorter Drop lands whole in a buffer sized for the larger Place.
     var buffer: [@sizeOf(Place)]u8 align(@alignOf(Place)) = undefined;
-    var iov = [1]std.posix.iovec{.{ .base = &buffer, .len = buffer.len }};
-    var message = linux.msghdr{
-        .name = null,
-        .namelen = 0,
-        .iov = &iov,
-        .iovlen = 1,
-        .control = null,
-        .controllen = 0,
-        .flags = 0,
+    const received = switch (packet.receive(fd, &buffer, false)) {
+        .packet => |message| message,
+        .nothing => return .nothing,
+        .peer_gone => return .peer_gone,
     };
-
-    const rc = linux.recvmsg(fd, &message, 0);
-    switch (linux.errno(rc)) {
-        .SUCCESS => {},
-        .AGAIN, .INTR => return .nothing,
-        else => return .peer_gone,
-    }
-    // Zero is the end of the stream: the far end closed.
-    if (rc == 0) return .peer_gone;
-
-    const truncated = (message.flags & linux.MSG.TRUNC) != 0;
+    const rc = received.len;
+    const truncated = (received.flags & linux.MSG.TRUNC) != 0;
 
     if (rc == @sizeOf(Place) and !truncated) {
         const place: *const Place = @ptrCast(@alignCast(&buffer));
@@ -150,12 +137,7 @@ pub fn sendDrop(fd: i32, path: []const u8) SendError!void {
 }
 
 /// Both ends are close-on-exec. The driver clears the child's end last, right before the helper runs, so a sandbox that fails to come up never hands out a channel.
-pub fn makePair() error{SocketFailed}![2]i32 {
-    var fds: [2]i32 = undefined;
-    const rc = linux.socketpair(linux.AF.UNIX, linux.SOCK.SEQPACKET | linux.SOCK.CLOEXEC, 0, &fds);
-    if (linux.errno(rc) != .SUCCESS) return error.SocketFailed;
-    return fds;
-}
+pub const makePair = packet.makePair;
 
 const testing = std.testing;
 

@@ -24,14 +24,9 @@ const testing = std.testing;
 
 test "read_image carries a real image out of the workspace" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     const ov = workspace.kind.overlay;
     const shot_path = try std.fs.path.join(allocator, &.{ ov.project, "shot.png" });
@@ -41,7 +36,7 @@ test "read_image carries a real image out of the workspace" {
     var root_tmp = std.testing.tmpDir(.{});
     defer root_tmp.cleanup();
 
-    var outcome = try runToolCall(allocator, &workspace, root_tmp, "read_image", "{\"path\":\"shot.png\"}");
+    var outcome = try runToolCall(allocator, workspace, root_tmp, "read_image", "{\"path\":\"shot.png\"}");
     defer outcome.deinit(allocator);
 
     try std.testing.expectEqual(@as(?u8, null), outcome.fault);
@@ -65,14 +60,10 @@ test "read_image carries a real image out of the workspace" {
 
 test "read_image cannot read a path outside the workspace" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const project = &fixture.project;
+    const workspace = &fixture.workspace;
 
     const outside_path = try std.fs.path.join(allocator, &.{ project.scratch_path, "secret.png" });
     defer allocator.free(outside_path);
@@ -84,7 +75,7 @@ test "read_image cannot read a path outside the workspace" {
     const arguments = try std.fmt.allocPrint(allocator, "{{\"path\":\"{s}\"}}", .{outside_path});
     defer allocator.free(arguments);
 
-    var outcome = try runToolCall(allocator, &workspace, root_tmp, "read_image", arguments);
+    var outcome = try runToolCall(allocator, workspace, root_tmp, "read_image", arguments);
     defer outcome.deinit(allocator);
 
     try std.testing.expectEqual(@as(?u8, null), outcome.fault);
@@ -93,7 +84,7 @@ test "read_image cannot read a path outside the workspace" {
     try std.testing.expectEqualStrings("", outcome.image_data);
     try std.testing.expectEqualStrings("", outcome.media_type);
 
-    var climbed = try runToolCall(allocator, &workspace, root_tmp, "read_image", "{\"path\":\"../secret.png\"}");
+    var climbed = try runToolCall(allocator, workspace, root_tmp, "read_image", "{\"path\":\"../secret.png\"}");
     defer climbed.deinit(allocator);
     try std.testing.expectEqual(@as(?u8, null), climbed.fault);
     try std.testing.expect(climbed.is_error);
@@ -102,14 +93,9 @@ test "read_image cannot read a path outside the workspace" {
 
 test "read_image refuses a file that is not an image, whatever the file is called" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     const ov = workspace.kind.overlay;
     const fake_path = try std.fs.path.join(allocator, &.{ ov.project, "screenshot.png" });
@@ -126,14 +112,14 @@ test "read_image refuses a file that is not an image, whatever the file is calle
     var root_tmp = std.testing.tmpDir(.{});
     defer root_tmp.cleanup();
 
-    var text_outcome = try runToolCall(allocator, &workspace, root_tmp, "read_image", "{\"path\":\"screenshot.png\"}");
+    var text_outcome = try runToolCall(allocator, workspace, root_tmp, "read_image", "{\"path\":\"screenshot.png\"}");
     defer text_outcome.deinit(allocator);
     try std.testing.expectEqual(@as(?u8, null), text_outcome.fault);
     try std.testing.expect(text_outcome.is_error);
     try std.testing.expect(std.mem.indexOf(u8, text_outcome.output, "is not an image") != null);
     try std.testing.expectEqualStrings("", text_outcome.image_data);
 
-    var bmp_outcome = try runToolCall(allocator, &workspace, root_tmp, "read_image", "{\"path\":\"chart.jpeg\"}");
+    var bmp_outcome = try runToolCall(allocator, workspace, root_tmp, "read_image", "{\"path\":\"chart.jpeg\"}");
     defer bmp_outcome.deinit(allocator);
     try std.testing.expectEqual(@as(?u8, null), bmp_outcome.fault);
     try std.testing.expect(bmp_outcome.is_error);
@@ -144,14 +130,9 @@ test "read_image refuses a file that is not an image, whatever the file is calle
 
 test "read_image refuses a picture larger than the bound, and names the bound" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     const size = chock_core.tools.max_image_bytes + 1;
     const big = try allocator.alloc(u8, size);
@@ -167,7 +148,7 @@ test "read_image refuses a picture larger than the bound, and names the bound" {
     var root_tmp = std.testing.tmpDir(.{});
     defer root_tmp.cleanup();
 
-    var outcome = try runToolCall(allocator, &workspace, root_tmp, "read_image", "{\"path\":\"huge.png\"}");
+    var outcome = try runToolCall(allocator, workspace, root_tmp, "read_image", "{\"path\":\"huge.png\"}");
     defer outcome.deinit(allocator);
 
     try std.testing.expectEqual(@as(?u8, null), outcome.fault);
@@ -185,7 +166,7 @@ test "read_image refuses a picture larger than the bound, and names the bound" {
     defer allocator.free(at_bound_path);
     try writeFile(std.testing.io, at_bound_path, big[0 .. size - 1]);
 
-    var fits = try runToolCall(allocator, &workspace, root_tmp, "read_image", "{\"path\":\"just-fits.png\"}");
+    var fits = try runToolCall(allocator, workspace, root_tmp, "read_image", "{\"path\":\"just-fits.png\"}");
     defer fits.deinit(allocator);
     try std.testing.expectEqual(@as(?u8, null), fits.fault);
     try std.testing.expect(!fits.is_error);
@@ -194,14 +175,9 @@ test "read_image refuses a picture larger than the bound, and names the bound" {
 
 test "read_file reads a file in the workspace" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     const ov = workspace.kind.overlay;
     const hello_path = try std.fs.path.join(allocator, &.{ ov.project, "hello.txt" });
@@ -211,7 +187,7 @@ test "read_file reads a file in the workspace" {
     var root_tmp = std.testing.tmpDir(.{});
     defer root_tmp.cleanup();
 
-    var outcome = try runToolCall(allocator, &workspace, root_tmp, "read_file", "{\"path\":\"hello.txt\"}");
+    var outcome = try runToolCall(allocator, workspace, root_tmp, "read_file", "{\"path\":\"hello.txt\"}");
     defer outcome.deinit(allocator);
 
     try std.testing.expectEqual(@as(?u8, null), outcome.fault);
@@ -225,14 +201,9 @@ test "read_file cannot read a path outside the workspace" {
     const home = std.process.Environ.getPosix(std.testing.environ, "HOME") orelse return error.SkipZigTest;
     _ = std.Io.Dir.cwd().statFile(std.testing.io, home, .{}) catch return error.SkipZigTest;
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     var root_tmp = std.testing.tmpDir(.{});
     defer root_tmp.cleanup();
@@ -240,7 +211,7 @@ test "read_file cannot read a path outside the workspace" {
     const arguments = try std.fmt.allocPrint(allocator, "{{\"path\":\"{s}\"}}", .{home});
     defer allocator.free(arguments);
 
-    var outcome = try runToolCall(allocator, &workspace, root_tmp, "read_file", arguments);
+    var outcome = try runToolCall(allocator, workspace, root_tmp, "read_file", arguments);
     defer outcome.deinit(allocator);
 
     try std.testing.expectEqual(@as(?u8, null), outcome.fault);
@@ -283,19 +254,14 @@ test "read_file refuses an absolute path" {
 
     _ = std.Io.Dir.cwd().statFile(std.testing.io, "/etc/passwd", .{}) catch return error.SkipZigTest;
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     var root_tmp = std.testing.tmpDir(.{});
     defer root_tmp.cleanup();
 
-    var outcome = try runToolCall(allocator, &workspace, root_tmp, "read_file", "{\"path\":\"/etc/passwd\"}");
+    var outcome = try runToolCall(allocator, workspace, root_tmp, "read_file", "{\"path\":\"/etc/passwd\"}");
     defer outcome.deinit(allocator);
 
     try std.testing.expectEqual(@as(?u8, null), outcome.fault);
@@ -308,14 +274,9 @@ test "read_file refuses a symbolic link that points outside the workspace" {
 
     _ = std.Io.Dir.cwd().statFile(std.testing.io, "/etc/passwd", .{}) catch return error.SkipZigTest;
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     const ov = workspace.kind.overlay;
     const link_path = try std.fs.path.join(allocator, &.{ ov.project, "escape-link" });
@@ -325,7 +286,7 @@ test "read_file refuses a symbolic link that points outside the workspace" {
     var root_tmp = std.testing.tmpDir(.{});
     defer root_tmp.cleanup();
 
-    var outcome = try runToolCall(allocator, &workspace, root_tmp, "read_file", "{\"path\":\"escape-link\"}");
+    var outcome = try runToolCall(allocator, workspace, root_tmp, "read_file", "{\"path\":\"escape-link\"}");
     defer outcome.deinit(allocator);
 
     try std.testing.expectEqual(@as(?u8, null), outcome.fault);
@@ -335,14 +296,9 @@ test "read_file refuses a symbolic link that points outside the workspace" {
 
 test "read_file refuses a path that is a directory" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     const ov = workspace.kind.overlay;
     const subdir_path = try std.fs.path.join(allocator, &.{ ov.project, "subdir" });
@@ -352,7 +308,7 @@ test "read_file refuses a path that is a directory" {
     var root_tmp = std.testing.tmpDir(.{});
     defer root_tmp.cleanup();
 
-    var outcome = try runToolCall(allocator, &workspace, root_tmp, "read_file", "{\"path\":\"subdir\"}");
+    var outcome = try runToolCall(allocator, workspace, root_tmp, "read_file", "{\"path\":\"subdir\"}");
     defer outcome.deinit(allocator);
 
     try std.testing.expectEqual(@as(?u8, null), outcome.fault);
@@ -362,14 +318,9 @@ test "read_file refuses a path that is a directory" {
 
 test "read_file on a binary file gives a description, and the session never sees the bytes" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     const ov = workspace.kind.overlay;
     const blob_path = try std.fs.path.join(allocator, &.{ ov.project, "object.bin" });
@@ -381,7 +332,7 @@ test "read_file on a binary file gives a description, and the session never sees
     var root_tmp = std.testing.tmpDir(.{});
     defer root_tmp.cleanup();
 
-    var outcome = try runToolCall(allocator, &workspace, root_tmp, "read_file", "{\"path\":\"object.bin\"}");
+    var outcome = try runToolCall(allocator, workspace, root_tmp, "read_file", "{\"path\":\"object.bin\"}");
     defer outcome.deinit(allocator);
 
     try std.testing.expectEqual(@as(?u8, null), outcome.fault);
@@ -393,20 +344,15 @@ test "read_file on a binary file gives a description, and the session never sees
 
 test "write_file creates a file the workspace can read back" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     var write_tmp = std.testing.tmpDir(.{});
     defer write_tmp.cleanup();
     var written = try runToolCall(
         allocator,
-        &workspace,
+        workspace,
         write_tmp,
         "write_file",
         "{\"path\":\"hello.txt\",\"content\":\"written by the agent\\n\"}",
@@ -419,7 +365,7 @@ test "write_file creates a file the workspace can read back" {
 
     var read_tmp = std.testing.tmpDir(.{});
     defer read_tmp.cleanup();
-    var read_back = try runToolCall(allocator, &workspace, read_tmp, "read_file", "{\"path\":\"hello.txt\"}");
+    var read_back = try runToolCall(allocator, workspace, read_tmp, "read_file", "{\"path\":\"hello.txt\"}");
     defer read_back.deinit(allocator);
 
     try std.testing.expect(!read_back.is_error);
@@ -428,19 +374,16 @@ test "write_file creates a file the workspace can read back" {
 
 test "a file the agent writes is in the worktree and not in the user's own project" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try GitProject.init(allocator, tmp);
-    defer project.deinit();
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(GitProject).init(allocator);
+    defer fixture.deinit();
+    const project = &fixture.project;
+    const workspace = &fixture.workspace;
 
     var root_tmp = std.testing.tmpDir(.{});
     defer root_tmp.cleanup();
     var written = try runToolCall(
         allocator,
-        &workspace,
+        workspace,
         root_tmp,
         "write_file",
         "{\"path\":\"agent-wrote-this.txt\",\"content\":\"hello from the agent\\n\"}",
@@ -464,20 +407,15 @@ test "a file the agent writes is in the worktree and not in the user's own proje
 
 test "write_file makes the directories a new path needs" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     var root_tmp = std.testing.tmpDir(.{});
     defer root_tmp.cleanup();
     var written = try runToolCall(
         allocator,
-        &workspace,
+        workspace,
         root_tmp,
         "write_file",
         "{\"path\":\"src/deep/new.zig\",\"content\":\"const a = 1;\\n\"}",
@@ -489,7 +427,7 @@ test "write_file makes the directories a new path needs" {
 
     var read_tmp = std.testing.tmpDir(.{});
     defer read_tmp.cleanup();
-    var read_back = try runToolCall(allocator, &workspace, read_tmp, "read_file", "{\"path\":\"src/deep/new.zig\"}");
+    var read_back = try runToolCall(allocator, workspace, read_tmp, "read_file", "{\"path\":\"src/deep/new.zig\"}");
     defer read_back.deinit(allocator);
     try std.testing.expect(!read_back.is_error);
     try std.testing.expect(std.mem.indexOf(u8, read_back.output, "const a = 1;") != null);
@@ -609,14 +547,9 @@ test "write_file cannot write through a symbolic link that points outside the wo
 
 test "edit_file replaces one piece of text and leaves the rest of the file alone" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     const ov = workspace.kind.overlay;
     const source_path = try std.fs.path.join(allocator, &.{ ov.project, "parser.zig" });
@@ -627,7 +560,7 @@ test "edit_file replaces one piece of text and leaves the rest of the file alone
     defer root_tmp.cleanup();
     var outcome = try runToolCall(
         allocator,
-        &workspace,
+        workspace,
         root_tmp,
         "edit_file",
         "{\"path\":\"parser.zig\",\"old_string\":\"const limit = 4;\",\"new_string\":\"const limit = 8;\"}",
@@ -640,7 +573,7 @@ test "edit_file replaces one piece of text and leaves the rest of the file alone
 
     var read_tmp = std.testing.tmpDir(.{});
     defer read_tmp.cleanup();
-    var read_back = try runToolCall(allocator, &workspace, read_tmp, "read_file", "{\"path\":\"parser.zig\"}");
+    var read_back = try runToolCall(allocator, workspace, read_tmp, "read_file", "{\"path\":\"parser.zig\"}");
     defer read_back.deinit(allocator);
     try std.testing.expect(!read_back.is_error);
     try std.testing.expect(std.mem.indexOf(u8, read_back.output, "const limit = 8;") != null);
@@ -649,14 +582,9 @@ test "edit_file replaces one piece of text and leaves the rest of the file alone
 
 test "edit_file writes nothing when old_string is not unique, and says how many it found" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     const ov = workspace.kind.overlay;
     const source_path = try std.fs.path.join(allocator, &.{ ov.project, "twice.txt" });
@@ -667,7 +595,7 @@ test "edit_file writes nothing when old_string is not unique, and says how many 
     defer root_tmp.cleanup();
     var outcome = try runToolCall(
         allocator,
-        &workspace,
+        workspace,
         root_tmp,
         "edit_file",
         "{\"path\":\"twice.txt\",\"old_string\":\"same\",\"new_string\":\"other\"}",
@@ -679,21 +607,16 @@ test "edit_file writes nothing when old_string is not unique, and says how many 
     try std.testing.expect(std.mem.indexOf(u8, outcome.output, "appears 2 times") != null);
     try std.testing.expect(std.mem.indexOf(u8, outcome.output, "nothing was written") != null);
 
-    const after = try readThroughSandbox(allocator, &workspace, "twice.txt");
+    const after = try readThroughSandbox(allocator, workspace, "twice.txt");
     defer allocator.free(after);
     try std.testing.expectEqualStrings("same\nsame\n", after);
 }
 
 test "edit_file writes nothing when old_string is not in the file at all" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     const ov = workspace.kind.overlay;
     const source_path = try std.fs.path.join(allocator, &.{ ov.project, "plain.txt" });
@@ -704,7 +627,7 @@ test "edit_file writes nothing when old_string is not in the file at all" {
     defer root_tmp.cleanup();
     var outcome = try runToolCall(
         allocator,
-        &workspace,
+        workspace,
         root_tmp,
         "edit_file",
         "{\"path\":\"plain.txt\",\"old_string\":\"goodbye\",\"new_string\":\"hello\"}",
@@ -714,21 +637,16 @@ test "edit_file writes nothing when old_string is not in the file at all" {
     try std.testing.expect(outcome.is_error);
     try std.testing.expect(std.mem.indexOf(u8, outcome.output, "does not appear") != null);
 
-    const after = try readThroughSandbox(allocator, &workspace, "plain.txt");
+    const after = try readThroughSandbox(allocator, workspace, "plain.txt");
     defer allocator.free(after);
     try std.testing.expectEqualStrings("hello\n", after);
 }
 
 test "edit_file refuses a file that is not text rather than rewriting it as one" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     const ov = workspace.kind.overlay;
     const blob_path = try std.fs.path.join(allocator, &.{ ov.project, "object.bin" });
@@ -740,7 +658,7 @@ test "edit_file refuses a file that is not text rather than rewriting it as one"
     defer root_tmp.cleanup();
     var outcome = try runToolCall(
         allocator,
-        &workspace,
+        workspace,
         root_tmp,
         "edit_file",
         "{\"path\":\"object.bin\",\"old_string\":\"x\",\"new_string\":\"y\"}",
@@ -752,7 +670,7 @@ test "edit_file refuses a file that is not text rather than rewriting it as one"
 
     var check_tmp = std.testing.tmpDir(.{});
     defer check_tmp.cleanup();
-    var reread = try runToolCall(allocator, &workspace, check_tmp, "read_file", "{\"path\":\"object.bin\"}");
+    var reread = try runToolCall(allocator, workspace, check_tmp, "read_file", "{\"path\":\"object.bin\"}");
     defer reread.deinit(allocator);
     try std.testing.expect(std.mem.indexOf(u8, reread.output, "[chock: 10 bytes, file_hash ") != null);
 }
@@ -792,14 +710,9 @@ test "edit_file cannot edit a file outside the workspace" {
 
 test "list_directory names what is in a directory and marks the directories" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     const ov = workspace.kind.overlay;
     const file_path = try std.fs.path.join(allocator, &.{ ov.project, "build.zig" });
@@ -814,7 +727,7 @@ test "list_directory names what is in a directory and marks the directories" {
 
     var root_tmp = std.testing.tmpDir(.{});
     defer root_tmp.cleanup();
-    var outcome = try runToolCall(allocator, &workspace, root_tmp, "list_directory", "{}");
+    var outcome = try runToolCall(allocator, workspace, root_tmp, "list_directory", "{}");
     defer outcome.deinit(allocator);
 
     try std.testing.expectEqual(@as(?u8, null), outcome.fault);
@@ -827,14 +740,9 @@ test "list_directory names what is in a directory and marks the directories" {
 
 test "list_directory bounds its own answer and says how many entries it left out" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     const ov = workspace.kind.overlay;
     const bound = chock_core.tools.max_directory_entries;
@@ -849,7 +757,7 @@ test "list_directory bounds its own answer and says how many entries it left out
 
     var root_tmp = std.testing.tmpDir(.{});
     defer root_tmp.cleanup();
-    var outcome = try runToolCall(allocator, &workspace, root_tmp, "list_directory", "{}");
+    var outcome = try runToolCall(allocator, workspace, root_tmp, "list_directory", "{}");
     defer outcome.deinit(allocator);
 
     try std.testing.expectEqual(@as(?u8, null), outcome.fault);
@@ -870,13 +778,9 @@ test "list_directory bounds its own answer and says how many entries it left out
 
 test "glob finds files at any depth and skips the git directory" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try GitProject.init(allocator, tmp);
-    defer project.deinit();
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(GitProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     const wt = workspace.kind.worktree;
     const top = try std.fs.path.join(allocator, &.{ wt.path, "build.zig" });
@@ -894,7 +798,7 @@ test "glob finds files at any depth and skips the git directory" {
 
     var root_tmp = std.testing.tmpDir(.{});
     defer root_tmp.cleanup();
-    var outcome = try runToolCall(allocator, &workspace, root_tmp, "glob", "{\"pattern\":\"**/*.zig\"}");
+    var outcome = try runToolCall(allocator, workspace, root_tmp, "glob", "{\"pattern\":\"**/*.zig\"}");
     defer outcome.deinit(allocator);
 
     try std.testing.expectEqual(@as(?u8, null), outcome.fault);
@@ -905,7 +809,7 @@ test "glob finds files at any depth and skips the git directory" {
 
     var shallow_tmp = std.testing.tmpDir(.{});
     defer shallow_tmp.cleanup();
-    var shallow = try runToolCall(allocator, &workspace, shallow_tmp, "glob", "{\"pattern\":\"*.zig\"}");
+    var shallow = try runToolCall(allocator, workspace, shallow_tmp, "glob", "{\"pattern\":\"*.zig\"}");
     defer shallow.deinit(allocator);
     try std.testing.expect(std.mem.indexOf(u8, shallow.output, "build.zig") != null);
     try std.testing.expect(std.mem.indexOf(u8, shallow.output, "src/main.zig") == null);
@@ -913,18 +817,13 @@ test "glob finds files at any depth and skips the git directory" {
 
 test "glob that matches nothing says so rather than answering with a blank" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     var root_tmp = std.testing.tmpDir(.{});
     defer root_tmp.cleanup();
-    var outcome = try runToolCall(allocator, &workspace, root_tmp, "glob", "{\"pattern\":\"**/*.nothing\"}");
+    var outcome = try runToolCall(allocator, workspace, root_tmp, "glob", "{\"pattern\":\"**/*.nothing\"}");
     defer outcome.deinit(allocator);
 
     try std.testing.expectEqual(@as(?u8, null), outcome.fault);
@@ -934,14 +833,9 @@ test "glob that matches nothing says so rather than answering with a blank" {
 
 test "grep finds a line and names the file and the line number" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     const ov = workspace.kind.overlay;
     const source_path = try std.fs.path.join(allocator, &.{ ov.project, "parser.zig" });
@@ -950,7 +844,7 @@ test "grep finds a line and names the file and the line number" {
 
     var root_tmp = std.testing.tmpDir(.{});
     defer root_tmp.cleanup();
-    var outcome = try runToolCall(allocator, &workspace, root_tmp, "grep", "{\"pattern\":\"limit *= *[0-9]+\"}");
+    var outcome = try runToolCall(allocator, workspace, root_tmp, "grep", "{\"pattern\":\"limit *= *[0-9]+\"}");
     defer outcome.deinit(allocator);
 
     try std.testing.expectEqual(@as(?u8, null), outcome.fault);
@@ -961,14 +855,9 @@ test "grep finds a line and names the file and the line number" {
 
 test "grep that matches nothing is not a failed tool call" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     const ov = workspace.kind.overlay;
     const source_path = try std.fs.path.join(allocator, &.{ ov.project, "parser.zig" });
@@ -977,7 +866,7 @@ test "grep that matches nothing is not a failed tool call" {
 
     var root_tmp = std.testing.tmpDir(.{});
     defer root_tmp.cleanup();
-    var outcome = try runToolCall(allocator, &workspace, root_tmp, "grep", "{\"pattern\":\"nothing-like-this\"}");
+    var outcome = try runToolCall(allocator, workspace, root_tmp, "grep", "{\"pattern\":\"nothing-like-this\"}");
     defer outcome.deinit(allocator);
 
     try std.testing.expectEqual(@as(?u8, null), outcome.fault);
@@ -992,21 +881,16 @@ test "grep cannot read a file outside the workspace" {
     const home = std.process.Environ.getPosix(std.testing.environ, "HOME") orelse return error.SkipZigTest;
     _ = std.Io.Dir.cwd().statFile(std.testing.io, home, .{}) catch return error.SkipZigTest;
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     var root_tmp = std.testing.tmpDir(.{});
     defer root_tmp.cleanup();
     const arguments = try std.fmt.allocPrint(allocator, "{{\"pattern\":\".\",\"path\":\"{s}\"}}", .{home});
     defer allocator.free(arguments);
 
-    var outcome = try runToolCall(allocator, &workspace, root_tmp, "grep", arguments);
+    var outcome = try runToolCall(allocator, workspace, root_tmp, "grep", arguments);
     defer outcome.deinit(allocator);
 
     try std.testing.expectEqual(@as(?u8, null), outcome.fault);
@@ -1016,14 +900,9 @@ test "grep cannot read a file outside the workspace" {
 
 test "the hash read_file prints is the one edit_file accepts" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     const ov = workspace.kind.overlay;
     const source_path = try std.fs.path.join(allocator, &.{ ov.project, "parser.zig" });
@@ -1032,7 +911,7 @@ test "the hash read_file prints is the one edit_file accepts" {
 
     var read_tmp = std.testing.tmpDir(.{});
     defer read_tmp.cleanup();
-    var read = try runToolCall(allocator, &workspace, read_tmp, "read_file", "{\"path\":\"parser.zig\"}");
+    var read = try runToolCall(allocator, workspace, read_tmp, "read_file", "{\"path\":\"parser.zig\"}");
     defer read.deinit(allocator);
     try std.testing.expect(!read.is_error);
     const hash = try hashFromRead(read.output);
@@ -1047,13 +926,13 @@ test "the hash read_file prints is the one edit_file accepts" {
     );
     defer allocator.free(arguments);
 
-    var edited = try runToolCall(allocator, &workspace, edit_tmp, "edit_file", arguments);
+    var edited = try runToolCall(allocator, workspace, edit_tmp, "edit_file", arguments);
     defer edited.deinit(allocator);
 
     try std.testing.expectEqual(@as(?u8, null), edited.fault);
     try std.testing.expect(!edited.is_error);
 
-    const after = try readThroughSandbox(allocator, &workspace, "parser.zig");
+    const after = try readThroughSandbox(allocator, workspace, "parser.zig");
     defer allocator.free(after);
     try std.testing.expectEqualStrings("const limit = 8;\nconst other = 9;\n", after);
 

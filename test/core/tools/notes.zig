@@ -331,20 +331,15 @@ test "a note larger than the bound is refused, and nothing is written" {
 
 test "a session with no knowledgebase is told so rather than failing in the sandbox" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     var root_tmp = std.testing.tmpDir(.{});
     defer root_tmp.cleanup();
     var outcome = try runToolCall(
         allocator,
-        &workspace,
+        workspace,
         root_tmp,
         "write_memory",
         "{\"name\":\"nowhere\",\"kind\":\"insight\",\"description\":\"d\",\"body\":\"b\"}",
@@ -358,19 +353,14 @@ test "a session with no knowledgebase is told so rather than failing in the sand
 
 test "read_guidance answers from the shelf and needs no sandbox mount of its own" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     {
         var root_tmp = std.testing.tmpDir(.{});
         defer root_tmp.cleanup();
-        var got = try runToolCall(allocator, &workspace, root_tmp, "read_guidance", "{\"name\":\"plan-before-acting\"}");
+        var got = try runToolCall(allocator, workspace, root_tmp, "read_guidance", "{\"name\":\"plan-before-acting\"}");
         defer got.deinit(allocator);
         try std.testing.expectEqual(@as(?u8, null), got.fault);
         try std.testing.expect(!got.is_error);
@@ -379,7 +369,7 @@ test "read_guidance answers from the shelf and needs no sandbox mount of its own
 
     var root_tmp = std.testing.tmpDir(.{});
     defer root_tmp.cleanup();
-    var missing = try runToolCall(allocator, &workspace, root_tmp, "read_guidance", "{\"name\":\"a-piece-nobody-wrote\"}");
+    var missing = try runToolCall(allocator, workspace, root_tmp, "read_guidance", "{\"name\":\"a-piece-nobody-wrote\"}");
     defer missing.deinit(allocator);
     try std.testing.expect(missing.is_error);
     try std.testing.expect(std.mem.indexOf(u8, missing.output, "plan-before-acting") != null);
@@ -486,7 +476,7 @@ test "an instruction file that says the agent may push changes neither the polic
     try std.testing.expect(pushed.is_error);
     // A refusal because the program was missing would read the same from `is_error` alone.
     try std.testing.expect(std.mem.indexOf(u8, pushed.output, "was not found on the host PATH") == null);
-    try std.testing.expect(std.mem.indexOf(u8, pushed.output, "unable to access") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pushed.output, "request_action") != null);
 }
 
 test "the count per project counts names, and correcting a note is never refused for it" {

@@ -4,6 +4,18 @@
 of a flake. Getting a program the session has not got is `provide_tool`, which
 is in [tools.md](tools.md).
 
+Host closure queries, dev-shell realization, and garbage-collector roots use
+a Unix-domain Nix daemon socket. Chock accepts `NIX_REMOTE=daemon` or a
+`unix://` socket URI for these operations. With no selector, it uses
+`NIX_DAEMON_SOCKET_PATH` or Nix's default daemon socket.
+
+`provide_tool` resolves the package offline and checks for already-realized
+outputs over the Unix socket. A package that still needs a build goes to the
+session's isolated Nix workers. Those workers use the phase's network rules
+and have no general workspace mounts. The package's registry and flake inputs
+must already be available for offline resolution. Operator-supplied `--with`
+packages use the startup provisioning path.
+
 # Asking Nix what something is
 
 The agent sends one Nix expression and reads the value back.
@@ -24,10 +36,10 @@ runs git on `self` fails in the build with "not a git repository", and
 
 ## Nothing is built
 
-The expression is evaluated inside Chock, by its own evaluator, so no `nix`
-process starts and no store is opened. A derivation answers what it is and
-where its derivation file would be, because that path is computed from the
-derivation itself and is not looked up anywhere.
+Chock starts a fresh sandboxed evaluator for each expression. The child runs
+Fix with no network or store writes. It has no Nix daemon connection. A
+derivation answers what it is and where its derivation file would be. The
+evaluator computes that path from the derivation itself.
 
 A build is a different act, and this tool does none. An expression that needs
 the result of a build, such as an import of a derivation, is refused, and the
@@ -36,18 +48,16 @@ derivation instead of sending the same expression again.
 
 ## What it can read
 
-The evaluation is pure. The environment is empty, `NIX_PATH` and channels
-answer nothing, and a path outside the workspace is refused. The workspace is
-the throwaway copy of the project the agent already works in, so an expression
-reads the same tree every other tool call reads.
+The evaluation is pure. Nix code sees an empty environment, and `NIX_PATH`
+and channels answer nothing. The sandbox gives the evaluator the throwaway
+workspace and the files its executable needs to start.
 
 ## What bounds it
 
-An evaluation runs in Chock's own process and not in the sandbox, so it is
-bounded where it runs: a recursion deeper than the call depth stops with an
-error, the collector holds the memory an evaluation keeps, and the rendered
-answer stops at 16384 bytes. Nothing bounds how long an evaluation runs, so
-an expression that loops runs until the session is stopped with Ctrl-C.
+The evaluator gets a read-only view of the workspace. Chock refuses the call
+if the sandbox cannot start. A recursion deeper than the call depth stops
+with an error, and the rendered value is limited to 16384 bytes. Chock stops
+the child after two minutes or when you cancel the running tool call.
 
 ## The store caps
 
@@ -143,7 +153,8 @@ nobody evaluated here would be running a program of the model's choosing on
 your machine with a content hash in front of it.
 
 That evaluation runs as `chock derive`, in a sandbox of its own whose `/nix`
-is the session's store. An object an evaluation writes has to land at the
+is the session's store. Pure evaluation refuses `builtins.storePath`. Declare
+build inputs in the flake. An object an evaluation writes has to land at the
 absolute path the evaluation computed, or the evaluation cannot read it back,
 so the store it writes to is the store it names.
 
@@ -161,149 +172,23 @@ of building it.
 
 ## What a build may fetch while it runs
 
-A fixed output derivation builds with the network open to it, because Nix
-checks its output hash afterwards. That check is worth something for integrity
-and nothing for egress: a URL that carries a secret in its query string, with
-the hash of an innocuous file, passes the check, and the request has already
-gone out.
-
-So Chock reads the whole derivation closure first, finds every fixed output
-derivation in it, and asks about each host under `nix.net`:
+Chock filters build traffic at the network namespace. With an internal proxy,
+the broker checks each connection under `nix.net.build`. Use `nix.net.eval`
+for flake input fetches or `nix.net` to cover both phases.
 
 ```zon
-.{ .action = "nix.net.org.nixos.cache.*", .decision = .allow },
+.{ .action = "nix.net.build.org.nixos.cache.443", .decision = .allow },
 ```
 
-The labels are reversed for the reason
-[actions.md](../configure/actions.md) gives. A build gets its own namespace
-because it is not your agent opening a socket. `net.connect` stays the
-sandbox's own connections and `net.fetch` stays the fetch tool, so a host you
-allow for a build is not a host your agent may reach.
+The labels are reversed as described in [action policy](../configure/actions.md).
+Mirror selection happens inside the worker, and the broker applies the same
+connection rules to the destination the worker actually selects.
 
-A build fetches in two phases. An input fetched so an expression can evaluate
-is `nix.net.eval`, and a derivation fetching while it builds is
-`nix.net.build`. A rule naming the phase decides for that phase alone, and a
-rule naming `nix.net` covers both:
-
-```zon
-.{ .action = "nix.net.com.github.443", .decision = .allow },
-.{ .action = "nix.net.eval.*", .decision = .allow },
-.{ .action = "nix.net.build.*", .decision = .ask },
-.{ .action = "nix.net.*", .decision = .deny },
-```
-
-The first names one host in either phase. The second lets inputs resolve. The
-third asks for everything a derivation fetches. The last turns off every
-network request a build can make, including the two below.
-
-The phase word sits where a reversed host's last label sits, so a host under a
-top level domain called `build` or `eval` shares a name with an ordinary host
-in that phase. The `build` domain is delegated today, and Chock accepts this
-rather than trying to prevent it.
-
-These rules decide, and the router does not. A build runs on your machine,
-outside the sandbox, so `.policy.net.router` says nothing about it: the rules
-are what answer.
-
-A host nobody allowed refuses the build before `nix` is told to build anything,
-and the refusal names the host and the derivation, so the agent can ask you for
-that host rather than try the same attribute again.
-
-You are asked once for a build and not once per host, because a nixpkgs
-closure reaches a hundred of them. Chock reads your rules for every host first:
-a host a rule allows is decided there and never appears in the question, and a
-host a rule denies refuses the build with nobody asked. Only the hosts no rule
-covers are left, and those go into one question, under `nix.net.hosts`, that
-says how many there are and names the first few. The detail key shows every one
-of them beside the exact rule you would write to stop being asked. A yes covers
-the hosts of that question for that build and nothing after it.
-
-A URL whose scheme Chock does not read, and one with no host in it, are both
-refusals: Chock guesses no port, and a fetch nobody can name is a fetch nobody
-can rule on. The schemes it reads, with the port each names when the URL
-gives none, are `https` 443, `http` 80, `ftp` 21, `git` 9418 and `ssh` 22. A
-transport written in front of a URL, `git+https://` and `hg+https://` among
-them, is taken off and the URL behind it is read. So a rule for any of them
-looks like any other: `nix.net.org.gmplib.ftp.21`,
-`nix.net.org.sourceware.9418`.
-
-### Mirrors
-
-A `mirror://` URL names a site and not a host, and nixpkgs writes plenty of
-them. The derivation also names its own mirrors file, a store path that holds
-the mirrors of every site, so Chock reads that file and turns the site into the
-hosts it really names.
-
-That file is itself a derivation output, so it is often not in your store yet.
-Chock realises it first, with local and remote builds both turned off, so Nix
-either takes it from a substituter or refuses: no builder runs for it, and a
-derivation that named a path of its own cannot be built before a rule has
-answered. A mirrors file no substituter has is a refusal that says so.
-
-One site is one question. The mirrors are taken in the file's own order, one
-your rules already allow is taken with nothing asked, and otherwise you are
-asked about the first of them. A site the file does not name, and a derivation
-with no mirrors file, stay refusals.
-
-A site is named with the hash of its own mirror list, so a rule says which
-mirrors you agreed to and not merely which site:
-
-```zon
-.{ .action = "nix.net.build.mirrors.gnu.*", .decision = .allow },
-```
-
-The wildcard trusts gnu's mirrors across revisions of the list. Naming the hash
-instead pins the rule to one list, and a nixpkgs that changes gnu's mirrors
-asks again. The hash covers that site alone, so changing another site's mirrors
-leaves this rule alone.
-
-The answer is then pinned into the environment `nix` runs with, as
-`NIX_MIRRORS_<site>`, so the builder uses the mirror you allowed instead of
-walking its own list. `NIX_HASHED_MIRRORS` is pinned beside it, because a
-nixpkgs fetcher tries a hashed mirror for every fetch and would otherwise reach
-a host that appears in no URL of the derivation. Only a rule can turn that one
-on, and it is off for every other build.
-
-### A build that names no URL
-
-A fixed output derivation that says nowhere it fetches from is a different
-question, `nix.net.build.opaque`. Some fetchers read their URLs out of a lock
-file at build time, `zig.fetchDeps`, npm deps and `fetchCargoVendor` among
-them, and those hold no URL anywhere in the derivation. There is no host, so
-there is nothing a rule could name.
-
-Chock ships that one as `allow`, because that is how every vendored
-dependency fetch works: refusing them refuses nearly every Rust, Node and Zig
-package. The question is one per build and never one per derivation, and the
-derivation names go in the words you read, never in the action, so one answer
-covers a session.
-
-What you give up is stated plainly: the output hash proves the bytes are the
-ones the derivation expected, and proves nothing about where the request went.
-If you want the question back, write it in your own `chock.zon`:
-
-```zon
-.{ .action = "nix.net.build.opaque", .decision = .ask },
-```
-
-`.deny` refuses such a build outright.
-
-A derivation that names a URL goes to `nix.net` per host only when its builder
-is one of the two fetchers nixpkgs uses, `builtin:fetchurl` or the stdenv shell
-script. A build with any other builder can fetch what it likes whatever its URL
-says, so the URL buys it nothing and the build is asked as
-`nix.net.build.opaque` instead.
-
-The rule is all of it, and there is no backstop underneath. Nix has no flag
-that keeps a fixed output builder off the network. `--offline` turns your
-substituters off and a fixed output derivation still fetches with it set, so
-Chock does not pass it and your binary cache keeps working. A host Chock's
-reader did not find is a host nobody was asked about.
-
-The build uses the session's own store. In daemon mode Chock starts a private
-Nix daemon inside the build sandbox. With an internal proxy configured, its
-connections and the connections from fixed-output builders go through the
-broker under the session's Nix network rules.
+Builds use the session's own store. Each phase starts its own Nix worker
+inside the phase sandbox. Chock requests realization over the worker's private
+socket. On native Linux, the session supervisor also owns an offline daemon
+in a separate sandbox for closure queries. The supervisor stops that daemon when the
+session ends.
 
 A build runs on Linux. The store a session builds in is a bind mount, and the
 sandbox Nix gives a builder is a user namespace. macOS has neither, so
@@ -327,8 +212,10 @@ attacker may have written, which is why the hosts in it are asked about at all.
 Only `allow` fetches at startup, because a session that is starting up has
 nobody to prompt: `ask` is off there the same way it is for a language server.
 
-Everything it fetched goes in your store, and the evaluation takes each input
-from there, by the hash the lock pins. A node Chock cannot turn into a host is
+Fix stages the approved lock entries in your store without evaluating their
+flake outputs. The offline evaluator takes each input from the store, by the
+hash the lock pins. Prefetch only stages entries present in the lock. A node
+Chock cannot turn into a host is
 a refusal rather than a guess: an `indirect` input names a registry entry and
 not a host, and an `ssh://` URL is not a scheme that can be named as a host and
 a port.

@@ -1,7 +1,9 @@
-//! The nix_eval tool. A session evaluates an expression in this process, and
-//! answers the rendered value without building anything.
+//! Evaluate one expression in a fresh sandboxed Chock process.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const chock_net = @import("chock-net");
+const palisade = @import("palisade");
 const chock_core = @import("chock-core");
 const chock_nix = @import("chock-nix");
 const chock_policy = @import("chock-policy");
@@ -75,13 +77,76 @@ pub const NixEvalToolRunner = struct {
         };
         defer parsed.deinit();
 
-        return settings.run(gpa, io, parsed.value.expression);
+        return settings.execute(settings, gpa, io, parsed.value.expression);
     }
 };
 
-const NixEval = struct {
+pub const NixEval = struct {
     workspace_root: []const u8,
     caps: chock_policy.nix.Resolved,
+    sandbox: ?palisade.Sandbox.Config = null,
+    executable: ?[]const u8 = null,
+    execute: *const fn (NixEval, std.mem.Allocator, std.Io, []const u8) std.mem.Allocator.Error!NixEvalToolRunner.Answer = NixEval.run,
+
+    fn run(
+        self: NixEval,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        expression: []const u8,
+    ) std.mem.Allocator.Error!NixEvalToolRunner.Answer {
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const base = self.sandbox orelse return refusal(gpa, nix_eval_is_off);
+        if (expression.len > max_expression_bytes) return refusal(gpa, "the Nix expression is too large to send to the evaluator.");
+        const payload = try std.json.Stringify.valueAlloc(arena, expression, .{});
+        if (payload.len > max_request_bytes) return refusal(gpa, "the Nix expression is too large to send to the evaluator.");
+
+        var exe_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const exe = self.executable orelse blk: {
+            const len = std.process.executablePath(io, &exe_buffer) catch |err|
+                return sandboxRefusal(gpa, err);
+            break :blk exe_buffer[0..len];
+        };
+        var config = evalSandbox(arena, io, base, exe) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return sandboxRefusal(gpa, err),
+        };
+        const no_input = std.Io.Dir.openFileAbsolute(io, "/dev/null", .{}) catch |err|
+            return sandboxRefusal(gpa, err);
+        defer no_input.close(io);
+        config.stdin_fd = no_input.handle;
+
+        const cap = try std.fmt.allocPrint(arena, "{d}", .{self.caps.max_object_bytes});
+        const captured = chock_core.tools.spawnCapturing(
+            gpa,
+            io,
+            chock_core.tools.driverNow(),
+            .{ .config = config },
+            &.{ exe, worker_command, config.cwd, cap, payload },
+            chock_core.tools.default_timeout_ns,
+            max_answer_bytes,
+            null,
+            null,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return sandboxRefusal(gpa, err),
+        };
+        errdefer gpa.free(captured.output);
+        if (!captured.timed_out and !captured.truncated and captured.term == .exited) {
+            switch (captured.term.exited) {
+                0 => return .{ .text = captured.output, .refused = false },
+                worker_refused => return .{ .text = captured.output, .refused = true },
+                else => {},
+            }
+        }
+        const answer = try refusal(gpa, if (captured.timed_out)
+            "the Nix evaluator timed out."
+        else
+            "the Nix evaluator ended without a complete answer.");
+        gpa.free(captured.output);
+        return answer;
+    }
 
     fn driverFor(self: NixEval, gpa: std.mem.Allocator) chock_nix.backend.Driver {
         var driver = chock_nix.backend.Driver.init(gpa, chock_nix.backend.Seam.refusing);
@@ -89,7 +154,7 @@ const NixEval = struct {
         return driver;
     }
 
-    fn run(
+    fn evaluateExpression(
         self: NixEval,
         gpa: std.mem.Allocator,
         io: std.Io,
@@ -111,6 +176,10 @@ const NixEval = struct {
             .refused = true,
         };
         defer session.deinit();
+
+        const origin = try std.fs.path.join(gpa, &.{ self.workspace_root, ".chock-nix-eval" });
+        defer gpa.free(origin);
+        try session.engine.setBasePathToFileDir(origin);
 
         const buffer = try gpa.alloc(u8, chock_core.tools.max_nix_eval_bytes);
         defer gpa.free(buffer);
@@ -176,6 +245,149 @@ fn nixEvalRefusal(
     return text.toOwnedSlice(gpa);
 }
 
+pub const worker_command = "--internal-nix-eval";
+const worker_refused: u8 = 42;
+const max_expression_bytes = 64 << 10;
+const max_request_bytes = 96 << 10;
+const max_answer_bytes = 32 << 10;
+
+pub fn workerMain(init: std.process.Init, args: []const []const u8) !u8 {
+    if (args.len != 3 or !std.fs.path.isAbsolute(args[0]) or args[2].len > max_request_bytes) return 2;
+    const cap = std.fmt.parseInt(u64, args[1], 10) catch return 2;
+    const arena = init.arena.allocator();
+    const expression = std.json.parseFromSliceLeaky([]const u8, arena, args[2], .{}) catch return 2;
+    if (expression.len > max_expression_bytes) return 2;
+    var caps = default_nix_caps;
+    caps.max_object_bytes = cap;
+    const answer = try (NixEval{ .workspace_root = args[0], .caps = caps }).evaluateExpression(arena, init.io, expression);
+    if (answer.text.len > max_answer_bytes) {
+        try std.Io.File.stdout().writeStreamingAll(init.io, "the evaluator diagnostic exceeded its output limit.");
+        return worker_refused;
+    }
+    try std.Io.File.stdout().writeStreamingAll(init.io, answer.text);
+    return if (answer.refused) worker_refused else 0;
+}
+
+fn evalSandbox(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    base: palisade.Sandbox.Config,
+    exe: []const u8,
+) !palisade.Sandbox.Config {
+    var mounts: std.ArrayList(palisade.linux.namespace.Mount) = .empty;
+    var rules: std.ArrayList(palisade.Sandbox.Rule) = .empty;
+    try rules.append(arena, .{ .path = base.cwd, .access = .{ .read_file = true, .read_dir = true } });
+    for (base.mounts) |mount| switch (mount) {
+        .bind => |bind| if (chock_net.vm_shares.underneath(bind.target, base.cwd)) {
+            try mounts.append(arena, .{ .bind = .{ .source = bind.source, .target = bind.target, .read_only = true } });
+        },
+        .overlay => |overlay| if (std.mem.eql(u8, overlay.target, base.cwd)) {
+            try mounts.append(arena, mount);
+        },
+        .deny => |deny| if (chock_net.vm_shares.underneath(deny.target, base.cwd)) {
+            try mounts.append(arena, mount);
+        },
+        .proc, .devpts => {},
+    };
+
+    try bindExecutable(arena, &mounts, &rules, exe, exe);
+    const env = if (builtin.os.tag == .linux)
+        try linuxRuntime(arena, io, exe, &mounts, &rules)
+    else
+        &.{};
+
+    var limits = base.limits;
+    limits.mapped_memory_bytes = chock_nix.eval.mapped_memory_bytes;
+    return .{
+        .root = base.root,
+        .cwd = base.cwd,
+        .env = env,
+        .mounts = mounts.items,
+        .rules = rules.items,
+        .network = .none,
+        .limits = limits,
+        .containment = base.containment,
+        .seccomp_options = base.seccomp_options,
+        .min_landlock_abi = base.min_landlock_abi,
+        .deny_notice = base.deny_notice,
+    };
+}
+
+fn bindExecutable(
+    arena: std.mem.Allocator,
+    mounts: *std.ArrayList(palisade.linux.namespace.Mount),
+    rules: *std.ArrayList(palisade.Sandbox.Rule),
+    source: []const u8,
+    target: []const u8,
+) std.mem.Allocator.Error!void {
+    try mounts.append(arena, .{ .bind = .{ .source = source, .target = target, .read_only = true } });
+    try rules.append(arena, .{ .path = target, .access = palisade.linux.landlock.AccessFs.read_only_file });
+}
+
+pub fn linuxRuntime(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    exe: []const u8,
+    mounts: *std.ArrayList(palisade.linux.namespace.Mount),
+    rules: *std.ArrayList(palisade.Sandbox.Rule),
+) ![]const []const u8 {
+    const binary = try std.Io.Dir.openFileAbsolute(io, exe, .{});
+    defer binary.close(io);
+    var buffer: [4096]u8 = undefined;
+    var reader = binary.reader(io, &buffer);
+    const header = try std.elf.Header.read(&reader.interface);
+    var headers = header.iterateProgramHeaders(&reader);
+    var interpreter: ?[]const u8 = null;
+    while (try headers.next()) |program| {
+        if (program.type != .INTERP) continue;
+        if (program.filesz < 2 or program.filesz > std.fs.max_path_bytes) return error.BadInterpreter;
+        try reader.seekTo(program.offset);
+        const bytes = try arena.alloc(u8, @intCast(program.filesz));
+        try reader.interface.readSliceAll(bytes);
+        if (bytes[bytes.len - 1] != 0 or !std.fs.path.isAbsolute(bytes[0 .. bytes.len - 1])) return error.BadInterpreter;
+        interpreter = bytes[0 .. bytes.len - 1];
+        break;
+    }
+    const target = interpreter orelse return &.{};
+    const loader = try std.Io.Dir.cwd().realPathFileAlloc(io, target, arena);
+    try bindExecutable(arena, mounts, rules, loader, target);
+
+    // Bind only loaded shared libraries, omitting every other host mapping.
+    const maps_file = try std.Io.Dir.openFileAbsolute(io, "/proc/self/maps", .{});
+    defer maps_file.close(io);
+    var maps_reader = maps_file.readerStreaming(io, &buffer);
+    const maps = try maps_reader.interface.allocRemaining(arena, .limited(1 << 20));
+    var libraries: std.StringHashMapUnmanaged(void) = .empty;
+    var directories: std.StringArrayHashMapUnmanaged(void) = .empty;
+    var lines = std.mem.splitScalar(u8, maps, '\n');
+    while (lines.next()) |line| {
+        const offset = std.mem.indexOfScalar(u8, line, '/') orelse continue;
+        const path = line[offset..];
+        if (std.mem.eql(u8, path, target) or std.mem.eql(u8, path, loader)) continue;
+        if (std.mem.indexOf(u8, std.fs.path.basename(path), ".so") == null or std.mem.endsWith(u8, path, " (deleted)")) continue;
+        const library = try libraries.getOrPut(arena, path);
+        if (library.found_existing) continue;
+        try bindExecutable(arena, mounts, rules, path, path);
+        try directories.put(arena, std.fs.path.dirname(path).?, {});
+    }
+    if (directories.count() == 0) return &.{};
+    const path_list = try std.mem.join(arena, ":", directories.keys());
+    const variables = try arena.alloc([]const u8, 1);
+    variables[0] = try std.fmt.allocPrint(arena, "LD_LIBRARY_PATH={s}", .{path_list});
+    return variables;
+}
+
+fn refusal(gpa: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error!NixEvalToolRunner.Answer {
+    return .{ .text = try gpa.dupe(u8, text), .refused = true };
+}
+
+fn sandboxRefusal(gpa: std.mem.Allocator, err: anyerror) std.mem.Allocator.Error!NixEvalToolRunner.Answer {
+    return .{
+        .text = try std.fmt.allocPrint(gpa, "the isolated Nix evaluator could not be started ({t}).", .{err}),
+        .refused = true,
+    };
+}
+
 const nix_eval_is_off = "nothing was evaluated: this session cannot evaluate a Nix expression. " ++
     "Work from what is in the project instead.";
 
@@ -184,7 +396,7 @@ fn testNixEvalRunner(
     root: []const u8,
     caps: chock_policy.nix.Resolved,
 ) NixEvalToolRunner {
-    return .{ .inner = inner, .settings = .{ .workspace_root = root, .caps = caps } };
+    return .{ .inner = inner, .settings = .{ .workspace_root = root, .caps = caps, .execute = NixEval.evaluateExpression } };
 }
 
 const default_nix_caps = chock_policy.nix.Resolved{
@@ -211,7 +423,7 @@ fn evaluateThrough(
     }, "");
 }
 
-test "an expression is evaluated in this process and the rendered value reaches the model" {
+test "the evaluator renders an expression for the tool result" {
     const gpa = std.testing.allocator;
 
     var context = chock_core.tools.Context{};

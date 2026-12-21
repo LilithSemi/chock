@@ -17,6 +17,14 @@ pub fn textParam(type_id: quarry.TypeId, bytes: []const u8) quarry.Param {
     return .{ .type_id = type_id, .format = .text, .bytes = bytes };
 }
 
+/// Prepare and execute a statement used once. The caller owns the cursor.
+pub fn execute(connection: *quarry.Connection, query: []const u8, params: anytype) quarry.Error!*quarry.Cursor {
+    var types: [params.len]quarry.TypeId = undefined;
+    for (params, &types) |param, *type_id| type_id.* = param.type_id;
+    const statement = try connection.prepare(query, &types, null);
+    return connection.execute(statement, params, null);
+}
+
 /// Quarry preserves each driver's row format. Integers from embedded SQLite
 /// and PostgreSQL binary results are signed big-endian bytes, 8 bytes for
 /// int8 and 4 or 2 for an int4 or int2 expression such as a bare CASE.

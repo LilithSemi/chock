@@ -1198,15 +1198,9 @@ pub const TestProject = struct {
         // Sits inside Chock's own checkout, which git's upward search reaches with no ceiling.
         try env.put("GIT_CEILING_DIRECTORIES", tmp_path);
 
-        gpa.free(try gitOk(gpa, &env, root_path, &.{ "init", "-b", "main" }));
-        gpa.free(try gitOk(gpa, &env, root_path, &.{ "config", "user.email", "test@example.com" }));
-        gpa.free(try gitOk(gpa, &env, root_path, &.{ "config", "user.name", "Test" }));
-
-        var tracked_buffer: [std.fs.max_path_bytes]u8 = undefined;
-        const tracked_path = try std.fmt.bufPrintSentinel(&tracked_buffer, "{s}/tracked.txt", .{root_path}, 0);
-        try writeFileAbsolute(io, tracked_path, "hello\n");
-        gpa.free(try gitOk(gpa, &env, root_path, &.{ "add", "tracked.txt" }));
-        gpa.free(try gitOk(gpa, &env, root_path, &.{ "commit", "-m", "first commit" }));
+        try chock_workspace.git.initTestRepo(gpa, root_path, "main");
+        try tmp.dir.writeFile(io, .{ .sub_path = "project/tracked.txt", .data = "hello\n" });
+        gpa.free(try chock_workspace.git.commitTestFiles(gpa, root_path, "first commit"));
 
         return .{
             .gpa = gpa,

@@ -191,34 +191,30 @@ pub fn createInitialLocalAdmin(
 
     var created_buffer: [24]u8 = undefined;
     const created_text = std.fmt.bufPrint(&created_buffer, "{d}", .{created_ms}) catch unreachable;
-    const identity_types = [_]quarry.TypeId{ self.text_type, self.text_type, self.int_type };
-    const identity_statement = try connection.prepare(
-        "INSERT INTO identities (id, issuer, subject, email, display_name, instance_role, created_ms) " ++
-            "VALUES ($1, 'urn:chock:local-account', $1, NULL, $2, 'instance_admin', $3)",
-        &identity_types,
-        null,
-    );
     const identity_params = [_]quarry.Param{
         textParam(self.text_type, &id),
         textParam(self.text_type, username),
         .{ .type_id = self.int_type, .format = .text, .bytes = created_text },
     };
-    var identity_cursor = try connection.execute(identity_statement, &identity_params, null);
+    var identity_cursor = try sql.execute(
+        connection,
+        "INSERT INTO identities (id, issuer, subject, email, display_name, instance_role, created_ms) " ++
+            "VALUES ($1, 'urn:chock:local-account', $1, NULL, $2, 'instance_admin', $3)",
+        &identity_params,
+    );
     try identity_cursor.finish();
 
-    const account_types = [_]quarry.TypeId{ self.text_type, self.text_type, self.text_type, self.int_type };
-    const account_statement = try connection.prepare(
-        "INSERT INTO local_auth_users (identity_id, username, password_hash, created_ms) VALUES ($1, $2, $3, $4)",
-        &account_types,
-        null,
-    );
     const account_params = [_]quarry.Param{
         textParam(self.text_type, &id),
         textParam(self.text_type, username),
         textParam(self.text_type, password_hash),
         .{ .type_id = self.int_type, .format = .text, .bytes = created_text },
     };
-    var account_cursor = try connection.execute(account_statement, &account_params, null);
+    var account_cursor = try sql.execute(
+        connection,
+        "INSERT INTO local_auth_users (identity_id, username, password_hash, created_ms) VALUES ($1, $2, $3, $4)",
+        &account_params,
+    );
     try account_cursor.finish();
     try connection.commit();
     return .{ .id = id, .instance_role = try gpa.dupe(u8, "instance_admin") };
@@ -247,15 +243,13 @@ pub fn authenticateLocalAccount(
 
     const connection = try self.pool.acquire();
     defer self.pool.release(connection);
-    const types = [_]quarry.TypeId{self.text_type};
-    const statement = try connection.prepare(
+    const params = [_]quarry.Param{textParam(self.text_type, username)};
+    var cursor = try sql.execute(
+        connection,
         "SELECT i.id, i.instance_role, a.password_hash, a.disabled_ms " ++
             "FROM local_auth_users a JOIN identities i ON i.id = a.identity_id WHERE a.username = $1",
-        &types,
-        null,
+        &params,
     );
-    const params = [_]quarry.Param{textParam(self.text_type, username)};
-    var cursor = try connection.execute(statement, &params, null);
     defer cursor.finish() catch {};
     const row = (try cursor.next()) orelse {
         dummyPasswordDerivation(gpa, io, password);
@@ -301,14 +295,12 @@ pub fn createLocalAccount(
     try connection.begin(.read_committed);
     errdefer connection.rollback() catch {};
 
-    const actor_types = [_]quarry.TypeId{self.text_type};
-    const actor_statement = try connection.prepare(
-        "SELECT instance_role FROM identities WHERE id = $1",
-        &actor_types,
-        null,
-    );
     const actor_params = [_]quarry.Param{textParam(self.text_type, actor_identity_id)};
-    var actor_cursor = try connection.execute(actor_statement, &actor_params, null);
+    var actor_cursor = try sql.execute(
+        connection,
+        "SELECT instance_role FROM identities WHERE id = $1",
+        &actor_params,
+    );
     const actor_row = (try actor_cursor.next()) orelse {
         try actor_cursor.finish();
         return error.NotInstanceAdmin;
@@ -328,14 +320,12 @@ pub fn createLocalAccount(
     try config.finish();
     if (!is_local) return error.LocalAuthDisabled;
 
-    const username_types = [_]quarry.TypeId{self.text_type};
-    const username_statement = try connection.prepare(
-        "SELECT identity_id FROM local_auth_users WHERE username = $1",
-        &username_types,
-        null,
-    );
     const username_params = [_]quarry.Param{textParam(self.text_type, username)};
-    var username_cursor = try connection.execute(username_statement, &username_params, null);
+    var username_cursor = try sql.execute(
+        connection,
+        "SELECT identity_id FROM local_auth_users WHERE username = $1",
+        &username_params,
+    );
     const username_exists = (try username_cursor.next()) != null;
     try username_cursor.finish();
     if (username_exists) return error.AccountAlreadyExists;
@@ -349,34 +339,30 @@ pub fn createLocalAccount(
 
     var created_buffer: [24]u8 = undefined;
     const created_text = std.fmt.bufPrint(&created_buffer, "{d}", .{created_ms}) catch unreachable;
-    const identity_types = [_]quarry.TypeId{ self.text_type, self.text_type, self.int_type };
-    const identity_statement = try connection.prepare(
-        "INSERT INTO identities (id, issuer, subject, email, display_name, instance_role, created_ms) " ++
-            "VALUES ($1, 'urn:chock:local-account', $1, NULL, $2, 'member', $3)",
-        &identity_types,
-        null,
-    );
     const identity_params = [_]quarry.Param{
         textParam(self.text_type, &id),
         textParam(self.text_type, username),
         .{ .type_id = self.int_type, .format = .text, .bytes = created_text },
     };
-    var identity_cursor = try connection.execute(identity_statement, &identity_params, null);
+    var identity_cursor = try sql.execute(
+        connection,
+        "INSERT INTO identities (id, issuer, subject, email, display_name, instance_role, created_ms) " ++
+            "VALUES ($1, 'urn:chock:local-account', $1, NULL, $2, 'member', $3)",
+        &identity_params,
+    );
     try identity_cursor.finish();
 
-    const account_types = [_]quarry.TypeId{ self.text_type, self.text_type, self.text_type, self.int_type };
-    const account_statement = try connection.prepare(
-        "INSERT INTO local_auth_users (identity_id, username, password_hash, created_ms) VALUES ($1, $2, $3, $4)",
-        &account_types,
-        null,
-    );
     const account_params = [_]quarry.Param{
         textParam(self.text_type, &id),
         textParam(self.text_type, username),
         textParam(self.text_type, password_hash),
         .{ .type_id = self.int_type, .format = .text, .bytes = created_text },
     };
-    var account_cursor = try connection.execute(account_statement, &account_params, null);
+    var account_cursor = try sql.execute(
+        connection,
+        "INSERT INTO local_auth_users (identity_id, username, password_hash, created_ms) VALUES ($1, $2, $3, $4)",
+        &account_params,
+    );
     try account_cursor.finish();
     try connection.commit();
     return id;
@@ -401,14 +387,12 @@ pub fn resetLocalAccountPassword(
     try connection.begin(.read_committed);
     errdefer connection.rollback() catch {};
 
-    const actor_types = [_]quarry.TypeId{self.text_type};
-    const actor_statement = try connection.prepare(
-        "SELECT instance_role FROM identities WHERE id = $1",
-        &actor_types,
-        null,
-    );
     const actor_params = [_]quarry.Param{textParam(self.text_type, actor_identity_id)};
-    var actor_cursor = try connection.execute(actor_statement, &actor_params, null);
+    var actor_cursor = try sql.execute(
+        connection,
+        "SELECT instance_role FROM identities WHERE id = $1",
+        &actor_params,
+    );
     const actor_row = (try actor_cursor.next()) orelse {
         try actor_cursor.finish();
         return error.NotInstanceAdmin;
@@ -428,14 +412,12 @@ pub fn resetLocalAccountPassword(
     try config.finish();
     if (!is_local) return error.LocalAuthDisabled;
 
-    const target_types = [_]quarry.TypeId{self.text_type};
-    const target_statement = try connection.prepare(
-        "SELECT identity_id FROM local_auth_users WHERE identity_id = $1",
-        &target_types,
-        null,
-    );
     const target_params = [_]quarry.Param{textParam(self.text_type, target_identity_id)};
-    var target_cursor = try connection.execute(target_statement, &target_params, null);
+    var target_cursor = try sql.execute(
+        connection,
+        "SELECT identity_id FROM local_auth_users WHERE identity_id = $1",
+        &target_params,
+    );
     const target_row = (try target_cursor.next()) orelse {
         try target_cursor.finish();
         return error.InvalidLocalAccount;
@@ -460,12 +442,7 @@ pub fn resetLocalAccountPassword(
     var update_cursor = try connection.execute(update_statement, &update_params, null);
     try update_cursor.finish();
 
-    const revoke_statement = try connection.prepare(
-        "DELETE FROM auth_sessions WHERE identity_id = $1",
-        &target_types,
-        null,
-    );
-    var revoke_cursor = try connection.execute(revoke_statement, &target_params, null);
+    var revoke_cursor = try sql.execute(connection, "DELETE FROM auth_sessions WHERE identity_id = $1", &target_params);
     try revoke_cursor.finish();
     try connection.commit();
 }
@@ -598,14 +575,12 @@ pub fn setLocalAccountDisabled(
     try connection.begin(.read_committed);
     errdefer connection.rollback() catch {};
 
-    const actor_types = [_]quarry.TypeId{self.text_type};
-    const actor_statement = try connection.prepare(
-        "SELECT instance_role FROM identities WHERE id = $1",
-        &actor_types,
-        null,
-    );
     const actor_params = [_]quarry.Param{textParam(self.text_type, actor_identity_id)};
-    var actor_cursor = try connection.execute(actor_statement, &actor_params, null);
+    var actor_cursor = try sql.execute(
+        connection,
+        "SELECT instance_role FROM identities WHERE id = $1",
+        &actor_params,
+    );
     const actor_row = (try actor_cursor.next()) orelse {
         try actor_cursor.finish();
         return error.NotInstanceAdmin;
@@ -631,15 +606,13 @@ pub fn setLocalAccountDisabled(
     var service_lock = try connection.exec("UPDATE service_config SET auth_mode = auth_mode WHERE id = 1", null);
     try service_lock.finish();
 
-    const target_types = [_]quarry.TypeId{self.text_type};
-    const target_statement = try connection.prepare(
+    const target_params = [_]quarry.Param{textParam(self.text_type, target_identity_id)};
+    var target_cursor = try sql.execute(
+        connection,
         "SELECT i.instance_role, a.disabled_ms FROM identities i " ++
             "JOIN local_auth_users a ON a.identity_id = i.id WHERE i.id = $1",
-        &target_types,
-        null,
+        &target_params,
     );
-    const target_params = [_]quarry.Param{textParam(self.text_type, target_identity_id)};
-    var target_cursor = try connection.execute(target_statement, &target_params, null);
     const target_row = (try target_cursor.next()) orelse {
         try target_cursor.finish();
         return error.InvalidLocalAccount;
@@ -650,13 +623,12 @@ pub fn setLocalAccountDisabled(
     try target_cursor.finish();
 
     if (disabled and !was_disabled and target_is_admin) {
-        const remaining_admins = try connection.prepare(
+        var admins_cursor = try sql.execute(
+            connection,
             "SELECT COUNT(*) FROM identities i JOIN local_auth_users a ON a.identity_id = i.id " ++
                 "WHERE i.instance_role = 'instance_admin' AND a.disabled_ms IS NULL AND i.id <> $1",
-            &target_types,
-            null,
+            &target_params,
         );
-        var admins_cursor = try connection.execute(remaining_admins, &target_params, null);
         const admins_row = (try admins_cursor.next()) orelse return error.UnexpectedResult;
         const admins_count = integerColumn(admins_row, 0) orelse return error.UnexpectedResult;
         try admins_cursor.finish();
@@ -678,16 +650,10 @@ pub fn setLocalAccountDisabled(
         var cursor = try connection.execute(update, &params, null);
         try cursor.finish();
 
-        const revoke = try connection.prepare("DELETE FROM auth_sessions WHERE identity_id = $1", &target_types, null);
-        var revoke_cursor = try connection.execute(revoke, &target_params, null);
+        var revoke_cursor = try sql.execute(connection, "DELETE FROM auth_sessions WHERE identity_id = $1", &target_params);
         try revoke_cursor.finish();
     } else {
-        const update = try connection.prepare(
-            "UPDATE local_auth_users SET disabled_ms = NULL WHERE identity_id = $1",
-            &target_types,
-            null,
-        );
-        var cursor = try connection.execute(update, &target_params, null);
+        var cursor = try sql.execute(connection, "UPDATE local_auth_users SET disabled_ms = NULL WHERE identity_id = $1", &target_params);
         try cursor.finish();
     }
     try connection.commit();
@@ -936,14 +902,12 @@ pub fn setInstanceAdmin(
     var service_lock = try connection.exec("UPDATE service_config SET auth_mode = auth_mode WHERE id = 1", null);
     try service_lock.finish();
 
-    const identity_types = [_]quarry.TypeId{self.text_type};
-    const actor_query = try connection.prepare(
-        "SELECT instance_role FROM identities WHERE id = $1",
-        &identity_types,
-        null,
-    );
     const actor_params = [_]quarry.Param{textParam(self.text_type, actor_identity_id)};
-    var actor_cursor = try connection.execute(actor_query, &actor_params, null);
+    var actor_cursor = try sql.execute(
+        connection,
+        "SELECT instance_role FROM identities WHERE id = $1",
+        &actor_params,
+    );
     const actor_row = (try actor_cursor.next()) orelse {
         try actor_cursor.finish();
         return error.NotInstanceAdmin;
@@ -953,13 +917,8 @@ pub fn setInstanceAdmin(
     try actor_cursor.finish();
     if (!actor_is_admin) return error.NotInstanceAdmin;
 
-    const target_query = try connection.prepare(
-        "SELECT instance_role FROM identities WHERE id = $1",
-        &identity_types,
-        null,
-    );
     const target_params = [_]quarry.Param{textParam(self.text_type, target_identity_id)};
-    var target_cursor = try connection.execute(target_query, &target_params, null);
+    var target_cursor = try sql.execute(connection, "SELECT instance_role FROM identities WHERE id = $1", &target_params);
     const target_row = (try target_cursor.next()) orelse {
         try target_cursor.finish();
         return error.InvalidIdentity;
@@ -969,12 +928,7 @@ pub fn setInstanceAdmin(
     try target_cursor.finish();
 
     if (target_is_admin and !make_admin) {
-        const count_query = try connection.prepare(
-            "SELECT COUNT(*) FROM identities WHERE instance_role = 'instance_admin' AND id <> $1",
-            &identity_types,
-            null,
-        );
-        var count_cursor = try connection.execute(count_query, &target_params, null);
+        var count_cursor = try sql.execute(connection, "SELECT COUNT(*) FROM identities WHERE instance_role = 'instance_admin' AND id <> $1", &target_params);
         const count_row = (try count_cursor.next()) orelse return error.UnexpectedResult;
         const remaining = integerColumn(count_row, 0) orelse return error.UnexpectedResult;
         try count_cursor.finish();

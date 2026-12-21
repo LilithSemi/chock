@@ -8,7 +8,6 @@ const chock_core = @import("chock-core");
 const chock_policy = @import("chock-policy");
 const chock_proto = @import("chock-proto");
 const chock_workspace = @import("chock-workspace");
-const GitToolRunner = @import("git_credentials.zig").GitToolRunner;
 
 pub const CountingToolRunner = struct {
     calls: usize = 0,
@@ -178,24 +177,6 @@ pub const KeptSecret = struct {
         self.value = value;
     }
 };
-pub fn driveGitRunner(
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    arbitrator: *CountingArbiter,
-    inner: *CountingToolRunner,
-    arguments: []const u8,
-) !chock_proto.event.ToolResult {
-    var log = try PermittingLog.init(gpa);
-    defer log.deinit(io);
-    try log.arm(io);
-
-    var shim = GitToolRunner{ .inner = inner.runner(), .asker = arbitrator.asker(&log.locked) };
-    return shim.runner().dispatch(gpa, io, .{
-        .call_id = "call1",
-        .tool = "run_command",
-        .arguments = arguments,
-    }, "");
-}
 pub const GrantReadingRunner = struct {
     seam: chock_core.tool_secrets.Seam,
     slots: []const chock_core.redact.Secret,

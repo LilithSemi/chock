@@ -55,9 +55,6 @@ const keepAsking = run_fold.keepAsking;
 const reconcileChildReceipts = run_fold.reconcileChildReceipts;
 const reconcileTaskReceipts = run_fold.reconcileTaskReceipts;
 const replayInto = run_fold.replayInto;
-const run_git_credentials = @import("git_credentials.zig");
-const GitCredentials = run_git_credentials.GitCredentials;
-const GitToolRunner = run_git_credentials.GitToolRunner;
 const run_guest = @import("guest.zig");
 const GuestLink = run_guest.GuestLink;
 const OwnGuest = run_guest.OwnGuest;
@@ -251,8 +248,6 @@ pub fn runSession(
 
     tool_runner.context.secrets = tool_secrets.seam();
 
-    var git_aware = GitToolRunner{ .inner = tool_secrets.runner() };
-
     var language_server = chock_core.lsp.Session{};
 
     var server_helper = chock_core.helper.Helper.init(std.heap.page_allocator);
@@ -321,7 +316,7 @@ pub fn runSession(
     }
 
     var diagnosing = DiagnosticToolRunner{
-        .inner = git_aware.runner(),
+        .inner = tool_secrets.runner(),
         .session = &language_server,
     };
 
@@ -333,6 +328,7 @@ pub fn runSession(
         .settings = .{
             .workspace_root = started.workspace.workPath(),
             .caps = started.nix_caps,
+            .sandbox = started.sandbox_config,
         },
     };
 
@@ -355,11 +351,20 @@ pub fn runSession(
         .internal_proxy = started.internal_proxy,
     };
 
+    var store_daemon: run_nix_build.StoreDaemon = .{};
+    defer store_daemon.deinit(io);
+    store_daemon.start(&nix_build, io) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => return err,
+        else => tty.detail("chock: session Nix daemon is unavailable ({t})\n", .{err}),
+    };
+    if (store_daemon.socket.len != 0) nix_build.store_daemon_socket = store_daemon.socket;
+
     var nix_env: ?std.process.Environ.Map = if (started.internal_proxy != null) try env.clone(gpa) else null;
     defer if (nix_env) |*scoped| scoped.deinit();
     if (nix_env) |*scoped| try chock_nix.inputs.setProxy(scoped, started.internal_proxy.?);
     var provisioning = ProvisionToolRunner{
         .inner = nix_build.runner(),
+        .nix_builder = &nix_build,
         .settings = started.provisioning,
         .arena = provision_arena.allocator(),
         .host_env = if (nix_env) |*scoped| scoped else env,
@@ -569,8 +574,6 @@ pub fn runSession(
     mcp_state.session.asker = .{ .arbiter = session_arbiter.arbiter() };
     plugin_state.session.asker = .{ .arbiter = session_arbiter.arbiter() };
 
-    git_aware.asker = .{ .arbiter = session_arbiter.arbiter() };
-
     tool_secrets.asker = .{ .arbiter = session_arbiter.arbiter() };
 
     nix_build.asker = .{ .arbiter = session_arbiter.arbiter() };
@@ -581,83 +584,12 @@ pub fn runSession(
         .model = started.model,
     };
 
-    const credential_dir = try std.fmt.allocPrint(
-        gpa,
-        "{s}/{s}.cred",
-        .{ started.paths.dir, started.session_id },
-    );
-    defer gpa.free(credential_dir);
-    defer std.Io.Dir.cwd().deleteTree(io, credential_dir) catch {};
-
-    const credential_helper = std.Io.Dir.realPathFileAlloc(
-        .cwd(),
-        io,
-        started.exe_path,
-        gpa,
-    ) catch try gpa.dupeSentinel(u8, "", 0);
-    defer gpa.free(credential_helper);
-
-    const credential_chain = try policyChain(gpa, started, options);
-    defer gpa.free(credential_chain);
-
-    var writable_dirs: std.ArrayList([]const u8) = .empty;
-    defer writable_dirs.deinit(gpa);
-    try writable_dirs.appendSlice(gpa, &.{
-        started.sandbox_config.root,
-        started.sandbox_config.cwd,
-        started.workspace.sandboxRoot(),
-        started.project_root,
-        started.state_dir,
-        credential_dir,
-        started.tool_env.get("TMPDIR") orelse "/tmp",
-    });
-    switch (started.workspace.kind) {
-        .worktree => |one| try writable_dirs.append(gpa, one.path),
-        else => {},
-    }
-    if (started.scratch_dir) |one| try writable_dirs.append(gpa, one);
-    if (started.cache_dir) |one| try writable_dirs.append(gpa, one);
-
-    var git_credentials = GitCredentials{
-        .gpa = gpa,
-        .io = io,
-        .dir = credential_dir,
-        .tool_path = started.tool_env.get("PATH") orelse "",
-        .writable = writable_dirs.items,
-        .helper = credential_helper,
-        .secrets = .{
-            .io = io,
-            .screen = screen,
-            .at_terminal = approval.hasTerminal(io) and screen == null,
-        },
-        .asker = .{
-            .table = started.policy,
-            .chain = credential_chain,
-            .agent_kind = options.agent_kind,
-            .model = started.model,
-        },
-        // A daemon-hosted turn acts for somebody at a browser on another
-        // machine, so the agent in the daemon's own environment belongs to the
-        // operator and never to them.
-        .host_agent = if (options.daemon_hosted) "" else env.get(chock_broker.agentproxy.env_socket) orelse "",
-        .live = if (started.redact.secrets.len != 0)
-            &@constCast(started.redact.secrets)[started.redact.secrets.len - 1]
-        else
-            null,
-    };
-    defer git_credentials.disarm(gpa, io);
-
-    git_aware.credentials = &git_credentials;
-    git_aware.project_root = started.project_root;
-    tool_runner.context.credentials = git_credentials.seam();
-
     var give_locked = GiveLockedToAll{
         .network = &tool_network,
         .mcp = &mcp_state,
         .style = &style_state,
         .io = io,
         .plugins = &plugin_state.session,
-        .git = &git_aware,
         .nix = &nix_build,
         .secrets = &tool_secrets,
         .server_secrets = &server_secrets,

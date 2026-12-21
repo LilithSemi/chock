@@ -4,7 +4,41 @@ const std = @import("std");
 const expr = @import("expr");
 const store = @import("store");
 
-pub const AddObject = store.backend.AddObject;
+const FixObject = store.backend.AddObject;
+
+/// A complete object. Streams are collected under the driver's object limit
+/// before any Chock store writer sees them.
+pub const AddObject = union(enum) {
+    text: @FieldType(FixObject, "text"),
+    nar: struct { expected_path: []const u8, name: []const u8, bytes: []const u8 },
+    flat: @FieldType(FixObject, "flat"),
+
+    pub fn expectedPath(self: AddObject) []const u8 {
+        return switch (self) {
+            inline else => |object| object.expected_path,
+        };
+    }
+};
+
+const BoundedArchive = struct {
+    buffer: std.Io.Writer.Allocating,
+    limit: usize,
+    failure: ?error{ ObjectTooLarge, OutOfMemory } = null,
+    writer: std.Io.Writer = .{ .buffer = &.{}, .vtable = &.{ .drain = drain } },
+
+    fn drain(writer: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *BoundedArchive = @fieldParentPtr("writer", writer);
+        const count = std.Io.Writer.countSplat(data, splat);
+        if (count > self.limit - self.buffer.written().len) {
+            self.failure = error.ObjectTooLarge;
+            return error.WriteFailed;
+        }
+        return self.buffer.writer.writeSplat(data, splat) catch {
+            self.failure = error.OutOfMemory;
+            return error.WriteFailed;
+        };
+    }
+};
 pub const BuildMode = store.backend.BuildMode;
 pub const BuildSink = store.backend.BuildSink;
 pub const MissingPlan = store.backend.MissingPlan;
@@ -124,8 +158,41 @@ pub const Driver = struct {
         return ask(self.seam.context, path);
     }
 
-    fn addObject(raw: *anyopaque, allocator: std.mem.Allocator, object: AddObject) ![]u8 {
+    fn addObject(raw: *anyopaque, allocator: std.mem.Allocator, input: FixObject) ![]u8 {
         const self = begin(raw);
+        var archive: BoundedArchive = .{
+            .buffer = .init(allocator),
+            .limit = self.max_object_bytes,
+        };
+        defer archive.buffer.deinit();
+        const object: AddObject = switch (input) {
+            .text => |text| .{ .text = text },
+            .flat => |flat| .{ .flat = flat },
+            .nar => |nar| .{ .nar = .{
+                .expected_path = nar.expected_path,
+                .name = nar.name,
+                .bytes = switch (nar.contents) {
+                    .bytes => |bytes| bytes,
+                    .stream => stream: {
+                        if (self.seam.vtable.add_object == null) {
+                            self.refuse("no store accepts {s}", .{input.expectedPath()});
+                            return Error.OperationRefused;
+                        }
+                        nar.contents.writeTo(&archive.writer) catch |err| {
+                            const failure = archive.failure orelse return err;
+                            if (failure == error.ObjectTooLarge) {
+                                self.refuse("{s} exceeds the {d} byte limit on one store object", .{
+                                    input.expectedPath(), self.max_object_bytes,
+                                });
+                                return Error.ObjectTooLarge;
+                            }
+                            return failure;
+                        };
+                        break :stream archive.buffer.written();
+                    },
+                },
+            } },
+        };
         const bytes = switch (object) {
             inline else => |one| one.bytes,
         };
@@ -443,4 +510,43 @@ test "import from derivation through a real engine is refused by name" {
     const said = driver.lastError().?;
     try testing.expect(std.mem.indexOf(u8, said, ".drv") != null);
     try testing.expect(std.mem.startsWith(u8, said, "a build of "));
+}
+
+test "a NAR stream must finish under the object cap before the store sees it" {
+    const Producer = struct {
+        fn write(raw: *const anyopaque, writer: *std.Io.Writer) !void {
+            const fail: *const bool = @ptrCast(@alignCast(raw));
+            try writer.writeAll("abc");
+            if (fail.*) return error.SourceChangedWhileAdding;
+            try writer.writeAll("def");
+        }
+    };
+    var fake: FakeStore = .{ .allocator = testing.allocator };
+    defer fake.deinit();
+    var driver = Driver.init(testing.allocator, fake.seam());
+    defer driver.deinit();
+    const connection = try connectionOf(driver.backend());
+
+    var fail = false;
+    const object: FixObject = .{ .nar = .{
+        .expected_path = example_path,
+        .name = "example",
+        .contents = .{ .stream = .{ .context = &fail, .write = Producer.write } },
+    } };
+    driver.max_object_bytes = 5;
+    try testing.expectError(Error.ObjectTooLarge, connection.addObject(testing.allocator, object));
+    try testing.expect(!fake.objects.contains(example_path));
+    try testing.expect(!driver.produced(example_path));
+
+    driver.max_object_bytes = 6;
+    fail = true;
+    try testing.expectError(error.SourceChangedWhileAdding, connection.addObject(testing.allocator, object));
+    try testing.expect(!fake.objects.contains(example_path));
+    try testing.expect(!driver.produced(example_path));
+
+    fail = false;
+    const written = try connection.addObject(testing.allocator, object);
+    defer testing.allocator.free(written);
+    try testing.expectEqualStrings("abcdef", fake.objects.get(example_path).?);
+    try testing.expect(driver.produced(example_path));
 }

@@ -15,7 +15,6 @@ const appendRepresentatives = table_validate.appendRepresentatives;
 const NameForMessage = table_validate.NameForMessage;
 const repeatedSource = table_validate.repeatedSource;
 const wideSource = table_validate.wideSource;
-const findPolicyNode = table_validate.findPolicyNode;
 pub const parseGivenRule = table_validate.parseGivenRule;
 const refuseMutableTable = table_validate.refuseMutableTable;
 const mutableTableFunctionNames = table_validate.mutableTableFunctionNames;
@@ -384,14 +383,8 @@ pub const Table = struct {
         from_file: bool,
         diag: ?*?Diagnostic,
     ) ParseError!*const Table {
-        var ast = std.zig.Ast.parse(gpa, source, .{ .mode = .zon }) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-        };
-        defer ast.deinit(gpa);
-
-        // `parse_str_lits = false`: this file reads only field names.
-        var zoir = try std.zig.ZonGen.generate(gpa, ast, .{ .parse_str_lits = false });
-        defer zoir.deinit(gpa);
+        var doc = try chock_zon.Document.init(gpa, source, .{ .parse_str_lits = false });
+        defer doc.deinit(gpa);
 
         // The arena backs the policy's slices and any diagnostics. On
         // success the table keeps it; on a fault handed to the caller,
@@ -400,32 +393,19 @@ pub const Table = struct {
         var arena_owned = true;
         defer if (arena_owned) arena.deinit();
 
-        if (zoir.hasCompileErrors()) {
-            var zon_diag: std.zon.parse.Diagnostics = undefined;
-            _ = std.zon.parse.fromZoir(Policy, .{
-                .arena = arena.allocator(),
-                .ast = &ast,
-                .zoir = &zoir,
-                .diagnostics = &zon_diag,
-            }) catch {};
+        if (doc.zoir.hasCompileErrors()) {
+            const zon_diag = doc.syntaxDiagnostics(Policy, arena.allocator());
             if (note(diag, .{ .file_not_zon = .{ .arena = arena, .diag = zon_diag } })) arena_owned = false;
             return error.InvalidPolicy;
         }
 
         const policy = policy: {
-            const node = try findPolicyNode(zoir, diag) orelse break :policy Policy{};
+            const node = (doc.find("policy") catch {
+                _ = note(diag, .not_a_struct_literal);
+                return error.InvalidPolicy;
+            }) orelse break :policy Policy{};
             var zon_diag: std.zon.parse.Diagnostics = undefined;
-            break :policy chock_zon.fromNode(
-                Policy,
-                gpa,
-                arena.allocator(),
-                source,
-                &ast,
-                &zoir,
-                node,
-                &zon_diag,
-                .{},
-            ) catch |err| switch (err) {
+            break :policy doc.parseBlock(Policy, gpa, arena.allocator(), node, &zon_diag) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.ParseZon => {
                     if (note(diag, .{ .block_not_valid = .{ .arena = arena, .diag = zon_diag } })) arena_owned = false;
@@ -2126,15 +2106,6 @@ test "a decision the rules named is told apart from the ask a key nobody wrote g
     try std.testing.expect(!nobody.named);
     try std.testing.expectEqual(Decision.ask, nobody.decision);
 
-    const shipped = t.decideChain(&.{"main"}, .{
-        .agent_kind = "main",
-        .model = "a-model",
-        .tool = "nix_build",
-        .action = "nix.net.build.opaque",
-    }, null);
-    try std.testing.expect(shipped.named);
-    try std.testing.expectEqual(Decision.allow, shipped.decision);
-
     const broken = t.decideChain(&.{}, .{
         .agent_kind = "main",
         .model = "a-model",
@@ -2146,7 +2117,6 @@ test "a decision the rules named is told apart from the ask a key nobody wrote g
     for ([_][]const u8{
         "nix.net.build.com.example.443",
         "nix.net.build.com.other.443",
-        "nix.net.build.opaque",
     }) |action| {
         const key: Key = .{
             .agent_kind = "main",

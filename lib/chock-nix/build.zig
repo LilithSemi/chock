@@ -1,19 +1,10 @@
-//! The agent names an attribute to build, and the host builds it. The build
+//! Build requests, evaluator receipts, and session store writes.
 
 const std = @import("std");
+const nix_nar = @import("nix").nar;
 
 const backend = @import("backend.zig");
 const daemon = @import("store").daemon;
-const fetch = @import("fetch.zig");
-const proc = @import("proc.zig");
-const provision = @import("provision.zig");
-const store = @import("store.zig");
-
-pub const Error = provision.Error;
-
-const NixRefused = error{NixRefusedTheBuild};
-
-const FetchRefused = error{FetchNotPermitted};
 
 pub const max_segments: usize = 8;
 pub const max_segment_bytes: usize = 128;
@@ -186,7 +177,7 @@ pub const DaemonWriter = struct {
                 text.bytes,
                 text.references,
             ),
-            .nar => |nar| self.store.addPath(allocator, nar.name, nar.bytes, &.{}),
+            .nar => |nar| self.store.addPath(allocator, nar.name, .{ .bytes = nar.bytes }, &.{}),
             .flat => |flat| self.store.addFlatFile(allocator, flat.name, flat.bytes, &.{}),
         };
     }
@@ -198,7 +189,6 @@ pub const DeriveRequest = struct {
     workspace_root: []const u8,
     installable: []const u8,
     expression: []const u8,
-    nix_store_program: []const u8,
     /// Where the child writes its answer. Nothing an expression can do writes a
     /// file at a path of its own choosing, so this file holds the child's own
     /// words and nothing else.
@@ -213,6 +203,9 @@ pub const DeriveRequest = struct {
 /// under `Layout.root`.
 pub const answer_name = "derive-answer";
 pub const answer_inside = "/nix/" ++ answer_name;
+pub const realization_name = ".chock-nix-realization.json";
+pub const realization_inside = "/nix/" ++ realization_name;
+pub const max_realization_bytes = 10 * 1024 * 1024;
 
 /// The command line that asks one child for one derivation. The request
 /// travels in argv because the child is spawned with no stdin of its own.
@@ -227,7 +220,6 @@ pub fn deriveArgv(
     try argv.appendSlice(arena, &.{ self_exe, "derive" });
     try argv.appendSlice(arena, &.{ "--workspace", request.workspace_root });
     try argv.appendSlice(arena, &.{ "--installable", request.installable });
-    try argv.appendSlice(arena, &.{ "--nix-store", request.nix_store_program });
     try argv.appendSlice(arena, &.{ "--answer", request.answer_path });
     try argv.appendSlice(arena, &.{
         "--max-object-bytes",
@@ -273,135 +265,34 @@ pub fn derivedFrom(answer: []const u8) Derived {
     return .unreadable;
 }
 
-/// Writes one `nix-archive-1` archive out as files at `target`. The evaluation
-/// that made the archive is Chock's own, so a shape this does not understand is
-/// a fault of Chock and never of the project.
+/// Restore one complete archive before publishing the store object.
 pub fn unpackArchive(
     arena: std.mem.Allocator,
     io: std.Io,
     target: []const u8,
     bytes: []const u8,
 ) anyerror!void {
-    var archive: Archive = .{ .arena = arena, .io = io, .bytes = bytes };
-    try archive.expect("nix-archive-1");
-    try archive.node(target, 0);
-    if (archive.at != bytes.len) return WriteError.StoreObjectNotWritten;
+    var staging = nix_nar.StagedRestore.start(io, .cwd(), target) catch |err| switch (err) {
+        error.InvalidArchive => return WriteError.StoreObjectNotWritten,
+        else => return err,
+    };
+    defer staging.deinit();
+
+    var reader = std.Io.Reader.fixed(bytes);
+    staging.read(arena, &reader, .{ .max_bytes = bytes.len }) catch |err| switch (err) {
+        error.InvalidArchive, error.ArchiveTooLarge, error.ArchiveTooDeep => return WriteError.StoreObjectNotWritten,
+        else => return err,
+    };
+    if (reader.bufferedLen() != 0) return WriteError.StoreObjectNotWritten;
+    try staging.publish();
 }
 
-/// A reader over an archive's parts. Each part is a length and its bytes,
-/// padded to eight, and the grammar is the one `nix-store --dump` writes.
-const Archive = struct {
-    arena: std.mem.Allocator,
-    io: std.Io,
-    bytes: []const u8,
-    at: usize = 0,
-
-    /// How deep a source tree may nest. A real one is far below this, and an
-    /// archive that asks for more is refused rather than taking the stack.
-    const max_depth: usize = 64;
-
-    fn next(self: *Archive) WriteError![]const u8 {
-        if (self.bytes.len - self.at < 8) return WriteError.StoreObjectNotWritten;
-        const length = std.mem.readInt(u64, self.bytes[self.at..][0..8], .little);
-        self.at += 8;
-        if (length > self.bytes.len - self.at) return WriteError.StoreObjectNotWritten;
-        const held = self.bytes[self.at..][0..@intCast(length)];
-        self.at += held.len;
-        const padding = (8 - held.len % 8) % 8;
-        if (padding > self.bytes.len - self.at) return WriteError.StoreObjectNotWritten;
-        self.at += padding;
-        return held;
-    }
-
-    fn expect(self: *Archive, word: []const u8) WriteError!void {
-        if (!std.mem.eql(u8, try self.next(), word)) return WriteError.StoreObjectNotWritten;
-    }
-
-    fn node(self: *Archive, target: []const u8, depth: usize) anyerror!void {
-        if (depth > max_depth) return WriteError.StoreObjectNotWritten;
-        try self.expect("(");
-        try self.expect("type");
-        const kind = try self.next();
-
-        if (std.mem.eql(u8, kind, "regular")) {
-            var word = try self.next();
-            var executable = false;
-            if (std.mem.eql(u8, word, "executable")) {
-                try self.expect("");
-                executable = true;
-                word = try self.next();
-            }
-            if (!std.mem.eql(u8, word, "contents")) return WriteError.StoreObjectNotWritten;
-            try std.Io.Dir.cwd().writeFile(self.io, .{
-                .sub_path = target,
-                .data = try self.next(),
-                .flags = .{
-                    .permissions = if (executable) .executable_file else .default_file,
-                },
-            });
-        } else if (std.mem.eql(u8, kind, "symlink")) {
-            try self.expect("target");
-            try std.Io.Dir.cwd().symLink(self.io, try self.next(), target, .{});
-        } else if (std.mem.eql(u8, kind, "directory")) {
-            try std.Io.Dir.cwd().createDirPath(self.io, target);
-            // Entries rise in name order, which is what an archive holds. A
-            // repeated name could name a symlink and then a directory, and the
-            // second write would go through the first and land outside.
-            var last: []const u8 = "";
-            while (true) {
-                const word = try self.next();
-                if (std.mem.eql(u8, word, ")")) return;
-                if (!std.mem.eql(u8, word, "entry")) return WriteError.StoreObjectNotWritten;
-                try self.expect("(");
-                try self.expect("name");
-                const name = try self.next();
-                if (!isPlainName(name)) return WriteError.StoreObjectNotWritten;
-                if (!std.mem.lessThan(u8, last, name)) return WriteError.StoreObjectNotWritten;
-                last = name;
-                try self.expect("node");
-                try self.node(try std.fs.path.join(self.arena, &.{ target, name }), depth + 1);
-                try self.expect(")");
-            }
-        } else return WriteError.StoreObjectNotWritten;
-
-        try self.expect(")");
-    }
-};
-
-/// Whether an entry stays in the directory it is named in. A name that climbs
-/// or carries a separator would write outside the store path.
-fn isPlainName(name: []const u8) bool {
-    if (name.len == 0) return false;
-    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
-    return std.mem.indexOfAny(u8, name, "/\\\x00") == null;
-}
-
-/// The archive of one regular file, which is what nix hashes to register a text
-/// or a flat object. Each part is a length and its bytes, padded to eight.
+/// The archive Nix hashes to register a text or flat store object.
 pub fn narOfRegularFile(
     arena: std.mem.Allocator,
     bytes: []const u8,
 ) std.mem.Allocator.Error![]u8 {
-    var archive: std.ArrayList(u8) = .empty;
-    errdefer archive.deinit(arena);
-    for ([_][]const u8{ "nix-archive-1", "(", "type", "regular", "contents" }) |word| {
-        try appendPadded(arena, &archive, word);
-    }
-    try appendPadded(arena, &archive, bytes);
-    try appendPadded(arena, &archive, ")");
-    return archive.toOwnedSlice(arena);
-}
-
-fn appendPadded(
-    arena: std.mem.Allocator,
-    archive: *std.ArrayList(u8),
-    bytes: []const u8,
-) std.mem.Allocator.Error!void {
-    var length: [8]u8 = undefined;
-    std.mem.writeInt(u64, &length, bytes.len, .little);
-    try archive.appendSlice(arena, &length);
-    try archive.appendSlice(arena, bytes);
-    try archive.appendNTimes(arena, 0, (8 - bytes.len % 8) % 8);
+    return nix_nar.encodeRegularFile(arena, bytes, false);
 }
 
 /// The path, its archive hash and size, what built it, and its references, one
@@ -434,10 +325,8 @@ pub const Writing = struct {
         .add_object = addObject,
     };
 
-    /// A path this run fetched, or one the store already holds. The second
-    /// case is what `builtins.storePath` names: an object that is on disk and
-    /// registered, which this run never fetched and has no recipe for. Without
-    /// it the evaluator claims that path as a missing writer and refuses.
+    /// A path this run fetched or one the store already holds. An existing
+    /// object can be an input even when this evaluation has no recipe for it.
     fn isValidPath(context: *anyopaque, path: []const u8) anyerror!bool {
         const self: *Writing = @ptrCast(@alignCast(context));
         for (self.fetched_paths) |one| {
@@ -466,269 +355,6 @@ pub const Writing = struct {
         return written;
     }
 };
-
-pub const Host = struct {
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    runner: provision.Runner,
-    derivation_outputs: []const u8,
-    gate: fetch.Gate = fetch.Gate.refusing,
-    said: []const u8 = "",
-    refusal: []const u8 = "",
-    out_paths: []const []const u8 = &.{},
-    pins: []const provision.Variable = &.{},
-    store_dir: ?[]const u8 = null,
-
-    pub fn seam(self: *Host) backend.Seam {
-        return .{ .context = self, .vtable = &vtable };
-    }
-
-    const vtable: backend.Seam.VTable = .{ .build_paths = buildPaths };
-
-    fn askAboutFetches(self: *Host, derivation_path: []const u8) anyerror!void {
-        const reached = switch (try fetch.fetchesIn(
-            self.allocator,
-            self.io,
-            self.runner,
-            derivation_path,
-            self.store_dir,
-        )) {
-            .reached => |one| one,
-            .unreadable => |one| {
-                self.refusal = try fetch.unreadableRefusal(self.allocator, one);
-                return FetchRefused.FetchNotPermitted;
-            },
-            .nix_said => |said| {
-                self.refusal = try fetch.closureRefusal(self.allocator, derivation_path, said);
-                return FetchRefused.FetchNotPermitted;
-            },
-        };
-
-        switch (try self.gate.permitAll(self.allocator, reached.hosts)) {
-            .permitted => {},
-            .refused => |why| {
-                self.refusal = why;
-                return FetchRefused.FetchNotPermitted;
-            },
-        }
-
-        var pins: std.ArrayList(provision.Variable) = .empty;
-        for (reached.sites) |one| {
-            const mirror = try self.chooseMirror(one);
-            try pins.append(self.allocator, .{
-                .name = try std.fmt.allocPrint(self.allocator, "NIX_MIRRORS_{s}", .{one.site}),
-                .value = mirror.base,
-            });
-        }
-
-        // A fixed output derivation that says nowhere it fetches from has no host a rule could cover. zig.fetchDeps, npm deps, and fetchCargoVendor all take this shape, so chock-policy/defaults.zig ships nix.net.build.opaque as allow: refusing them would refuse nearly every Rust, Node, and Zig package.
-        if (reached.opaque_subjects.len != 0) {
-            switch (try self.gate.permitOpaque(self.allocator, reached.opaque_subjects)) {
-                .permitted => {},
-                .refused => |why| {
-                    self.refusal = try fetch.opaqueRefusal(
-                        self.allocator,
-                        reached.opaque_subjects,
-                        why,
-                    );
-                    return FetchRefused.FetchNotPermitted;
-                },
-            }
-        }
-
-        if (reached.reads_mirrors) try pins.append(self.allocator, .{
-            .name = "NIX_HASHED_MIRRORS",
-            .value = try self.chooseHashedMirror(reached.hashed),
-        });
-
-        self.pins = try pins.toOwnedSlice(self.allocator);
-    }
-
-    const Picked = struct {
-        base: []const u8,
-        asking: fetch.Fetch,
-    };
-
-    fn chooseMirror(self: *Host, one: fetch.MirrorSite) anyerror!Picked {
-        var nameable = false;
-        var candidate: ?Picked = null;
-
-        for (one.mirrors) |mirror| {
-            const target = mirror.target orelse continue;
-            nameable = true;
-            const asking = fetchOfMirror(one, mirror, target);
-            switch (self.gate.ruleFor(asking)) {
-                .allow => return .{ .base = mirror.base, .asking = asking },
-                .deny => continue,
-                .unsettled => if (candidate == null) {
-                    candidate = .{ .base = mirror.base, .asking = asking };
-                },
-            }
-        }
-
-        if (candidate) |picked| {
-            switch (try self.gate.permitSite(self.allocator, one, picked.asking)) {
-                .permitted => return picked,
-                .refused => |why| {
-                    self.refusal = try fetch.mirrorRefusal(
-                        self.allocator,
-                        one,
-                        picked.asking.host,
-                        why,
-                    );
-                    return FetchRefused.FetchNotPermitted;
-                },
-            }
-        }
-
-        self.refusal = try fetch.unreadableRefusal(self.allocator, .{
-            .subject = one.subject,
-            .url = one.url,
-            .site = one.site,
-            .why = if (nameable) .mirror_every_host_denied else .mirror_not_nameable,
-        });
-        return FetchRefused.FetchNotPermitted;
-    }
-
-    fn chooseHashedMirror(self: *Host, mirrors: []const fetch.Mirror) anyerror![]const u8 {
-        for (mirrors) |mirror| {
-            const target = mirror.target orelse continue;
-            const asking = fetch.Fetch{
-                .subject = "the hashed mirrors of this build",
-                .url = mirror.url,
-                .host = target.host,
-                .port = target.port,
-            };
-            if (!self.gate.allowsByRule(asking)) continue;
-            switch (try self.gate.permitAll(self.allocator, &.{asking})) {
-                .permitted => return mirror.base,
-                .refused => break,
-            }
-        }
-        return fetch.hashed_mirrors_off;
-    }
-
-    fn buildPaths(
-        context: *anyopaque,
-        paths: []const []const u8,
-        _: ?backend.BuildSink,
-        _: backend.BuildMode,
-    ) anyerror!void {
-        const self: *Host = @ptrCast(@alignCast(context));
-        try self.askAboutFetches(paths[0]);
-
-        const built = try self.runner.runPinned(self.allocator, self.io, &.{
-            "build",
-            "--no-link",
-            "--print-out-paths",
-            self.derivation_outputs,
-        }, self.pins);
-        if (!built.succeeded()) {
-            self.said = provision.lastLine(built.stderr);
-            return NixRefused.NixRefusedTheBuild;
-        }
-        self.out_paths = try store.parsePathList(self.allocator, built.stdout);
-    }
-};
-
-fn fetchOfMirror(
-    site: fetch.MirrorSite,
-    mirror: fetch.Mirror,
-    target: fetch.Target,
-) fetch.Fetch {
-    return .{
-        .subject = site.subject,
-        .url = mirror.url,
-        .host = target.host,
-        .port = target.port,
-    };
-}
-
-pub const Request = struct {
-    derivation_path: []const u8,
-    installable: []const u8,
-    store_dir: ?[]const u8 = null,
-};
-
-pub const Built = struct {
-    provided: provision.Provided,
-    out_paths: []const []const u8,
-};
-
-pub const Answer = union(enum) {
-    built: Built,
-    refused: []const u8,
-};
-
-pub fn realise(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    runner: provision.Runner,
-    driver: *backend.Driver,
-    gate: fetch.Gate,
-    request: Request,
-) Error!Answer {
-    var host: Host = .{
-        .allocator = allocator,
-        .io = io,
-        .runner = runner,
-        .gate = gate,
-        .store_dir = request.store_dir,
-        .derivation_outputs = try std.fmt.allocPrint(
-            allocator,
-            "{s}^*",
-            .{request.derivation_path},
-        ),
-    };
-
-    driver.seam = host.seam();
-    defer driver.seam = backend.Seam.refusing;
-
-    driver.build(&.{request.derivation_path}, .normal) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.RunnerFailed => return error.RunnerFailed,
-        error.BuildRefused => return .{ .refused = try std.fmt.allocPrint(
-            allocator,
-            "{s} was not built, and nothing ran: {s}",
-            .{ request.installable, driver.lastError() orelse "the build was refused" },
-        ) },
-        NixRefused.NixRefusedTheBuild => return .{
-            .refused = try explainFailure(allocator, request.installable, host.said),
-        },
-        FetchRefused.FetchNotPermitted => return .{ .refused = try std.fmt.allocPrint(
-            allocator,
-            "{s} was not built and nothing was fetched: {s}",
-            .{ request.installable, host.refusal },
-        ) },
-        else => return error.RunnerFailed,
-    };
-
-    if (host.out_paths.len == 0) return .{ .refused = try std.fmt.allocPrint(
-        allocator,
-        "{s} was built and produced no output path, so there is nothing to use. Name an " ++
-            "attribute that is a package rather than one that builds nothing.",
-        .{request.installable},
-    ) };
-
-    var said: []const u8 = "";
-    const mounts = try provision.mountsFor(allocator, io, runner, host.out_paths, &said) orelse
-        return .{ .refused = try std.fmt.allocPrint(
-            allocator,
-            "{s} was built and what it needs could not be read, so it is not available. Nix " ++
-                "said: {s}",
-            .{ request.installable, said },
-        ) };
-
-    return .{ .built = .{
-        .provided = .{
-            .program = request.installable,
-            .installable = request.installable,
-            .bin_dirs = mounts.bin_dirs,
-            .store_paths = mounts.store_paths,
-        },
-        .out_paths = host.out_paths,
-    } };
-}
 
 pub fn requestRefusal(
     allocator: std.mem.Allocator,
@@ -806,221 +432,11 @@ pub fn writeRefusal(
     };
 }
 
-fn explainFailure(
-    allocator: std.mem.Allocator,
-    installable: []const u8,
-    said: []const u8,
-) std.mem.Allocator.Error![]u8 {
-    if (provision.saysNoDaemon(said)) return std.fmt.allocPrint(
-        allocator,
-        "the Nix daemon could not be reached, so {s} was not built and nothing else can be " ++
-            "either in this session. Do the work with what the toolchain already has, and tell " ++
-            "the user that a build is not available.",
-        .{installable},
-    );
-    if (provision.saysNoNetwork(said)) return std.fmt.allocPrint(
-        allocator,
-        "{s} could not be downloaded or built, and that is the machine rather than your " ++
-            "request. Do the work with what the toolchain already has.",
-        .{installable},
-    );
-    return std.fmt.allocPrint(
-        allocator,
-        "{s} was not built. Nix said: {s}",
-        .{ installable, said },
-    );
-}
-
-const AnsweringGate = struct {
-    gpa: std.mem.Allocator,
-    permitted: bool = true,
-    asked: std.ArrayList([]const u8) = .empty,
-    by_rule: []const []const u8 = &.{},
-    denied: []const []const u8 = &.{},
-    prompted: usize = 0,
-    site_asks: usize = 0,
-    site_action: [128]u8 = undefined,
-    site_action_len: usize = 0,
-    opaque_permitted: bool = true,
-    opaque_asks: usize = 0,
-    opaque_count: usize = 0,
-
-    fn deinit(self: *AnsweringGate) void {
-        for (self.asked.items) |one| self.gpa.free(one);
-        self.asked.deinit(self.gpa);
-    }
-
-    fn gate(self: *AnsweringGate) fetch.Gate {
-        return .{ .ptr = self, .vtable = &vtable };
-    }
-
-    const vtable: fetch.Gate.VTable = .{
-        .permit_all = permitAllFn,
-        .permit_opaque = permitOpaqueFn,
-        .rule_for = ruleForFn,
-        .permit_site = permitSiteFn,
-    };
-
-    fn permitSiteFn(
-        ptr: *anyopaque,
-        allocator: std.mem.Allocator,
-        site: fetch.MirrorSite,
-        chosen: fetch.Fetch,
-    ) std.mem.Allocator.Error!fetch.Verdict {
-        const self: *AnsweringGate = @ptrCast(@alignCast(ptr));
-        self.site_asks += 1;
-        self.prompted += 1;
-        try self.asked.append(self.gpa, try self.gpa.dupe(u8, chosen.host));
-
-        const name = std.fmt.bufPrint(&self.site_action, "nix.net.build.mirrors.{s}.{s}", .{
-            site.site,
-            &site.hash(),
-        }) catch return .{ .refused = "the mirror set could not be named" };
-        self.site_action_len = name.len;
-
-        if (self.permitted) return .permitted;
-        return .{ .refused = try std.fmt.allocPrint(
-            allocator,
-            "this project answers no for {s}",
-            .{name},
-        ) };
-    }
-
-    fn siteAction(self: *const AnsweringGate) []const u8 {
-        return self.site_action[0..self.site_action_len];
-    }
-
-    fn permitOpaqueFn(
-        ptr: *anyopaque,
-        allocator: std.mem.Allocator,
-        subjects: []const []const u8,
-    ) std.mem.Allocator.Error!fetch.Verdict {
-        const self: *AnsweringGate = @ptrCast(@alignCast(ptr));
-        self.opaque_asks += 1;
-        self.opaque_count = subjects.len;
-        if (self.opaque_permitted) return .permitted;
-        return .{ .refused = try allocator.dupe(u8, "this project answers deny for it") };
-    }
-
-    fn permitAllFn(
-        ptr: *anyopaque,
-        allocator: std.mem.Allocator,
-        wanted: []const fetch.Fetch,
-    ) std.mem.Allocator.Error!fetch.Verdict {
-        const self: *AnsweringGate = @ptrCast(@alignCast(ptr));
-
-        var refusing: ?fetch.Fetch = null;
-        for (wanted) |one| {
-            try self.asked.append(self.gpa, try self.gpa.dupe(u8, one.host));
-            if (ruleForFn(ptr, one) == .allow) continue;
-            if (refusing == null) refusing = one;
-        }
-        if (refusing == null) return .permitted;
-
-        self.prompted += 1;
-        if (self.permitted) return .permitted;
-        const one = refusing.?;
-        return .{ .refused = try std.fmt.allocPrint(
-            allocator,
-            "{s} fetches {s} from {s}, and this project allows no connection to it",
-            .{ one.subject, one.url, one.host },
-        ) };
-    }
-
-    fn ruleForFn(ptr: *anyopaque, one: fetch.Fetch) fetch.RuleAnswer {
-        const self: *AnsweringGate = @ptrCast(@alignCast(ptr));
-        for (self.by_rule) |host| {
-            if (std.mem.eql(u8, host, one.host)) return .allow;
-        }
-        for (self.denied) |host| {
-            if (std.mem.eql(u8, host, one.host)) return .deny;
-        }
-        return .unsettled;
-    }
-};
-
-const closure_that_fetches =
-    \\{"derivations":{"b-src.drv":{"env":{"url":"https://files.example.com/src.tar.gz"},
-    \\ "builder":"builtin:fetchurl","outputs":{"out":{"hash":"sha256-A","method":"flat"}}}}}
-;
-const closure_that_fetches_nothing =
-    \\{"derivations":{"a-top.drv":{"env":{"name":"top"},
-    \\ "outputs":{"out":{"path":"/nix/store/x-top"}}}}}
-;
-
 const testing = std.testing;
 
-const FakeRunner = struct {
-    gpa: std.mem.Allocator,
-    replies: []const Reply,
-    calls: usize = 0,
-    seen: std.ArrayList([]const []const u8) = .empty,
-    seen_pins: std.ArrayList(provision.Variable) = .empty,
-
-    const Reply = struct {
-        code: u8 = 0,
-        stdout: []const u8 = "",
-        stderr: []const u8 = "",
-    };
-
-    fn deinit(self: *FakeRunner) void {
-        for (self.seen.items) |args| {
-            for (args) |one| self.gpa.free(one);
-            self.gpa.free(args);
-        }
-        self.seen.deinit(self.gpa);
-        for (self.seen_pins.items) |one| {
-            self.gpa.free(one.name);
-            self.gpa.free(one.value);
-        }
-        self.seen_pins.deinit(self.gpa);
-    }
-
-    fn pin(self: *const FakeRunner, name: []const u8) ?[]const u8 {
-        for (self.seen_pins.items) |one| {
-            if (std.mem.eql(u8, one.name, name)) return one.value;
-        }
-        return null;
-    }
-
-    fn runner(self: *FakeRunner) provision.Runner {
-        return .{ .ptr = self, .vtable = &vtable };
-    }
-
-    const vtable = provision.Runner.VTable{ .run = runFn };
-
-    fn runFn(
-        ptr: *anyopaque,
-        allocator: std.mem.Allocator,
-        _: std.Io,
-        call: provision.Invocation,
-    ) provision.Error!proc.Output {
-        const self: *FakeRunner = @ptrCast(@alignCast(ptr));
-        const args = call.args;
-        const pins = call.pins;
-
-        const copy = try self.gpa.alloc([]const u8, args.len);
-        errdefer self.gpa.free(copy);
-        for (args, copy) |one, *slot| slot.* = try self.gpa.dupe(u8, one);
-        try self.seen.append(self.gpa, copy);
-
-        for (pins) |one| try self.seen_pins.append(self.gpa, .{
-            .name = try self.gpa.dupe(u8, one.name),
-            .value = try self.gpa.dupe(u8, one.value),
-        });
-
-        const reply = self.replies[self.calls];
-        self.calls += 1;
-        return .{
-            .term = .{ .exited = reply.code },
-            .stdout = try allocator.dupe(u8, reply.stdout),
-            .stderr = try allocator.dupe(u8, reply.stderr),
-        };
-    }
-};
-
-const example_drv = "/nix/store/00000000000000000000000000000000-example.drv";
+const hello_archive_hash = "0a430879c266f8b57f4092a0f935cf3facd48bbccde5760d4748ca405171e969";
 const example_out = "/nix/store/11111111111111111111111111111111-example";
+const example_drv = "/nix/store/00000000000000000000000000000000-example.drv";
 
 const RecordingWriter = struct {
     gpa: std.mem.Allocator,
@@ -1109,7 +525,6 @@ test "the request to one eval child ends with the expression and names each inpu
         .workspace_root = "/work",
         .installable = "/work#packages.default",
         .expression = "(builtins.getFlake \"/work\").\"packages\".\"default\"",
-        .nix_store_program = "/nix/store/ddd-nix/bin/nix-store",
         .answer_path = answer_inside,
         .inputs = &inputs,
         .max_object_bytes = 11,
@@ -1135,10 +550,6 @@ test "the request to one eval child ends with the expression and names each inpu
     try testing.expectEqualStrings("11", valueAfter(argv, "--max-object-bytes").?);
     try testing.expectEqualStrings("22", valueAfter(argv, "--max-session-bytes").?);
     try testing.expectEqualStrings("/work", valueAfter(argv, "--workspace").?);
-    try testing.expectEqualStrings(
-        "/nix/store/ddd-nix/bin/nix-store",
-        valueAfter(argv, "--nix-store").?,
-    );
     try testing.expectEqualStrings(answer_inside, valueAfter(argv, "--answer").?);
 }
 
@@ -1172,69 +583,6 @@ test "a child that answered nothing at all is a fault of Chock" {
     try testing.expect(derivedFrom("") == .unreadable);
     try testing.expect(derivedFrom("\n") == .unreadable);
 }
-
-test "the host is told to realise the derivation this session wrote, and never an installable" {
-    const gpa = testing.allocator;
-
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    var budget: Budget = .{};
-    var recording: RecordingWriter = .{ .gpa = gpa };
-    var writing: Writing = .{ .writer = recording.writer(), .budget = &budget };
-
-    var driver = backend.Driver.init(gpa, writing.seam());
-    defer driver.deinit();
-    try evaluateDerivation(gpa, &driver);
-
-    const drv = drvPathOf(&driver).?;
-    try testing.expect(driver.produced(drv));
-    try testing.expect(recording.objects != 0);
-
-    var fake = FakeRunner{ .gpa = gpa, .replies = &.{
-        .{ .stdout = closure_that_fetches_nothing },
-        .{ .stdout = example_out ++ "\n" },
-        .{ .stdout = example_out ++ "\n/nix/store/22222222222222222222222222222222-libc\n" },
-    } };
-    defer fake.deinit();
-
-    var gate = AnsweringGate{ .gpa = gpa };
-    defer gate.deinit();
-
-    const answer = try realise(arena, testing.io, fake.runner(), &driver, gate.gate(), .{
-        .derivation_path = drv,
-        .installable = "/work#packages.x86_64-linux.default",
-    });
-
-    try testing.expect(answer == .built);
-    const built = answer.built;
-    try testing.expectEqualStrings(example_out, built.out_paths[0]);
-    try testing.expectEqual(@as(usize, 2), built.provided.store_paths.len);
-    try testing.expectEqualStrings(example_out ++ "/bin", built.provided.bin_dirs[0]);
-
-    try testing.expectEqual(@as(usize, 0), gate.asked.items.len);
-
-    try testing.expectEqualStrings("derivation", fake.seen.items[0][0]);
-    try testing.expectEqualStrings("build", fake.seen.items[1][0]);
-    try testing.expectEqualStrings("--no-link", fake.seen.items[1][1]);
-    try testing.expectEqualStrings("--print-out-paths", fake.seen.items[1][2]);
-    const realised = fake.seen.items[1][3];
-    try testing.expect(std.mem.startsWith(u8, realised, drv));
-    try testing.expectEqualStrings("^*", realised[drv.len..]);
-    for (fake.seen.items[1]) |argument| {
-        try testing.expect(std.mem.indexOfScalar(u8, argument, '#') == null);
-    }
-    try testing.expectEqualStrings("path-info", fake.seen.items[2][0]);
-
-    try testing.expectEqualStrings("/work#packages.x86_64-linux.default", built.provided.installable);
-
-    try testing.expect(driver.seam.vtable.build_paths == null);
-}
-
-/// The archive hash and size of one regular file holding `hello`, which
-/// `nix-hash --type sha256` answers for the same file on disk.
-const hello_archive_hash = "0a430879c266f8b57f4092a0f935cf3facd48bbccde5760d4748ca405171e969";
 
 test "one object's record names its path, its archive hash and its references" {
     const gpa = testing.allocator;
@@ -1322,6 +670,13 @@ test "a tree is unpacked as files, and a truncated archive is refused" {
         WriteError.StoreObjectNotWritten,
         unpackArchive(arena, io, broken, probe_archive[0 .. probe_archive.len - 8]),
     );
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, std.fs.path.basename(broken), .{}));
+
+    try testing.expectError(
+        WriteError.StoreObjectNotWritten,
+        unpackArchive(arena, io, broken, probe_archive ++ archivePart("trailing")),
+    );
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, std.fs.path.basename(broken), .{}));
 }
 
 /// Entry `a` as a symlink to another directory, then entry `a` again as a
@@ -1410,90 +765,6 @@ test "the object cap refuses a write, and the session total refuses a later writ
     try testing.expect(std.mem.indexOf(u8, said, "max_session_bytes") != null);
 }
 
-fn drvPathOf(driver: *backend.Driver) ?[]const u8 {
-    var keys = driver.paths.keyIterator();
-    while (keys.next()) |key| {
-        if (std.mem.endsWith(u8, key.*, ".drv")) return key.*;
-    }
-    return null;
-}
-
-test "a build of a store path this session never produced is refused by name, and nix is never run" {
-    const gpa = testing.allocator;
-
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    var driver = backend.Driver.init(gpa, backend.Seam.refusing);
-    defer driver.deinit();
-
-    var fake = FakeRunner{ .gpa = gpa, .replies = &.{.{ .stdout = example_out ++ "\n" }} };
-    defer fake.deinit();
-
-    const answer = try realise(
-        arena,
-        testing.io,
-        fake.runner(),
-        &driver,
-        fetch.Gate.refusing,
-        .{
-            .derivation_path = example_drv,
-            .installable = "/work#packages.x86_64-linux.default",
-        },
-    );
-
-    try testing.expectEqual(@as(usize, 0), fake.calls);
-    try testing.expect(answer == .refused);
-    try testing.expect(std.mem.indexOf(u8, answer.refused, example_drv) != null);
-}
-
-test "a nix that refused the build answers one sentence, and the machine faults are told apart" {
-    const gpa = testing.allocator;
-
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    var budget: Budget = .{};
-    var recording: RecordingWriter = .{ .gpa = gpa };
-    var writing: Writing = .{ .writer = recording.writer(), .budget = &budget };
-
-    var driver = backend.Driver.init(gpa, writing.seam());
-    defer driver.deinit();
-    try evaluateDerivation(gpa, &driver);
-    const drv = drvPathOf(&driver).?;
-
-    var gate = AnsweringGate{ .gpa = gpa };
-    defer gate.deinit();
-
-    var fake = FakeRunner{ .gpa = gpa, .replies = &.{
-        .{ .stdout = closure_that_fetches_nothing },
-        .{ .code = 1, .stderr = "error: builder for '/nix/store/x.drv' failed with exit code 2" },
-    } };
-    defer fake.deinit();
-
-    const answer = try realise(arena, testing.io, fake.runner(), &driver, gate.gate(), .{
-        .derivation_path = drv,
-        .installable = "/work#packages.x86_64-linux.default",
-    });
-    try testing.expect(answer == .refused);
-    try testing.expect(std.mem.indexOf(u8, answer.refused, "failed with exit code 2") != null);
-
-    var no_daemon = FakeRunner{ .gpa = gpa, .replies = &.{
-        .{ .stdout = closure_that_fetches_nothing },
-        .{ .code = 1, .stderr = "error: cannot connect to socket at '/nix/var/nix/daemon-socket'" },
-    } };
-    defer no_daemon.deinit();
-
-    const stopped = try realise(arena, testing.io, no_daemon.runner(), &driver, gate.gate(), .{
-        .derivation_path = drv,
-        .installable = "/work#packages.x86_64-linux.default",
-    });
-    try testing.expect(stopped == .refused);
-    try testing.expect(std.mem.indexOf(u8, stopped.refused, "daemon could not be reached") != null);
-}
-
 test "the seam an evaluation runs against authorises no build and reads no store file" {
     const gpa = testing.allocator;
 
@@ -1511,493 +782,6 @@ test "the seam an evaluation runs against authorises no build and reads no store
         backend.Error.BuildRefused,
         driver.build(&.{example_drv}, .normal),
     );
-}
-
-test "a build whose fetch host nobody allowed is refused, and nix is never told to build" {
-    const gpa = testing.allocator;
-
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    var budget: Budget = .{};
-    var recording: RecordingWriter = .{ .gpa = gpa };
-    var writing: Writing = .{ .writer = recording.writer(), .budget = &budget };
-
-    var driver = backend.Driver.init(gpa, writing.seam());
-    defer driver.deinit();
-    try evaluateDerivation(gpa, &driver);
-    const drv = drvPathOf(&driver).?;
-
-    var gate = AnsweringGate{ .gpa = gpa, .permitted = false };
-    defer gate.deinit();
-
-    var fake = FakeRunner{ .gpa = gpa, .replies = &.{
-        .{ .stdout = closure_that_fetches },
-        .{ .stdout = example_out ++ "\n" },
-    } };
-    defer fake.deinit();
-
-    const answer = try realise(arena, testing.io, fake.runner(), &driver, gate.gate(), .{
-        .derivation_path = drv,
-        .installable = "/work#packages.x86_64-linux.default",
-    });
-
-    try testing.expect(answer == .refused);
-    try testing.expect(std.mem.indexOf(u8, answer.refused, "files.example.com") != null);
-    try testing.expect(std.mem.indexOf(u8, answer.refused, "b-src.drv") != null);
-
-    try testing.expectEqual(@as(usize, 1), fake.calls);
-    try testing.expectEqualStrings("derivation", fake.seen.items[0][0]);
-    try testing.expectEqualStrings("show", fake.seen.items[0][1]);
-
-    try testing.expectEqual(@as(usize, 1), gate.asked.items.len);
-    try testing.expectEqualStrings("files.example.com", gate.asked.items[0]);
-}
-
-test "a build whose fetch host is allowed runs, and the host was asked about first" {
-    const gpa = testing.allocator;
-
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    var budget: Budget = .{};
-    var recording: RecordingWriter = .{ .gpa = gpa };
-    var writing: Writing = .{ .writer = recording.writer(), .budget = &budget };
-
-    var driver = backend.Driver.init(gpa, writing.seam());
-    defer driver.deinit();
-    try evaluateDerivation(gpa, &driver);
-    const drv = drvPathOf(&driver).?;
-
-    var gate = AnsweringGate{ .gpa = gpa, .permitted = true };
-    defer gate.deinit();
-
-    var fake = FakeRunner{ .gpa = gpa, .replies = &.{
-        .{ .stdout = closure_that_fetches },
-        .{ .stdout = example_out ++ "\n" },
-        .{ .stdout = example_out ++ "\n" },
-    } };
-    defer fake.deinit();
-
-    const answer = try realise(arena, testing.io, fake.runner(), &driver, gate.gate(), .{
-        .derivation_path = drv,
-        .installable = "/work#packages.x86_64-linux.default",
-    });
-
-    try testing.expect(answer == .built);
-    try testing.expectEqualStrings(example_out, answer.built.out_paths[0]);
-    try testing.expectEqual(@as(usize, 1), gate.asked.items.len);
-    try testing.expectEqualStrings("files.example.com", gate.asked.items[0]);
-    try testing.expectEqualStrings("build", fake.seen.items[1][0]);
-}
-
-test "a fixed output derivation with a scheme nothing can name refuses the build" {
-    const gpa = testing.allocator;
-
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    var budget: Budget = .{};
-    var recording: RecordingWriter = .{ .gpa = gpa };
-    var writing: Writing = .{ .writer = recording.writer(), .budget = &budget };
-
-    var driver = backend.Driver.init(gpa, writing.seam());
-    defer driver.deinit();
-    try evaluateDerivation(gpa, &driver);
-    const drv = drvPathOf(&driver).?;
-
-    var gate = AnsweringGate{ .gpa = gpa, .permitted = true };
-    defer gate.deinit();
-
-    var fake = FakeRunner{ .gpa = gpa, .replies = &.{
-        .{
-            .stdout =
-            \\{"derivations":{"b-src.drv":{"env":{"url":"s3://files.example.com/src.tar.gz"},
-            \\ "builder":"builtin:fetchurl","outputs":{"out":{"hash":"sha256-A"}}}}}
-            ,
-        },
-        .{ .stdout = example_out ++ "\n" },
-    } };
-    defer fake.deinit();
-
-    const answer = try realise(arena, testing.io, fake.runner(), &driver, gate.gate(), .{
-        .derivation_path = drv,
-        .installable = "/work#packages.x86_64-linux.default",
-    });
-
-    try testing.expect(answer == .refused);
-    try testing.expect(std.mem.indexOf(u8, answer.refused, "s3://files.example.com") != null);
-    try testing.expectEqual(@as(usize, 1), fake.calls);
-    try testing.expectEqual(@as(usize, 0), gate.asked.items.len);
-}
-
-fn writeMirrorsList(allocator: std.mem.Allocator, tmp: *std.testing.TmpDir) ![]u8 {
-    try tmp.dir.writeFile(testing.io, .{
-        .sub_path = "mirrors-list",
-        .data = fetch.nixpkgs_mirrors_sample,
-    });
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const len = try tmp.dir.realPath(testing.io, &buffer);
-    return std.fmt.allocPrint(allocator, "{s}/mirrors-list", .{buffer[0..len]});
-}
-
-fn closureFetchingAMirror(allocator: std.mem.Allocator, mirrors_path: []const u8) ![]u8 {
-    return std.fmt.allocPrint(
-        allocator,
-        \\{{"derivations":{{"b-src.drv":{{"env":{{"out":"/nix/store/x-src"}},
-        \\ "builder":"builtin:fetchurl","outputs":{{"out":{{"hash":"sha256-A","method":"flat"}}}},
-        \\ "structuredAttrs":{{"urls":["mirror://gnu/hello/hello-2.12.3.tar.gz"],
-        \\ "mirrorsFile":"{s}"}}}}}}}}
-    ,
-        .{mirrors_path},
-    );
-}
-
-const MirrorCase = struct {
-    budget: Budget = .{},
-    recording: RecordingWriter,
-    writing: Writing = undefined,
-    driver: backend.Driver = undefined,
-    tmp: std.testing.TmpDir,
-    drv: []const u8 = "",
-    store: []const u8 = "",
-    closure: []u8 = "",
-
-    fn start(gpa: std.mem.Allocator, arena: std.mem.Allocator) !*MirrorCase {
-        const self = try arena.create(MirrorCase);
-        self.* = .{ .recording = .{ .gpa = gpa }, .tmp = std.testing.tmpDir(.{}) };
-        self.writing = .{ .writer = self.recording.writer(), .budget = &self.budget };
-        self.driver = backend.Driver.init(gpa, self.writing.seam());
-        try evaluateDerivation(gpa, &self.driver);
-        self.drv = drvPathOf(&self.driver).?;
-        const mirrors_path = try writeMirrorsList(arena, &self.tmp);
-        self.store = std.fs.path.dirname(mirrors_path).?;
-        self.closure = try closureFetchingAMirror(arena, mirrors_path);
-        return self;
-    }
-
-    fn deinit(self: *MirrorCase) void {
-        self.driver.deinit();
-        self.tmp.cleanup();
-    }
-};
-
-test "the mirror a rule already permits is the one taken, and nobody is asked about the site" {
-    const gpa = testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    var case = try MirrorCase.start(gpa, arena);
-    defer case.deinit();
-
-    var gate = AnsweringGate{
-        .gpa = gpa,
-        .permitted = false,
-        .by_rule = &.{"mirrors.kernel.org"},
-    };
-    defer gate.deinit();
-
-    var fake = FakeRunner{ .gpa = gpa, .replies = &.{
-        .{ .stdout = case.closure },
-        .{ .stdout = example_out ++ "\n" },
-        .{ .stdout = example_out ++ "\n" },
-    } };
-    defer fake.deinit();
-
-    const answer = try realise(arena, testing.io, fake.runner(), &case.driver, gate.gate(), .{
-        .derivation_path = case.drv,
-        .store_dir = case.store,
-        .installable = "/work#packages.x86_64-linux.default",
-    });
-
-    try testing.expect(answer == .built);
-    try testing.expectEqual(@as(usize, 0), gate.prompted);
-    try testing.expectEqualStrings(
-        "https://mirrors.kernel.org/gnu/",
-        fake.pin("NIX_MIRRORS_gnu").?,
-    );
-}
-
-test "with no rule the first mirror that can be named is asked about, and a no names the site" {
-    const gpa = testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    var case = try MirrorCase.start(gpa, arena);
-    defer case.deinit();
-
-    var gate = AnsweringGate{ .gpa = gpa, .permitted = false };
-    defer gate.deinit();
-
-    var fake = FakeRunner{ .gpa = gpa, .replies = &.{
-        .{ .stdout = case.closure },
-        .{ .stdout = example_out ++ "\n" },
-        .{ .stdout = example_out ++ "\n" },
-    } };
-    defer fake.deinit();
-
-    const answer = try realise(arena, testing.io, fake.runner(), &case.driver, gate.gate(), .{
-        .derivation_path = case.drv,
-        .store_dir = case.store,
-        .installable = "/work#packages.x86_64-linux.default",
-    });
-
-    try testing.expect(answer == .refused);
-    try testing.expectEqual(@as(usize, 1), gate.asked.items.len);
-    try testing.expectEqualStrings("ftpmirror.gnu.org", gate.asked.items[0]);
-    try testing.expect(std.mem.indexOf(u8, answer.refused, "gnu") != null);
-    try testing.expect(std.mem.indexOf(u8, answer.refused, "ftpmirror.gnu.org") != null);
-    try testing.expectEqual(@as(usize, 1), fake.calls);
-}
-
-test "the environment nix is given pins the site to the allowed mirror and nothing else" {
-    const gpa = testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    var case = try MirrorCase.start(gpa, arena);
-    defer case.deinit();
-
-    var gate = AnsweringGate{ .gpa = gpa, .permitted = true };
-    defer gate.deinit();
-
-    var fake = FakeRunner{ .gpa = gpa, .replies = &.{
-        .{ .stdout = case.closure },
-        .{ .stdout = example_out ++ "\n" },
-        .{ .stdout = example_out ++ "\n" },
-    } };
-    defer fake.deinit();
-
-    const answer = try realise(arena, testing.io, fake.runner(), &case.driver, gate.gate(), .{
-        .derivation_path = case.drv,
-        .store_dir = case.store,
-        .installable = "/work#packages.x86_64-linux.default",
-    });
-
-    try testing.expect(answer == .built);
-    try testing.expectEqual(@as(usize, 2), fake.seen_pins.items.len);
-    try testing.expectEqualStrings(
-        "https://ftpmirror.gnu.org/",
-        fake.pin("NIX_MIRRORS_gnu").?,
-    );
-}
-
-test "the hashed mirrors are turned off unless a rule allows their own host" {
-    const gpa = testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    {
-        var case = try MirrorCase.start(gpa, arena);
-        defer case.deinit();
-
-        var gate = AnsweringGate{ .gpa = gpa, .permitted = true };
-        defer gate.deinit();
-
-        var fake = FakeRunner{ .gpa = gpa, .replies = &.{
-            .{ .stdout = case.closure },
-            .{ .stdout = example_out ++ "\n" },
-            .{ .stdout = example_out ++ "\n" },
-        } };
-        defer fake.deinit();
-
-        const answer = try realise(arena, testing.io, fake.runner(), &case.driver, gate.gate(), .{
-            .derivation_path = case.drv,
-            .store_dir = case.store,
-            .installable = "/work#a",
-        });
-        try testing.expect(answer == .built);
-        try testing.expectEqualStrings(
-            fetch.hashed_mirrors_off,
-            fake.pin("NIX_HASHED_MIRRORS").?,
-        );
-        try testing.expect(fetch.hashed_mirrors_off.len != 0);
-    }
-
-    {
-        var case = try MirrorCase.start(gpa, arena);
-        defer case.deinit();
-
-        var gate = AnsweringGate{
-            .gpa = gpa,
-            .permitted = true,
-            .by_rule = &.{"tarballs.nixos.org"},
-        };
-        defer gate.deinit();
-
-        var fake = FakeRunner{ .gpa = gpa, .replies = &.{
-            .{ .stdout = case.closure },
-            .{ .stdout = example_out ++ "\n" },
-            .{ .stdout = example_out ++ "\n" },
-        } };
-        defer fake.deinit();
-
-        const answer = try realise(arena, testing.io, fake.runner(), &case.driver, gate.gate(), .{
-            .derivation_path = case.drv,
-            .store_dir = case.store,
-            .installable = "/work#a",
-        });
-        try testing.expect(answer == .built);
-        try testing.expectEqualStrings(
-            "https://tarballs.nixos.org",
-            fake.pin("NIX_HASHED_MIRRORS").?,
-        );
-    }
-}
-
-test "a closure that reads no mirrors file pins nothing at all" {
-    const gpa = testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    var budget: Budget = .{};
-    var recording: RecordingWriter = .{ .gpa = gpa };
-    var writing: Writing = .{ .writer = recording.writer(), .budget = &budget };
-
-    var driver = backend.Driver.init(gpa, writing.seam());
-    defer driver.deinit();
-    try evaluateDerivation(gpa, &driver);
-    const drv = drvPathOf(&driver).?;
-
-    var gate = AnsweringGate{ .gpa = gpa, .permitted = true };
-    defer gate.deinit();
-
-    var fake = FakeRunner{ .gpa = gpa, .replies = &.{
-        .{ .stdout = closure_that_fetches },
-        .{ .stdout = example_out ++ "\n" },
-        .{ .stdout = example_out ++ "\n" },
-    } };
-    defer fake.deinit();
-
-    const answer = try realise(arena, testing.io, fake.runner(), &driver, gate.gate(), .{
-        .derivation_path = drv,
-        .installable = "/work#a",
-    });
-
-    try testing.expect(answer == .built);
-    try testing.expectEqual(@as(usize, 0), fake.seen_pins.items.len);
-}
-
-const closure_that_fetches_opaquely =
-    \\{"derivations":{"b-zig-deps.drv":{"env":{"name":"b"},
-    \\ "outputs":{"out":{"hash":"sha256-A","method":"recursive"}}}}}
-;
-const closure_with_three_opaque_fetches =
-    \\{"derivations":{
-    \\ "b-zig-deps.drv":{"env":{"name":"b"},"outputs":{"out":{"hash":"sha256-A"}}},
-    \\ "c-npm-deps.drv":{"env":{"name":"c"},"outputs":{"out":{"hash":"sha256-B"}}},
-    \\ "d-cargo-vendor.drv":{"env":{"name":"d"},"outputs":{"out":{"hash":"sha256-C"}}}
-    \\}}
-;
-
-fn realiseClosure(
-    arena: std.mem.Allocator,
-    fake: *FakeRunner,
-    gate: *AnsweringGate,
-    driver: *backend.Driver,
-) !Answer {
-    return realise(arena, testing.io, fake.runner(), driver, gate.gate(), .{
-        .derivation_path = drvPathOf(driver).?,
-        .installable = "/work#packages.x86_64-linux.default",
-    });
-}
-
-test "a build that fetches with no url asks once, and a no names a derivation" {
-    const gpa = testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    var budget: Budget = .{};
-    var recording: RecordingWriter = .{ .gpa = gpa };
-    var writing: Writing = .{ .writer = recording.writer(), .budget = &budget };
-
-    var driver = backend.Driver.init(gpa, writing.seam());
-    defer driver.deinit();
-    try evaluateDerivation(gpa, &driver);
-
-    var gate = AnsweringGate{ .gpa = gpa, .opaque_permitted = false };
-    defer gate.deinit();
-
-    var fake = FakeRunner{ .gpa = gpa, .replies = &.{
-        .{ .stdout = closure_with_three_opaque_fetches },
-        .{ .stdout = example_out ++ "\n" },
-    } };
-    defer fake.deinit();
-
-    const answer = try realiseClosure(arena, &fake, &gate, &driver);
-
-    try testing.expect(answer == .refused);
-    try testing.expectEqual(@as(usize, 1), gate.opaque_asks);
-    try testing.expectEqual(@as(usize, 3), gate.opaque_count);
-    try testing.expect(std.mem.indexOf(u8, answer.refused, "deps.drv") != null);
-    try testing.expect(std.mem.indexOf(u8, answer.refused, "3 derivations") != null);
-    try testing.expectEqual(@as(usize, 1), fake.calls);
-    try testing.expectEqualStrings("derivation", fake.seen.items[0][0]);
-    try testing.expectEqual(@as(usize, 0), gate.asked.items.len);
-}
-
-test "a yes to a fetch with no url builds, and a closure with none never asks it" {
-    const gpa = testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    {
-        var budget: Budget = .{};
-        var recording: RecordingWriter = .{ .gpa = gpa };
-        var writing: Writing = .{ .writer = recording.writer(), .budget = &budget };
-        var driver = backend.Driver.init(gpa, writing.seam());
-        defer driver.deinit();
-        try evaluateDerivation(gpa, &driver);
-
-        var gate = AnsweringGate{ .gpa = gpa, .opaque_permitted = true };
-        defer gate.deinit();
-
-        var fake = FakeRunner{ .gpa = gpa, .replies = &.{
-            .{ .stdout = closure_that_fetches_opaquely },
-            .{ .stdout = example_out ++ "\n" },
-            .{ .stdout = example_out ++ "\n" },
-        } };
-        defer fake.deinit();
-
-        const answer = try realiseClosure(arena, &fake, &gate, &driver);
-        try testing.expect(answer == .built);
-        try testing.expectEqual(@as(usize, 1), gate.opaque_asks);
-    }
-
-    {
-        var budget: Budget = .{};
-        var recording: RecordingWriter = .{ .gpa = gpa };
-        var writing: Writing = .{ .writer = recording.writer(), .budget = &budget };
-        var driver = backend.Driver.init(gpa, writing.seam());
-        defer driver.deinit();
-        try evaluateDerivation(gpa, &driver);
-
-        var gate = AnsweringGate{ .gpa = gpa, .opaque_permitted = false };
-        defer gate.deinit();
-
-        var fake = FakeRunner{ .gpa = gpa, .replies = &.{
-            .{ .stdout = closure_that_fetches },
-            .{ .stdout = example_out ++ "\n" },
-            .{ .stdout = example_out ++ "\n" },
-        } };
-        defer fake.deinit();
-
-        const answer = try realiseClosure(arena, &fake, &gate, &driver);
-        try testing.expect(answer == .built);
-        try testing.expectEqual(@as(usize, 0), gate.opaque_asks);
-        try testing.expectEqual(@as(usize, 1), gate.asked.items.len);
-        try testing.expectEqualStrings("files.example.com", gate.asked.items[0]);
-    }
 }
 
 test "an output larger than this session reads is named as that, not as a failed evaluation" {

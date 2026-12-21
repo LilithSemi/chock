@@ -2,8 +2,7 @@
 //!
 //! The evaluation happens in this process, through fix. The build that follows
 //! it does not: the environment is what `$stdenv/setup` and the shellHook leave
-//! behind, so something has to run them, and that is a `nix build` of a
-//! derivation fix evaluated and wrote to the store.
+//! behind. The store daemon realizes the derivation Fix wrote to the store.
 
 const std = @import("std");
 const inputs = @import("inputs.zig");
@@ -13,10 +12,13 @@ const diagnostic = @import("diagnostic.zig");
 pub const Diagnostic = diagnostic.Diagnostic;
 const eval = @import("eval.zig");
 const proc = @import("proc.zig");
+const store = @import("store.zig");
+const nix_daemon = @import("nix").daemon;
 
 pub const Error = proc.Error || error{
     EvalFailed,
     DevEnvFailed,
+    UnsupportedStoreRemote,
 };
 
 const base_keys = [_][]const u8{
@@ -217,7 +219,6 @@ fn namesOutput(outputs: []const derivation.DrvOutput, name: []const u8) bool {
 pub const EvalOptions = struct {
     project_root: []const u8,
     shell_name: ?[]const u8 = null,
-    nix_program: []const u8,
     host_env: *const std.process.Environ.Map,
     proxy: ?[]const u8 = null,
     diag: ?diagnostic.Sink = null,
@@ -227,6 +228,17 @@ pub const EvalOptions = struct {
 /// in this process. A refusal names what refused, and never falls back to a
 /// `nix` evaluation.
 pub fn evaluate(allocator: std.mem.Allocator, io: std.Io, options: EvalOptions) Error![]u8 {
+    var daemon_fault: ?nix_daemon.Diagnostic = null;
+    defer if (daemon_fault) |*fault| fault.deinit(allocator);
+    var daemon = store.connectHost(
+        allocator,
+        io,
+        options.host_env,
+        options.host_env.get("NIX_STORE_DIR") orelse store.default_prefix,
+        &daemon_fault,
+    ) catch |err| return buildRefusal(options.diag, daemon_fault, err);
+    defer daemon.deinit();
+
     const daemon_socket = try daemonSocketOf(allocator, options.host_env);
     defer if (daemon_socket) |uri| allocator.free(uri);
 
@@ -317,9 +329,8 @@ pub fn evaluate(allocator: std.mem.Allocator, io: std.Io, options: EvalOptions) 
         else => return refuseStore(options.diag, &session, "the get-env derivation could not be written to the store", err),
     };
 
-    var build_options = options;
-    if (fetch_env) |*env| build_options.host_env = env;
-    try buildOutput(scratch, io, build_options, computed.drv_path);
+    daemon.realizeDerivation(allocator, computed.drv_path, .{ .named = &.{"out"} }, &daemon_fault) catch |err|
+        return buildRefusal(options.diag, daemon_fault, err);
 
     const dump = session.engine.readStorePathFile(io, allocator, out_path) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -328,40 +339,23 @@ pub fn evaluate(allocator: std.mem.Allocator, io: std.Io, options: EvalOptions) 
     return dump;
 }
 
-/// `nix build` of the one output the get-env derivation has. This is the build,
-/// and the only `nix` process the dev environment still needs.
-fn buildOutput(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    options: EvalOptions,
-    drv_path: []const u8,
-) Error!void {
-    const installable = try std.fmt.allocPrint(allocator, "{s}^out", .{drv_path});
-
-    var output = try proc.run(allocator, io, .{
-        .argv = &.{ options.nix_program, "build", "--no-link", installable },
-        .env = options.host_env,
-        .cwd = options.project_root,
-        .max_output_bytes = max_build_output_bytes,
-        .diag = options.diag,
-    });
-    defer output.deinit(allocator);
-
-    if (!output.succeeded()) {
-        try diagnostic.noteRefusal(options.diag, .dev_env_build, output.stderr);
-        return error.DevEnvFailed;
-    }
+fn buildRefusal(diag: ?diagnostic.Sink, fault: ?nix_daemon.Diagnostic, err: anyerror) Error {
+    if (err == error.OutOfMemory) return error.OutOfMemory;
+    diagnostic.noteRefusal(diag, .dev_env_build, if (fault) |value| value.message else @errorName(err)) catch
+        return error.OutOfMemory;
+    return if (err == error.UnsupportedStoreRemote) error.UnsupportedStoreRemote else error.DevEnvFailed;
 }
-
-const max_build_output_bytes: usize = 1024 * 1024;
 
 /// The store URI for the daemon this machine names, or null to leave the
 /// evaluator's own default. fix takes a URI rather than a path, so a bare
 /// socket path is tagged here.
-fn daemonSocketOf(
+pub fn daemonSocketOf(
     allocator: std.mem.Allocator,
     host_env: *const std.process.Environ.Map,
 ) std.mem.Allocator.Error!?[]u8 {
+    if (host_env.get("NIX_REMOTE")) |remote| {
+        if (std.mem.startsWith(u8, remote, "unix:///")) return try allocator.dupe(u8, remote);
+    }
     const socket = host_env.get("NIX_DAEMON_SOCKET_PATH") orelse return null;
     if (socket.len == 0) return null;
     if (!std.fs.path.isAbsolute(socket)) return try allocator.dupe(u8, socket);

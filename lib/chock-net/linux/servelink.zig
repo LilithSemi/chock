@@ -9,11 +9,11 @@
 //! listening is the agent's own server.
 
 const std = @import("std");
+const packet = @import("packet.zig");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 const posix = std.posix;
 
-const netbroker = @import("netbroker.zig");
 const router = @import("router.zig");
 
 pub const request_magic: u32 = 0x31565243;
@@ -39,30 +39,8 @@ pub const SendError = error{ChannelGone};
 /// of `handle` and closes it: a descriptor sent this way is duplicated.
 pub fn send(channel_fd: posix.fd_t, port: u16, handle: posix.fd_t) SendError!void {
     std.debug.assert(port != 0);
-    var request = Request{ .port = port };
-    var iov = [1]posix.iovec_const{.{ .base = @ptrCast(&request), .len = @sizeOf(Request) }};
-
-    var control: [netbroker.control_bytes]u8 align(@alignOf(linux.cmsghdr)) = @splat(0);
-    const header: *linux.cmsghdr = @ptrCast(&control);
-    header.* = .{
-        .len = netbroker.cmsg_len,
-        .level = linux.SOL.SOCKET,
-        .type = 0x01, // SCM_RIGHTS
-    };
-    @memcpy(control[netbroker.cmsg_data_offset..][0..@sizeOf(i32)], std.mem.asBytes(&handle));
-
-    const message = linux.msghdr_const{
-        .name = null,
-        .namelen = 0,
-        .iov = &iov,
-        .iovlen = 1,
-        .control = &control,
-        .controllen = netbroker.control_bytes,
-        .flags = 0,
-    };
-
-    const rc = linux.sendmsg(channel_fd, &message, linux.MSG.NOSIGNAL);
-    if (linux.errno(rc) != .SUCCESS or rc != @sizeOf(Request)) return error.ChannelGone;
+    const request = Request{ .port = port };
+    if (!packet.send(channel_fd, std.mem.asBytes(&request), handle)) return error.ChannelGone;
 }
 
 pub const Outcome = union(enum) {
@@ -75,28 +53,13 @@ pub const Outcome = union(enum) {
 /// the descriptor that came with it rather than leaking it into the helper.
 pub fn receive(channel_fd: posix.fd_t) Outcome {
     var request: Request = undefined;
-    var iov = [1]posix.iovec{.{ .base = @ptrCast(&request), .len = @sizeOf(Request) }};
-    var control: [netbroker.control_bytes]u8 align(@alignOf(linux.cmsghdr)) = @splat(0);
-    var message = linux.msghdr{
-        .name = null,
-        .namelen = 0,
-        .iov = &iov,
-        .iovlen = 1,
-        .control = &control,
-        .controllen = netbroker.control_bytes,
-        .flags = 0,
+    const received = switch (packet.receive(channel_fd, std.mem.asBytes(&request), true)) {
+        .packet => |message| message,
+        .nothing => return .nothing,
+        .peer_gone => return .peer_gone,
     };
-
-    const rc = linux.recvmsg(channel_fd, &message, 0);
-    switch (linux.errno(rc)) {
-        .SUCCESS => {},
-        .AGAIN, .INTR => return .nothing,
-        else => return .peer_gone,
-    }
-    if (rc == 0) return .peer_gone;
-
-    const handle = netbroker.firstReceivedFd(&message, &control);
-    if (rc != @sizeOf(Request) or request.magic != request_magic or request.port == 0) {
+    const handle = received.handle;
+    if (received.len != @sizeOf(Request) or request.magic != request_magic or request.port == 0) {
         if (handle) |one| _ = linux.close(one);
         return .nothing;
     }

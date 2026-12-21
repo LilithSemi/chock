@@ -17,8 +17,6 @@ const Scratchpad = harness.Scratchpad;
 const ToolchainCache = harness.ToolchainCache;
 const allowScratchCleanup = harness.allowScratchCleanup;
 const argvJson = harness.argvJson;
-const captureRefs = harness.captureRefs;
-const countRealObjects = harness.countRealObjects;
 const findOnHostPath = harness.findOnHostPath;
 const hostHasTrustStore = harness.hostHasTrustStore;
 const runToolCall = harness.runToolCall;
@@ -28,14 +26,9 @@ const testing = std.testing;
 
 test "run_command runs in the workspace and returns what the program wrote" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     const ov = workspace.kind.overlay;
     const hello_path = try std.fs.path.join(allocator, &.{ ov.project, "hello.txt" });
@@ -45,7 +38,7 @@ test "run_command runs in the workspace and returns what the program wrote" {
     var root_tmp = std.testing.tmpDir(.{});
     defer root_tmp.cleanup();
 
-    var outcome = try runToolCall(allocator, &workspace, root_tmp, "run_command", "{\"argv\":[\"cat\",\"hello.txt\"]}");
+    var outcome = try runToolCall(allocator, workspace, root_tmp, "run_command", "{\"argv\":[\"cat\",\"hello.txt\"]}");
     defer outcome.deinit(allocator);
 
     try std.testing.expectEqual(@as(?u8, null), outcome.fault);
@@ -64,14 +57,9 @@ test "run_command cannot reach the home directory" {
     // Do not add a `startsWith(home, "/home/")` check: it removed coverage on hosts that put it elsewhere.
     _ = std.Io.Dir.cwd().statFile(std.testing.io, home, .{}) catch return error.SkipZigTest;
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     var root_tmp = std.testing.tmpDir(.{});
     defer root_tmp.cleanup();
@@ -79,7 +67,7 @@ test "run_command cannot reach the home directory" {
     const arguments = try std.fmt.allocPrint(allocator, "{{\"argv\":[\"cat\",\"{s}\"]}}", .{home});
     defer allocator.free(arguments);
 
-    var outcome = try runToolCall(allocator, &workspace, root_tmp, "run_command", arguments);
+    var outcome = try runToolCall(allocator, workspace, root_tmp, "run_command", arguments);
     defer outcome.deinit(allocator);
 
     try std.testing.expectEqual(@as(?u8, null), outcome.fault);
@@ -94,21 +82,16 @@ test "run_command cannot reach the home directory" {
 
 test "run_command reports a failure with the exit status and the output" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     var root_tmp = std.testing.tmpDir(.{});
     defer root_tmp.cleanup();
 
     var outcome = try runToolCall(
         allocator,
-        &workspace,
+        workspace,
         root_tmp,
         "run_command",
         "{\"argv\":[\"cat\",\"does-not-exist.txt\"]}",
@@ -123,14 +106,9 @@ test "run_command reports a failure with the exit status and the output" {
 
 test "a launcher with an absolute path to a shell does not produce a shell" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     const shell = (try findOnHostPath(allocator, "bash")) orelse return error.SkipZigTest;
     defer allocator.free(shell);
@@ -154,7 +132,7 @@ test "a launcher with an absolute path to a shell does not produce a shell" {
         var root_tmp = std.testing.tmpDir(.{});
         defer root_tmp.cleanup();
 
-        var outcome = try runToolCall(allocator, &workspace, root_tmp, "run_command", arguments);
+        var outcome = try runToolCall(allocator, workspace, root_tmp, "run_command", arguments);
         defer outcome.deinit(allocator);
 
         try std.testing.expectEqual(@as(?u8, null), outcome.fault);
@@ -162,21 +140,16 @@ test "a launcher with an absolute path to a shell does not produce a shell" {
         try std.testing.expect(std.mem.indexOf(u8, outcome.output, "BYPASS-WORKED") == null);
         try std.testing.expect(std.mem.indexOf(u8, outcome.output, "PIPES") == null);
         try std.testing.expect(std.mem.indexOf(u8, outcome.output, prefix[0]) != null);
-        try std.testing.expect(std.mem.indexOf(u8, outcome.output, "\"git\",\"status\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, outcome.output, "\"ls\",\"-l\"") != null);
     }
 }
 
 test "find -exec does not produce a shell, and an ordinary find still runs" {
     // `find` execs the program in `-exec` itself, so every check reads `argv[0]`, which is `find`.
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     const shell = (try findOnHostPath(allocator, "bash")) orelse return error.SkipZigTest;
     defer allocator.free(shell);
@@ -192,7 +165,7 @@ test "find -exec does not produce a shell, and an ordinary find still runs" {
         var root_tmp = std.testing.tmpDir(.{});
         defer root_tmp.cleanup();
 
-        var outcome = try runToolCall(allocator, &workspace, root_tmp, "run_command", arguments);
+        var outcome = try runToolCall(allocator, workspace, root_tmp, "run_command", arguments);
         defer outcome.deinit(allocator);
 
         try std.testing.expectEqual(@as(?u8, null), outcome.fault);
@@ -211,7 +184,7 @@ test "find -exec does not produce a shell, and an ordinary find still runs" {
         var root_tmp = std.testing.tmpDir(.{});
         defer root_tmp.cleanup();
 
-        var outcome = try runToolCall(allocator, &workspace, root_tmp, "run_command", arguments);
+        var outcome = try runToolCall(allocator, workspace, root_tmp, "run_command", arguments);
         defer outcome.deinit(allocator);
 
         try std.testing.expectEqual(@as(?u8, null), outcome.fault);
@@ -225,14 +198,9 @@ test "find -exec does not produce a shell, and an ordinary find still runs" {
 
 test "a tool result that is too large is truncated and says so" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     const ov = workspace.kind.overlay;
     const big_path = try std.fs.path.join(allocator, &.{ ov.project, "big.txt" });
@@ -255,7 +223,7 @@ test "a tool result that is too large is truncated and says so" {
     var root_tmp = std.testing.tmpDir(.{});
     defer root_tmp.cleanup();
 
-    var outcome = try runToolCall(allocator, &workspace, root_tmp, "run_command", "{\"argv\":[\"cat\",\"big.txt\"]}");
+    var outcome = try runToolCall(allocator, workspace, root_tmp, "run_command", "{\"argv\":[\"cat\",\"big.txt\"]}");
     defer outcome.deinit(allocator);
 
     try std.testing.expectEqual(@as(?u8, null), outcome.fault);
@@ -267,14 +235,9 @@ test "a tool result that is too large is truncated and says so" {
 test "a command that writes far more than any buffer does not deadlock" {
     // A program that writes more than the pipe holds blocks on its own write while the parent waits to reap it.
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     const ov = workspace.kind.overlay;
     const huge_path = try std.fs.path.join(allocator, &.{ ov.project, "huge.txt" });
@@ -297,7 +260,7 @@ test "a command that writes far more than any buffer does not deadlock" {
     defer root_tmp.cleanup();
 
     // Returning at all is the proof: Zig's test runner carries no per test timeout.
-    var outcome = try runToolCall(allocator, &workspace, root_tmp, "run_command", "{\"argv\":[\"cat\",\"huge.txt\"]}");
+    var outcome = try runToolCall(allocator, workspace, root_tmp, "run_command", "{\"argv\":[\"cat\",\"huge.txt\"]}");
     defer outcome.deinit(allocator);
 
     try std.testing.expectEqual(@as(?u8, null), outcome.fault);
@@ -309,21 +272,16 @@ test "a command that writes far more than any buffer does not deadlock" {
 test "a command that outlives its timeout is stopped and says so" {
     // 300 ms is longer than the fork this call needs and shorter than the 5 second sleep it kills.
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     var root_tmp = std.testing.tmpDir(.{});
     defer root_tmp.cleanup();
 
     var outcome = try runToolCallWith(
         allocator,
-        &workspace,
+        workspace,
         root_tmp,
         "run_command",
         "{\"argv\":[\"sleep\",\"5\"]}",
@@ -339,21 +297,16 @@ test "a command that outlives its timeout is stopped and says so" {
 
 test "a deadline extended for an approval wait does not kill the call, and the log says both numbers" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     var root_tmp = std.testing.tmpDir(.{});
     defer root_tmp.cleanup();
 
     var outcome = try runToolCallWith(
         allocator,
-        &workspace,
+        workspace,
         root_tmp,
         "run_command",
         "{\"argv\":[\"sleep\",\"2\"]}",
@@ -371,138 +324,37 @@ test "a deadline extended for an approval wait does not kill the call, and the l
     );
 }
 
-test "run_command can git add and git commit through the scratch object store, and the packed-refs.lock message is not mistaken for failure" {
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try GitProject.init(allocator, tmp);
-    defer project.deinit();
-
-    const objects_before = try countRealObjects(allocator, &project.env, project.root_path);
-    const refs_before = try captureRefs(allocator, &project.env, project.root_path);
-    defer allocator.free(refs_before);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
-
+test "run_command refuses Git writes without changing either checkout" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    var fixture = try harness.WorkspaceFixture(GitProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
+    const project = &fixture.project;
     const wt = workspace.kind.worktree;
-    const new_file_path = try std.fs.path.join(allocator, &.{ wt.path, "agent-change.txt" });
-    defer allocator.free(new_file_path);
-    try writeFile(std.testing.io, new_file_path, "written by the agent\n");
 
-    var add_root_tmp = std.testing.tmpDir(.{});
-    defer add_root_tmp.cleanup();
-    var add_outcome = try runToolCall(
-        allocator,
-        &workspace,
-        add_root_tmp,
-        "run_command",
+    const before = (try git.headCommit(allocator, io, &project.env, project.root_path, null, null)).?;
+    defer allocator.free(before);
+
+    for ([_][]const u8{
         "{\"argv\":[\"git\",\"add\",\"agent-change.txt\"]}",
-    );
-    defer add_outcome.deinit(allocator);
-    try std.testing.expectEqual(@as(?u8, null), add_outcome.fault);
-    try std.testing.expect(!add_outcome.is_error);
-
-    var commit_root_tmp = std.testing.tmpDir(.{});
-    defer commit_root_tmp.cleanup();
-    var commit_outcome = try runToolCall(
-        allocator,
-        &workspace,
-        commit_root_tmp,
-        "run_command",
         "{\"argv\":[\"git\",\"commit\",\"-m\",\"agent commit\"]}",
-    );
-    defer commit_outcome.deinit(allocator);
-
-    try std.testing.expectEqual(@as(?u8, null), commit_outcome.fault);
-    try std.testing.expect(!commit_outcome.is_error);
-    try std.testing.expect(std.mem.indexOf(u8, commit_outcome.output, "exit status: 0") != null);
-
-    const objects_after = try countRealObjects(allocator, &project.env, project.root_path);
-    try std.testing.expectEqual(objects_before, objects_after);
-    const refs_after = try captureRefs(allocator, &project.env, project.root_path);
-    defer allocator.free(refs_after);
-    try std.testing.expectEqualStrings(refs_before, refs_after);
-}
-
-test "a bare git commit in a run_command tool call works with no identity in the project, and it is Chock's own" {
-    // A real project's identity lives in `~/.gitconfig`, which the sandbox has no `HOME` to find.
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try GitProject.init(allocator, tmp);
-    defer project.deinit();
-
-    // `GitProject.init` states an identity to make its first commit. This takes it away again.
-    for ([_][]const u8{ "user.email", "user.name" }) |name| {
-        var unset = try git.run(allocator, std.testing.io, &project.env, project.root_path, &.{ "config", "--unset", name }, null);
-        defer unset.deinit(allocator);
-        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, unset.term);
+    }) |arguments| {
+        var root_tmp = testing.tmpDir(.{});
+        defer root_tmp.cleanup();
+        var outcome = try runToolCall(allocator, workspace, root_tmp, "run_command", arguments);
+        defer outcome.deinit(allocator);
+        try testing.expectEqual(@as(?u8, null), outcome.fault);
+        try testing.expect(outcome.is_error);
+        try testing.expect(std.mem.indexOf(u8, outcome.output, "git_commit") != null);
     }
-    var read_back = try git.run(allocator, std.testing.io, &project.env, project.root_path, &.{ "config", "user.name" }, null);
-    defer read_back.deinit(allocator);
-    const still_set = switch (read_back.term) {
-        .exited => |code| code == 0,
-        else => true,
-    };
-    if (still_set) return error.TheProjectStillStatesAnIdentity;
 
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
-
-    const wt = workspace.kind.worktree;
-    const new_file_path = try std.fs.path.join(allocator, &.{ wt.path, "agent-change.txt" });
-    defer allocator.free(new_file_path);
-    try writeFile(std.testing.io, new_file_path, "written by the agent\n");
-
-    var add_root_tmp = std.testing.tmpDir(.{});
-    defer add_root_tmp.cleanup();
-    var add_outcome = try runToolCall(
-        allocator,
-        &workspace,
-        add_root_tmp,
-        "run_command",
-        "{\"argv\":[\"git\",\"add\",\"agent-change.txt\"]}",
-    );
-    defer add_outcome.deinit(allocator);
-    try std.testing.expectEqual(@as(?u8, null), add_outcome.fault);
-    try std.testing.expect(!add_outcome.is_error);
-
-    var commit_root_tmp = std.testing.tmpDir(.{});
-    defer commit_root_tmp.cleanup();
-    var commit_outcome = try runToolCall(
-        allocator,
-        &workspace,
-        commit_root_tmp,
-        "run_command",
-        "{\"argv\":[\"git\",\"commit\",\"-m\",\"agent commit\"]}",
-    );
-    defer commit_outcome.deinit(allocator);
-    try std.testing.expectEqual(@as(?u8, null), commit_outcome.fault);
-    if (commit_outcome.is_error) {
-        try std.testing.expectEqualStrings("", commit_outcome.output);
-    }
-    try std.testing.expect(!commit_outcome.is_error);
-
-    var log_root_tmp = std.testing.tmpDir(.{});
-    defer log_root_tmp.cleanup();
-    var log_outcome = try runToolCall(
-        allocator,
-        &workspace,
-        log_root_tmp,
-        "run_command",
-        "{\"argv\":[\"git\",\"show\",\"-s\",\"--format=author %an <%ae> committer %cn <%ce>\",\"HEAD\"]}",
-    );
-    defer log_outcome.deinit(allocator);
-    try std.testing.expectEqual(@as(?u8, null), log_outcome.fault);
-    try std.testing.expect(!log_outcome.is_error);
-    if (std.mem.indexOf(
-        u8,
-        log_outcome.output,
-        "author chock <chock@localhost> committer chock <chock@localhost>",
-    ) == null) {
-        try std.testing.expectEqualStrings("", log_outcome.output);
-    }
+    const project_head = (try git.headCommit(allocator, io, &project.env, project.root_path, null, null)).?;
+    defer allocator.free(project_head);
+    const session_head = (try git.headCommit(allocator, io, &project.env, wt.path, null, null)).?;
+    defer allocator.free(session_head);
+    try testing.expectEqualStrings(before, project_head);
+    try testing.expectEqualStrings(before, session_head);
 }
 
 test "run_command writes into the toolchain cache, and a session with no cache has nowhere to write" {
@@ -670,20 +522,15 @@ test "a cancel from a signal handler ends a call that is already running" {
     // `cancelRunningTool`. The probe calls that from a timer handler, which
     // may take no lock and reach no allocator.
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     var root_tmp = std.testing.tmpDir(.{});
     defer root_tmp.cleanup();
     var outcome = try runToolCallWith(
         allocator,
-        &workspace,
+        workspace,
         root_tmp,
         "run_command",
         "{\"argv\":[\"sleep\",\"60\"]}",
@@ -869,20 +716,15 @@ test "a routed background command keeps its trust store until its own thread bui
 
 test "a background call with no session refuses instead of quietly running in the foreground" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     var root_tmp = std.testing.tmpDir(.{});
     defer root_tmp.cleanup();
     var outcome = try runToolCall(
         allocator,
-        &workspace,
+        workspace,
         root_tmp,
         "run_command",
         "{\"argv\":[\"echo\",\"hello\"],\"background\":true}",

@@ -134,44 +134,26 @@ const WireIdentity = struct {
 
 /// The strings of the result belong to `gpa`; pass an arena.
 pub fn parse(gpa: std.mem.Allocator, source: [:0]const u8, diag: ?*?Diagnostic) ParseError!Identity {
-    var ast = std.zig.Ast.parse(gpa, source, .{ .mode = .zon }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-    };
-    defer ast.deinit(gpa);
-
-    var zoir = try std.zig.ZonGen.generate(gpa, ast, .{ .parse_str_lits = false });
-    defer zoir.deinit(gpa);
+    var doc = try chock_zon.Document.init(gpa, source, .{ .parse_str_lits = false });
+    defer doc.deinit(gpa);
 
     var arena: std.heap.ArenaAllocator = .init(gpa);
     var arena_owned = true;
     defer if (arena_owned) arena.deinit();
 
-    if (zoir.hasCompileErrors()) {
-        var zon_diag: std.zon.parse.Diagnostics = undefined;
-        _ = std.zon.parse.fromZoir(WireIdentity, .{
-            .arena = arena.allocator(),
-            .ast = &ast,
-            .zoir = &zoir,
-            .diagnostics = &zon_diag,
-        }) catch {};
+    if (doc.zoir.hasCompileErrors()) {
+        const zon_diag = doc.syntaxDiagnostics(WireIdentity, arena.allocator());
         if (note(diag, .{ .file_not_zon = .{ .arena = arena, .diag = zon_diag } })) arena_owned = false;
         return error.InvalidIdentity;
     }
 
-    const node = try findIdentityNode(zoir, diag) orelse return .{};
+    const node = (doc.find("identity") catch {
+        _ = note(diag, .not_a_struct_literal);
+        return error.InvalidIdentity;
+    }) orelse return .{};
 
     var zon_diag: std.zon.parse.Diagnostics = undefined;
-    const wire = chock_zon.fromNode(
-        WireIdentity,
-        gpa,
-        arena.allocator(),
-        source,
-        &ast,
-        &zoir,
-        node,
-        &zon_diag,
-        .{},
-    ) catch |err| switch (err) {
+    const wire = doc.parseBlock(WireIdentity, gpa, arena.allocator(), node, &zon_diag) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ParseZon => {
             if (note(diag, .{ .block_not_valid = .{ .arena = arena, .diag = zon_diag } })) arena_owned = false;
@@ -224,25 +206,6 @@ pub fn load(
     defer gpa.free(source);
 
     return parse(gpa, source, diag);
-}
-
-fn findIdentityNode(zoir: std.zig.Zoir, diag: ?*?Diagnostic) ParseError!?std.zig.Zoir.Node.Index {
-    const root: std.zig.Zoir.Node.Index = .root;
-    switch (root.get(&zoir)) {
-        .struct_literal => |fields| {
-            for (fields.names, 0..) |name, index| {
-                if (std.mem.eql(u8, name.get(&zoir), "identity")) {
-                    return fields.vals.at(@intCast(index));
-                }
-            }
-            return null;
-        },
-        .empty_literal => return null,
-        else => {
-            _ = note(diag, .not_a_struct_literal);
-            return error.InvalidIdentity;
-        },
-    }
 }
 
 const testing = std.testing;

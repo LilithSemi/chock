@@ -10,8 +10,7 @@ const control = @import("chock-proto").control;
 const gate = @import("guest_gate");
 /// The binary that was just built, as a build time constant, since Zig 0.16's test runner takes no argument.
 const chock_path = gate.chock_path;
-/// Found by `build.zig`. An empty string means the machine has none, which is a reason to skip.
-const git_path = gate.git_path;
+const fixture_git = @import("chock-workspace").git;
 const wc_path = gate.wc_path;
 /// From `-Dguest-kernel=` and `-Dguest-initrd=`, empty when nobody passed them.
 const kernel_path = gate.guest_kernel;
@@ -32,7 +31,6 @@ const listen_steps: usize = 1500;
 fn whyNoGuest(io: std.Io) ?[]const u8 {
     if (builtin.os.tag != .linux) return "a guest is Linux, and this host is not";
     if (chock_path.len == 0) return "no chock binary was named";
-    if (git_path.len == 0) return "this machine has no git, so no workspace is built";
     if (wc_path.len == 0) return "this machine has no wc, so there is nothing to call";
     if (kernel_path.len == 0 or initrd_path.len == 0) {
         return "no guest images: pass -Dguest-kernel= and -Dguest-initrd=, " ++
@@ -77,13 +75,7 @@ const Home = struct {
         defer gpa.free(tmpdir);
         try std.Io.Dir.cwd().createDirPath(io, tmpdir);
         try env.put("TMPDIR", tmpdir);
-        // A test binary has no environment to search, so the spawned programs are named by their own directories.
-        const path = try std.fmt.allocPrint(gpa, "{s}:{s}", .{
-            std.fs.path.dirname(wc_path) orelse "/usr/bin",
-            std.fs.path.dirname(git_path) orelse "/usr/bin",
-        });
-        defer gpa.free(path);
-        try env.put("PATH", path);
+        try env.put("PATH", std.fs.path.dirname(wc_path) orelse "/usr/bin");
 
         return .{ .tmp = tmp, .root = root, .env = env };
     }
@@ -160,38 +152,9 @@ fn makeProject(
         try dir.writeFile(io, .{ .sub_path = "flake.nix", .data = "{ outputs = { self }: { }; }\n" });
     }
 
-    // The commit identity is on the command line, so no git configuration of anybody's is read.
-    try git(gpa, io, &home.env, path, &.{ "init", "--quiet", "." });
-    try git(gpa, io, &home.env, path, &.{ "add", "-A" });
-    try git(gpa, io, &home.env, path, &.{
-        "-c",     "user.email=gate@example.invalid",
-        "-c",     "user.name=gate",
-        "commit", "--quiet",
-        "-m",     "one",
-    });
+    try fixture_git.initTestRepo(gpa, path, "master");
+    gpa.free(try fixture_git.commitTestFiles(gpa, path, "one"));
     return path;
-}
-
-fn git(
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    env: *const std.process.Environ.Map,
-    cwd: []const u8,
-    args: []const []const u8,
-) !void {
-    var argv: std.ArrayList([]const u8) = .empty;
-    defer argv.deinit(gpa);
-    try argv.append(gpa, git_path);
-    try argv.appendSlice(gpa, args);
-
-    const result = try std.process.run(gpa, io, .{
-        .argv = argv.items,
-        .environ_map = env,
-        .cwd = .{ .path = cwd },
-    });
-    defer gpa.free(result.stdout);
-    defer gpa.free(result.stderr);
-    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
 }
 
 fn httpChunk(comptime bytes: []const u8) []const u8 {

@@ -35,7 +35,6 @@ const refused_examples = [_][]const u8{ "fix", "rnu" };
 /// three are `tree-sitter query`'s own, written by the style gate.
 const foreign_options = [_][]const u8{
     "--jitless",
-    "--offline",
     "--config-path",
     "--lib-path",
     "--lang-name",

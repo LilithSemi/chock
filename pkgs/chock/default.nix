@@ -122,10 +122,11 @@ stdenv.mkDerivation (finalAttrs: {
 
   zigDeps = zig.fetchDeps {
     inherit (finalAttrs) src pname version;
-    hash = "sha256-WxiVxuR6cZSrtLOJymv0VAzkuXTGdd80Vwyl1TEhii0=";
+    hash = "sha256-FuIURzamaxmPDKAa9PV4hsdQByqGaV4C2RNYKlFocvE=";
   };
 
   nativeBuildInputs = [
+    pkg-config
     zig
     git
     # git hands an ssh signature to ssh-keygen to make and to check, so the

@@ -23,7 +23,6 @@ pub const rules: []const table.Rule = &.{
     .{ .action = "call.write_memory", .decision = .allow },
     .{ .action = "call.provide_tool", .decision = .allow },
     .{ .action = "call.nix_eval", .decision = .allow },
-    .{ .action = "nix.net.build.opaque", .decision = .allow },
     .{ .action = "lsp.*", .decision = .allow },
     .{ .action = "web.search", .decision = .ask },
 
@@ -162,58 +161,6 @@ test "net.connect and net.fetch hold no default rule and still answer ask" {
         .action = "net.connect.com.example.443",
     };
     try std.testing.expectEqual(table.Decision.ask, t.evaluateKindAlone(connect_key));
-}
-
-test "a build that fetches with no url is allowed by default, and a project can take it back" {
-    const gpa = std.testing.allocator;
-
-    const empty = try emptyTable(gpa);
-    defer table.Table.destroy(gpa, empty);
-    try std.testing.expectEqual(
-        table.Decision.allow,
-        empty.evaluateKindAlone(key("nix.net.build.opaque")),
-    );
-
-    const asking = try table.Table.parse(
-        gpa,
-        \\.{
-        \\    .policy = .{
-        \\        .rules = .{
-        \\            .{ .action = "nix.net.build.opaque", .decision = .ask },
-        \\        },
-        \\    },
-        \\}
-    ,
-        null,
-    );
-    defer table.Table.destroy(gpa, asking);
-    try std.testing.expectEqual(
-        table.Decision.ask,
-        asking.evaluateKindAlone(key("nix.net.build.opaque")),
-    );
-
-    const denying = try table.Table.parse(
-        gpa,
-        \\.{
-        \\    .policy = .{
-        \\        .rules = .{
-        \\            .{ .action = "nix.net.build.opaque", .decision = .deny },
-        \\        },
-        \\    },
-        \\}
-    ,
-        null,
-    );
-    defer table.Table.destroy(gpa, denying);
-    try std.testing.expectEqual(
-        table.Decision.deny,
-        denying.evaluateKindAlone(key("nix.net.build.opaque")),
-    );
-
-    try std.testing.expectEqual(
-        table.Decision.ask,
-        empty.evaluateKindAlone(key("net.connect.com.example.443")),
-    );
 }
 
 test "web.search answers ask with no chock.zon at all" {

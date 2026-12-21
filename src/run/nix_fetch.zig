@@ -11,7 +11,6 @@ const chock_proto = @import("chock-proto");
 const tty = @import("../tty.zig");
 const run = @import("../run.zig");
 const reaches = run.reaches;
-const resolveOptionalProgram = @import("nix_build.zig").resolveOptionalProgram;
 
 const testing = std.testing;
 const run_testing = @import("testing.zig");
@@ -64,9 +63,7 @@ const StartupFetchGate = struct {
 
     const vtable = chock_nix.fetch.Gate.VTable{
         .permit_all = permitAllFn,
-        .permit_opaque = permitOpaqueFn,
         .rule_for = ruleForFn,
-        .permit_site = permitSiteFn,
     };
 
     fn reader(self: *const StartupFetchGate) NixTableReader {
@@ -91,23 +88,6 @@ const StartupFetchGate = struct {
             }
         }
         return .permitted;
-    }
-
-    fn permitOpaqueFn(
-        _: *anyopaque,
-        _: std.mem.Allocator,
-        _: []const []const u8,
-    ) std.mem.Allocator.Error!chock_nix.fetch.Verdict {
-        return .{ .refused = "a flake input is fetched by host and never without one" };
-    }
-
-    fn permitSiteFn(
-        _: *anyopaque,
-        _: std.mem.Allocator,
-        _: chock_nix.fetch.MirrorSite,
-        _: chock_nix.fetch.Fetch,
-    ) std.mem.Allocator.Error!chock_nix.fetch.Verdict {
-        return .{ .refused = "a flake input names no mirror set" };
     }
 
     fn permitFn(
@@ -180,10 +160,6 @@ pub fn fetchFlakeInputs(
 ) std.mem.Allocator.Error!FlakeInputs {
     const lock_bytes = (try readProjectLock(arena, io, project_root)) orelse return .{};
 
-    const nix_program = (try resolveOptionalProgram(arena, io, env, "nix")) orelse return .{
-        .missing = "nix is not on this machine's PATH, so no flake input was fetched",
-    };
-
     const chain = try arena.alloc([]const u8, chain_links.len + 1);
     for (chain_links, chain[0..chain_links.len]) |link, *slot| slot.* = link.agent_kind;
     chain[chain_links.len] = agent_kind;
@@ -199,26 +175,17 @@ pub fn fetchFlakeInputs(
         .agent_kind = agent_kind,
         .model = model,
     };
-    var diag: ?chock_nix.Diagnostic = null;
     var fetch_env = try chock_nix.inputs.fetchEnv(arena, env);
     if (proxy) |url| try chock_nix.inputs.setProxy(&fetch_env, url);
-    var host = chock_nix.provision.Host{ .nix_program = nix_program, .env = &fetch_env, .diag = &diag };
 
-    const answer = chock_nix.inputs.fetchAll(
+    const answer = try chock_nix.inputs.fetchAll(
         arena,
         io,
-        host.runner(),
+        &fetch_env,
         gate.gate(),
         project_root,
         lock_bytes,
-    ) catch |err| {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        if (diag) |*fault| tty.print(.warn, "chock: {f}\n", .{fault});
-        return .{
-            .wanted = wanted,
-            .missing = "the flake inputs could not be fetched, because nix could not be run",
-        };
-    };
+    );
 
     switch (answer) {
         .fetched => |paths| {
@@ -260,8 +227,6 @@ test "project lock discovery preserves allocation failures" {
 }
 
 pub const NixFetchGate = struct {
-    const opaque_action = chock_broker.network.nix_opaque_action;
-
     const many_action = chock_broker.network.nix_action_prefix ++ ".hosts";
 
     gpa: std.mem.Allocator,
@@ -312,9 +277,7 @@ pub const NixFetchGate = struct {
 
     const vtable = chock_nix.fetch.Gate.VTable{
         .permit_all = permitAllFn,
-        .permit_opaque = permitOpaqueFn,
         .rule_for = ruleForFn,
-        .permit_site = permitSiteFn,
     };
 
     pub fn permitAllFn(
@@ -348,58 +311,6 @@ pub const NixFetchGate = struct {
         if (asking.items.len == 0) return .permitted;
         if (asking.items.len == 1) return self.decideOne(allocator, asking.items[0]);
         return self.decideMany(allocator, asking.items);
-    }
-
-    pub fn permitOpaqueFn(
-        ptr: *anyopaque,
-        allocator: std.mem.Allocator,
-        subjects: []const []const u8,
-    ) std.mem.Allocator.Error!chock_nix.fetch.Verdict {
-        const self: *NixFetchGate = @ptrCast(@alignCast(ptr));
-        std.debug.assert(subjects.len != 0);
-
-        const summary = if (subjects.len == 1) try std.fmt.allocPrint(
-            self.gpa,
-            "a Nix build fetches without saying where from",
-            .{},
-        ) else try std.fmt.allocPrint(
-            self.gpa,
-            "{d} parts of a Nix build fetch without saying where from",
-            .{subjects.len},
-        );
-        defer self.gpa.free(summary);
-
-        const others = if (subjects.len == 1) try self.gpa.dupe(u8, "") else try std.fmt.allocPrint(
-            self.gpa,
-            " There are {d} of them in this closure, and this answer covers all of them.",
-            .{subjects.len},
-        );
-        defer self.gpa.free(others);
-
-        const detail = try std.fmt.allocPrint(
-            self.gpa,
-            "{s} fetches while it builds and names no URL anywhere, so no host of it can be " ++
-                "put to a rule. Its output hash still proves the bytes are the ones the " ++
-                "derivation expected. What nothing proves is where the request went.{s} The " ++
-                "build is {s}.",
-            .{ subjects[0], others, self.installable },
-        );
-        defer self.gpa.free(detail);
-
-        const answer = chock_core.arbiter.Asker.decide(self.asker, self.gpa, self.io, .{
-            .action = opaque_action,
-            .summary = summary,
-            .detail = detail,
-            .reason = "",
-            .tool = self.call.tool,
-            .tool_call_id = self.call.call_id,
-            .source = self.requestSource(),
-        });
-        if (answer.permitted) return .permitted;
-
-        const said = try chock_core.arbiter.refusalText(self.gpa, opaque_action, answer);
-        defer self.gpa.free(said);
-        return .{ .refused = try allocator.dupe(u8, said) };
     }
 
     pub fn ruleForFn(ptr: *anyopaque, one: chock_nix.fetch.Fetch) chock_nix.fetch.RuleAnswer {
@@ -448,67 +359,6 @@ pub const NixFetchGate = struct {
             .model = rule.model,
             .tool = self.call.tool,
         };
-    }
-
-    pub fn permitSiteFn(
-        ptr: *anyopaque,
-        allocator: std.mem.Allocator,
-        site: chock_nix.fetch.MirrorSite,
-        chosen: chock_nix.fetch.Fetch,
-    ) std.mem.Allocator.Error!chock_nix.fetch.Verdict {
-        const self: *NixFetchGate = @ptrCast(@alignCast(ptr));
-
-        var buffer: [chock_broker.network.max_mirror_action_bytes]u8 = undefined;
-        const action = chock_broker.network.mirrorActionInto(
-            &buffer,
-            site.site,
-            &site.hash(),
-        ) orelse return .{ .refused = try std.fmt.allocPrint(
-            allocator,
-            "{s} fetches {s}, and the site {s} is not a name a rule can be written for, so " ++
-                "nothing was built.",
-            .{ site.subject, site.url, site.site },
-        ) };
-
-        const summary = try std.fmt.allocPrint(
-            self.gpa,
-            "a Nix build fetches from the {s} mirrors, starting at {s}",
-            .{ site.site, chosen.host },
-        );
-        defer self.gpa.free(summary);
-
-        var detail: std.ArrayList(u8) = .empty;
-        defer detail.deinit(self.gpa);
-        try detail.print(
-            self.gpa,
-            "{s} fetches {s}. The mirrors file names {d} mirrors for the site {s}, and {s} is " ++
-                "the one this build would use. Yes covers this list, and a bump to it asks " ++
-                "again. The build is {s}. Every mirror of the site:\n",
-            .{
-                site.subject,
-                site.url,
-                site.mirrors.len,
-                site.site,
-                chosen.url,
-                self.installable,
-            },
-        );
-        for (site.mirrors) |mirror| try detail.print(self.gpa, "  {s}\n", .{mirror.base});
-
-        const answer = chock_core.arbiter.Asker.decide(self.asker, self.gpa, self.io, .{
-            .action = action,
-            .summary = summary,
-            .detail = detail.items,
-            .reason = "",
-            .tool = self.call.tool,
-            .tool_call_id = self.call.call_id,
-            .source = self.requestSource(),
-        });
-        if (answer.permitted) return .permitted;
-
-        const said = try chock_core.arbiter.refusalText(self.gpa, action, answer);
-        defer self.gpa.free(said);
-        return .{ .refused = try allocator.dupe(u8, said) };
     }
 
     pub fn requestSource(self: *const NixFetchGate) []const u8 {
@@ -724,30 +574,6 @@ test "an input fetch is named under nix.net.eval, and the same host reads differ
         std.mem.indexOf(u8, said, "nix.net.eval.com.github.api.443") != null,
     );
     try std.testing.expect(std.mem.indexOf(u8, said, "nix.net.build.") == null);
-}
-
-test "a build that fetches with no url is asked under fixed segments, and the words name it" {
-    const gpa = std.testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    var gate = NixFetchGate{
-        .gpa = gpa,
-        .io = std.testing.io,
-        .asker = null,
-        .installable = "/work#packages.aarch64-linux.default",
-        .call = .{ .call_id = "call1", .tool = "nix_build", .arguments = "{}" },
-    };
-
-    const said = (try gate.gate().permitOpaque(arena, &.{
-        "chock-0.1.0-zig-deps.drv",
-        "furo-web-2025.12.19-npm-deps.drv",
-    })).refused;
-    try std.testing.expect(std.mem.indexOf(u8, said, "nix.net.build.opaque") != null);
-    try std.testing.expect(std.mem.indexOf(u8, said, "zig-deps") == null);
-    try std.testing.expect(std.mem.indexOf(u8, said, "net.connect") == null);
-    try std.testing.expectEqualStrings("nix.net.build.opaque", NixFetchGate.opaque_action);
 }
 
 test "a flake input host is asked of the policy table at startup, and ask is off there" {
@@ -1103,16 +929,6 @@ test "a nix host is read under two names, most specific first" {
         443,
     ).?;
     try std.testing.expectEqual(chock_policy.table.Decision.ask, reader.decide(nobody));
-
-    const empty = try chock_policy.table.Table.parse(arena, ".{}", null);
-    const shipped = empty.decideChain(&.{"main"}, .{
-        .agent_kind = "main",
-        .model = "test-model",
-        .tool = "nix_build",
-        .action = NixFetchGate.opaque_action,
-    }, null);
-    try std.testing.expect(shipped.named);
-    try std.testing.expectEqual(chock_policy.table.Decision.allow, shipped.decision);
 }
 
 test "a phase free rule settles a host before the batch question, and never after it" {
@@ -1161,7 +977,7 @@ test "a phase free rule settles a host before the batch question, and never afte
     try std.testing.expect(std.mem.indexOf(u8, arbitrator.detail.read(), "mirror0") == null);
 }
 
-test "nix.net at deny stops an eval fetch, a build fetch, a mirror set and an opaque fetch" {
+test "nix.net at deny stops an eval fetch and a build fetch" {
     const gpa = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -1209,30 +1025,6 @@ test "nix.net at deny stops an eval fetch, a build fetch, a mirror set and an op
         chock_nix.fetch.RuleAnswer.deny,
         evaluating.gate().ruleFor(one),
     );
-
-    const mirrors = [_]chock_nix.fetch.Mirror{
-        .{ .base = "https://ftpmirror.gnu.org/", .url = "https://ftpmirror.gnu.org/a", .target = null },
-    };
-    var buffer: [chock_broker.network.max_mirror_action_bytes]u8 = undefined;
-    const site_action = chock_broker.network.mirrorActionInto(
-        &buffer,
-        "gnu",
-        &chock_nix.fetch.mirrorSetHash(&mirrors),
-    ).?;
-
-    const covered = [_][]const u8{
-        site_action,
-        NixFetchGate.opaque_action,
-        NixFetchGate.many_action,
-    };
-    for (covered) |action| {
-        try std.testing.expectEqual(chock_policy.table.Decision.deny, table.evaluateKindAlone(.{
-            .agent_kind = "main",
-            .model = "test-model",
-            .tool = "nix_build",
-            .action = action,
-        }));
-    }
 }
 
 test "a question carries the part of Chock that asked it" {
@@ -1263,9 +1055,6 @@ test "a question carries the part of Chock that asked it" {
     }});
     try std.testing.expectEqualStrings("a Nix build", arbitrator.source.read());
 
-    _ = try gate.gate().permitOpaque(arena, &.{"a-zig-deps.drv"});
-    try std.testing.expectEqualStrings("a Nix build", arbitrator.source.read());
-
     gate.kind = .flake_input;
     _ = try gate.gate().permitAll(arena, &.{.{
         .subject = "nixpkgs",
@@ -1276,7 +1065,6 @@ test "a question carries the part of Chock that asked it" {
     try std.testing.expectEqualStrings("a Nix flake input", arbitrator.source.read());
 
     try std.testing.expectEqualStrings("the sandbox", chock_broker.network.request_source);
-    try std.testing.expectEqualStrings("git", chock_broker.git_shim.request_source);
 }
 
 test "a git daemon host is named in the build namespace, with its own port" {

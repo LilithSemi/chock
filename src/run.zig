@@ -32,7 +32,6 @@ const session_paths = @import("session.zig");
 const ui = @import("ui.zig");
 const Exit = @import("exit.zig").Exit;
 
-const GitToolRunner = @import("run/git_credentials.zig").GitToolRunner;
 const ToolSecrets = @import("run/tool_secrets.zig").ToolSecrets;
 const run_mcp = @import("run/mcp.zig");
 const McpState = run_mcp.McpState;
@@ -180,9 +179,7 @@ const runSession = run_session_loop.runSession;
 const appendUserMessage = run_session_loop.appendUserMessage;
 const run_testing = @import("run/testing.zig");
 const CountingToolRunner = run_testing.CountingToolRunner;
-const CountingArbiter = run_testing.CountingArbiter;
 const PermittingLog = run_testing.PermittingLog;
-const driveGitRunner = run_testing.driveGitRunner;
 const RecordingObserver = run_testing.RecordingObserver;
 const ProbeHost = run_testing.ProbeHost;
 const PluginProbeHost = run_testing.PluginProbeHost;
@@ -2123,110 +2120,6 @@ test "a session that finished but whose work was refused does not exit zero" {
     try testing.expectEqual(Exit.faulted, exitWithApply(.faulted, .landed, &lost));
 }
 
-test "the question a git subcommand asks names the act, the tool that ran it, and the effect" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-
-    var arbitrator = CountingArbiter{ .permitted = false };
-    var inner = CountingToolRunner{};
-    const result = try driveGitRunner(
-        gpa,
-        io,
-        &arbitrator,
-        &inner,
-        "{\"argv\":[\"git\",\"push\",\"origin\",\"main\"]}",
-    );
-    defer gpa.free(result.call_id);
-    defer gpa.free(result.output);
-
-    try testing.expectEqual(@as(usize, 1), arbitrator.asks);
-    try testing.expectEqualStrings("git.push", arbitrator.action.read());
-    try testing.expectEqualStrings("run_command", arbitrator.tool.read());
-    try testing.expectEqualStrings("git", arbitrator.source.read());
-    try testing.expect(std.mem.indexOf(
-        u8,
-        arbitrator.detail.read(),
-        "real git runs inside the sandbox",
-    ) != null);
-    try testing.expect(std.mem.indexOf(u8, result.output, "git.push") != null);
-    try testing.expect(std.mem.indexOf(u8, result.output, "refused_by_user") != null);
-    try testing.expectEqual(@as(usize, 0), inner.calls);
-}
-
-test "an approved networked git command that cannot identify or arm its remote is refused" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-
-    for ([_][]const u8{
-        "{\"argv\":[\"git\",\"fetch\",\"origin\"]}",
-        "{\"argv\":[\"git\",\"pull\"]}",
-        "{\"argv\":[\"git\",\"clone\",\"https://example.invalid/x.git\"]}",
-        "{\"argv\":[\"git\",\"-C\",\"sub\",\"fetch\"]}",
-        "{\"argv\":[\"git\",\"-C\",\"x\",\"push\"]}",
-        "{\"argv\":[\"git\",\"--git-dir=x/.git\",\"ls-remote\",\"origin\"]}",
-        "{\"argv\":[\"git\",\"push\",\"--repo=ssh://h/o.git\",\"origin\"]}",
-        "{\"argv\":[\"git\",\"push\",\"--receive-pack=cmd\",\"origin\"]}",
-        "{\"argv\":[\"git\",\"fetch\",\"--upload-pack=cmd\",\"origin\"]}",
-    }) |arguments| {
-        var arbitrator = CountingArbiter{ .permitted = true };
-        var inner = CountingToolRunner{};
-        const result = try driveGitRunner(gpa, io, &arbitrator, &inner, arguments);
-        defer gpa.free(result.call_id);
-        defer gpa.free(result.output);
-
-        try testing.expectEqual(@as(usize, 1), arbitrator.asks);
-        try testing.expectEqual(@as(usize, 0), inner.calls);
-        try testing.expect(result.is_error);
-        try testing.expect(std.mem.indexOf(u8, result.output, "not run") != null);
-        try testing.expect(std.mem.indexOf(u8, result.output, "has no network") == null);
-    }
-}
-
-test "an approved push with no way to hold a credential is refused loudly, never run" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-
-    var arbitrator = CountingArbiter{ .permitted = true };
-    var inner = CountingToolRunner{};
-    const result = try driveGitRunner(
-        gpa,
-        io,
-        &arbitrator,
-        &inner,
-        "{\"argv\":[\"git\",\"push\",\"origin\",\"main\"]}",
-    );
-    defer gpa.free(result.call_id);
-    defer gpa.free(result.output);
-
-    try testing.expectEqual(@as(usize, 1), arbitrator.asks);
-    try testing.expectEqual(@as(usize, 0), inner.calls);
-    try testing.expect(result.is_error);
-    try testing.expect(std.mem.indexOf(u8, result.output, "no way to hold a credential") != null);
-    try testing.expect(std.mem.indexOf(u8, result.output, "not a refusal") != null);
-}
-
-test "an approved workspace subcommand reaches the real git, git commit included" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-
-    for ([_][]const u8{
-        "{\"argv\":[\"git\",\"add\",\"-A\"]}",
-        "{\"argv\":[\"git\",\"commit\",\"-m\",\"the work\"]}",
-        "{\"argv\":[\"git\",\"checkout\",\"-b\",\"topic\"]}",
-        "{\"argv\":[\"git\",\"branch\",\"-D\",\"topic\"]}",
-    }) |arguments| {
-        var arbitrator = CountingArbiter{ .permitted = true };
-        var inner = CountingToolRunner{};
-        const result = try driveGitRunner(gpa, io, &arbitrator, &inner, arguments);
-        defer gpa.free(result.call_id);
-        defer gpa.free(result.output);
-
-        try testing.expectEqual(@as(usize, 1), arbitrator.asks);
-        try testing.expectEqual(@as(usize, 1), inner.calls);
-        try testing.expect(!result.is_error);
-    }
-}
-
 test "a project with no chock.zon answers allow for git commit and ask for a push" {
     const gpa = testing.allocator;
 
@@ -2273,7 +2166,7 @@ test "a project with no chock.zon answers allow for git commit and ask for a pus
         "git.fetch",
         "git.pull",
         "git.ls-remote",
-        chock_broker.git_shim.unreadable_action,
+        "git.unknown",
         "git.frobnicate",
     }) |action| {
         try testing.expectEqual(
@@ -2630,8 +2523,7 @@ test "one locked handle reaches every asker, and one that missed it runs nothing
         .block = .{},
         .asker = .{ .arbiter = log.asker().arbiter },
     };
-    var git_aware = GitToolRunner{ .inner = tool_secrets.runner(), .asker = .{ .arbiter = log.asker().arbiter } };
-    var mcp_aware = McpToolRunner{ .inner = git_aware.runner(), .state = &mcp_state };
+    var mcp_aware = McpToolRunner{ .inner = tool_secrets.runner(), .state = &mcp_state };
     var plugin_aware = PluginToolRunner{ .inner = mcp_aware.runner(), .state = &plugin_state };
 
     var tool_env = std.process.Environ.Map.init(gpa);
@@ -2670,21 +2562,6 @@ test "one locked handle reaches every asker, and one that missed it runs nothing
             chock_core.arbiter.not_asked.outcome,
         ) != null);
     }
-    {
-        const early = try plugin_aware.runner().dispatch(gpa, io, .{
-            .call_id = "call1",
-            .tool = "run_command",
-            .arguments = "{\"argv\":[\"git\",\"add\",\"-A\"]}",
-        }, "");
-        defer gpa.free(early.call_id);
-        defer gpa.free(early.output);
-        try std.testing.expect(early.is_error);
-        try std.testing.expect(std.mem.indexOf(
-            u8,
-            early.output,
-            chock_core.arbiter.not_asked.outcome,
-        ) != null);
-    }
     try std.testing.expectEqual(@as(usize, 0), server_host.calls);
     try std.testing.expectEqual(@as(usize, 0), plugin_probe.calls);
     try std.testing.expectEqual(@as(usize, 0), inner.calls);
@@ -2695,7 +2572,6 @@ test "one locked handle reaches every asker, and one that missed it runs nothing
     giveLockedToAskers(
         &mcp_state,
         &plugin_state.session,
-        &git_aware,
         &nix_build,
         &tool_secrets,
         &log.locked,
@@ -2721,17 +2597,7 @@ test "one locked handle reaches every asker, and one that missed it runs nothing
     defer gpa.free(from_plugin.output);
     try std.testing.expectEqualStrings("the plugin answered", from_plugin.output);
 
-    const from_git = try plugin_aware.runner().dispatch(gpa, io, .{
-        .call_id = "call4",
-        .tool = "run_command",
-        .arguments = "{\"argv\":[\"git\",\"add\",\"-A\"]}",
-    }, "");
-    defer gpa.free(from_git.call_id);
-    defer gpa.free(from_git.output);
-    try std.testing.expect(!from_git.is_error);
-    try std.testing.expectEqualStrings("the real git ran", from_git.output);
-
     try std.testing.expectEqual(@as(usize, 1), server_host.calls);
     try std.testing.expectEqual(@as(usize, 1), plugin_probe.calls);
-    try std.testing.expectEqual(@as(usize, 1), inner.calls);
+    try std.testing.expectEqual(@as(usize, 0), inner.calls);
 }

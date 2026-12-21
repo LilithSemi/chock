@@ -551,13 +551,8 @@ fn parseBlock(
     field_name: []const u8,
     diag: ?*?Diagnostic,
 ) ParseError!?struct { value: T, arena: std.heap.ArenaAllocator } {
-    var ast = std.zig.Ast.parse(gpa, source, .{ .mode = .zon }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-    };
-    defer ast.deinit(gpa);
-
-    var zoir = try std.zig.ZonGen.generate(gpa, ast, .{ .parse_str_lits = false });
-    defer zoir.deinit(gpa);
+    var doc = try chock_zon.Document.init(gpa, source, .{ .parse_str_lits = false });
+    defer doc.deinit(gpa);
 
     // The arena backs the parsed value and the diagnostics; `note` takes it
     // over on a fault, otherwise it is released here.
@@ -565,32 +560,19 @@ fn parseBlock(
     var arena_owned = true;
     defer if (arena_owned) arena.deinit();
 
-    if (zoir.hasCompileErrors()) {
-        var zon_diag: std.zon.parse.Diagnostics = undefined;
-        _ = std.zon.parse.fromZoir(T, .{
-            .arena = arena.allocator(),
-            .ast = &ast,
-            .zoir = &zoir,
-            .diagnostics = &zon_diag,
-        }) catch {};
+    if (doc.zoir.hasCompileErrors()) {
+        const zon_diag = doc.syntaxDiagnostics(T, arena.allocator());
         if (note(diag, .{ .file_not_zon = .{ .arena = arena, .diag = zon_diag } })) arena_owned = false;
         return error.InvalidConfig;
     }
 
-    const node = try findField(zoir, field_name, diag) orelse return null;
+    const node = (doc.find(field_name) catch {
+        _ = note(diag, .not_a_struct_literal);
+        return error.InvalidConfig;
+    }) orelse return null;
 
     var diagnostics: std.zon.parse.Diagnostics = undefined;
-    const value = chock_zon.fromNode(
-        T,
-        gpa,
-        arena.allocator(),
-        source,
-        &ast,
-        &zoir,
-        node,
-        &diagnostics,
-        .{},
-    ) catch |err| switch (err) {
+    const value = doc.parseBlock(T, gpa, arena.allocator(), node, &diagnostics) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ParseZon => {
             if (note(diag, .{ .block_not_valid = .{
@@ -603,27 +585,6 @@ fn parseBlock(
 
     arena_owned = false;
     return .{ .value = value, .arena = arena };
-}
-
-fn findField(
-    zoir: std.zig.Zoir,
-    field_name: []const u8,
-    diag: ?*?Diagnostic,
-) ParseError!?std.zig.Zoir.Node.Index {
-    const root: std.zig.Zoir.Node.Index = .root;
-    switch (root.get(&zoir)) {
-        .struct_literal => |fields| {
-            for (fields.names, 0..) |name, index| {
-                if (std.mem.eql(u8, name.get(&zoir), field_name)) return fields.vals.at(@intCast(index));
-            }
-            return null;
-        },
-        .empty_literal => return null,
-        else => {
-            _ = note(diag, .not_a_struct_literal);
-            return error.InvalidConfig;
-        },
-    }
 }
 
 fn checkInstance(gpa: std.mem.Allocator, entry: FileInstance, diag: ?*?Diagnostic) ParseError!Instance {

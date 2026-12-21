@@ -59,43 +59,27 @@ pub fn load(
 
 /// The result borrows nothing from `source`.
 pub fn parse(gpa: std.mem.Allocator, source: [:0]const u8) std.mem.Allocator.Error!Answer {
-    var ast = std.zig.Ast.parse(gpa, source, .{ .mode = .zon }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-    };
-    defer ast.deinit(gpa);
+    var doc = try chock_zon.Document.init(gpa, source, .{ .parse_str_lits = false });
+    defer doc.deinit(gpa);
 
-    var zoir = try std.zig.ZonGen.generate(gpa, ast, .{ .parse_str_lits = false });
-    defer zoir.deinit(gpa);
-
-    if (zoir.hasCompileErrors()) {
+    if (doc.zoir.hasCompileErrors()) {
         return .{ .refused = try gpa.dupe(
             u8,
             file_name ++ " does not parse, so this project's container block could not be read",
         ) };
     }
 
-    const node = switch (try findBlockNode(gpa, zoir)) {
-        .none => return .none,
-        .refused => |text| return .{ .refused = text },
-        .named => |found| found,
-    };
+    const node = (doc.find(block_name) catch return .{ .refused = try gpa.dupe(
+        u8,
+        file_name ++ " does not hold a struct at the top, so no block of it can be read",
+    ) }) orelse return .none;
 
     // The refusal below never reads `zon_diag`, so the arena backing it
     // need not outlive this call.
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var zon_diag: std.zon.parse.Diagnostics = undefined;
-    const block = chock_zon.fromNode(
-        Block,
-        gpa,
-        arena_state.allocator(),
-        source,
-        &ast,
-        &zoir,
-        node,
-        &zon_diag,
-        .{},
-    ) catch |err| switch (err) {
+    const block = doc.parseBlock(Block, gpa, arena_state.allocator(), node, &zon_diag) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ParseZon => return .{ .refused = try std.fmt.allocPrint(
             gpa,
@@ -110,32 +94,6 @@ pub fn parse(gpa: std.mem.Allocator, source: [:0]const u8) std.mem.Allocator.Err
     };
 
     return .{ .named = try gpa.dupe(u8, block.image) };
-}
-
-/// Not a struct literal: a broken file, not an absent block.
-const Located = union(enum) {
-    none,
-    refused: []const u8,
-    named: std.zig.Zoir.Node.Index,
-};
-
-fn findBlockNode(gpa: std.mem.Allocator, zoir: std.zig.Zoir) std.mem.Allocator.Error!Located {
-    const root: std.zig.Zoir.Node.Index = .root;
-    switch (root.get(&zoir)) {
-        .struct_literal => |fields| {
-            for (fields.names, 0..) |name, index| {
-                if (std.mem.eql(u8, name.get(&zoir), block_name)) {
-                    return .{ .named = fields.vals.at(@intCast(index)) };
-                }
-            }
-            return .none;
-        },
-        .empty_literal => return .none,
-        else => return .{ .refused = try gpa.dupe(
-            u8,
-            file_name ++ " does not hold a struct at the top, so no block of it can be read",
-        ) },
-    }
 }
 
 const testing = std.testing;

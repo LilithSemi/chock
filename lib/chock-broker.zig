@@ -8,8 +8,6 @@ pub const actions = @import("chock-broker/actions.zig");
 
 pub const integrate = @import("chock-broker/integrate.zig");
 
-pub const git_shim = @import("chock-broker/git_shim.zig");
-
 pub const secrets = @import("chock-broker/secrets.zig");
 
 pub const askpass = @import("chock-broker/askpass.zig");

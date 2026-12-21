@@ -17,6 +17,66 @@
 
 const std = @import("std");
 
+/// Owns the syntax tree and ZOIR for a borrowed, sentinel-terminated source.
+pub const Document = struct {
+    source: [:0]const u8,
+    ast: std.zig.Ast,
+    zoir: std.zig.Zoir,
+
+    pub fn init(gpa: std.mem.Allocator, source: [:0]const u8, options: std.zig.ZonGen.Options) std.mem.Allocator.Error!Document {
+        var ast = try std.zig.Ast.parse(gpa, source, .{ .mode = .zon });
+        errdefer ast.deinit(gpa);
+        return .{ .source = source, .ast = ast, .zoir = try std.zig.ZonGen.generate(gpa, ast, options) };
+    }
+
+    pub fn deinit(self: *Document, gpa: std.mem.Allocator) void {
+        self.zoir.deinit(gpa);
+        self.ast.deinit(gpa);
+        self.* = undefined;
+    }
+
+    /// Render the syntax error using the caller's diagnostic arena.
+    pub fn syntaxDiagnostics(self: *const Document, T: type, arena: std.mem.Allocator) std.zon.parse.Diagnostics {
+        std.debug.assert(self.zoir.hasCompileErrors());
+        var diagnostics: std.zon.parse.Diagnostics = undefined;
+        _ = std.zon.parse.fromZoir(T, .{
+            .arena = arena,
+            .ast = &self.ast,
+            .zoir = &self.zoir,
+            .diagnostics = &diagnostics,
+        }) catch {};
+        return diagnostics;
+    }
+
+    pub fn parseBlock(
+        self: *const Document,
+        T: type,
+        gpa: std.mem.Allocator,
+        arena: std.mem.Allocator,
+        node: std.zig.Zoir.Node.Index,
+        diagnostics: *std.zon.parse.Diagnostics,
+    ) error{ OutOfMemory, ParseZon }!T {
+        return fromNode(T, gpa, arena, self.source, &self.ast, &self.zoir, node, diagnostics, .{});
+    }
+
+    /// Call after checking compile errors so the caller can report syntax
+    /// errors before a missing block or a non-struct root.
+    pub fn find(self: *const Document, field: []const u8) error{NotStruct}!?std.zig.Zoir.Node.Index {
+        const zoir = &self.zoir;
+        const root: std.zig.Zoir.Node.Index = .root;
+        switch (root.get(zoir)) {
+            .struct_literal => |fields| {
+                for (fields.names, 0..) |name, index| {
+                    if (std.mem.eql(u8, name.get(zoir), field)) return fields.vals.at(@intCast(index));
+                }
+                return null;
+            },
+            .empty_literal => return null,
+            else => return error.NotStruct,
+        }
+    }
+};
+
 /// The source text of one Zoir node, cut from the file it was parsed from.
 ///
 /// Sentinel terminated and owned by `arena`, because `fromSlice` takes a
@@ -78,21 +138,13 @@ test "a named block is parsed on its own, and the rest of the file is not" {
         \\}
     ;
 
-    var ast = try std.zig.Ast.parse(testing.allocator, source, .{ .mode = .zon });
-    defer ast.deinit(testing.allocator);
-    var zoir = try std.zig.ZonGen.generate(testing.allocator, ast, .{ .parse_str_lits = false });
-    defer zoir.deinit(testing.allocator);
-
-    const root: std.zig.Zoir.Node.Index = .root;
-    const fields = root.get(&zoir).struct_literal;
-    var budget: ?std.zig.Zoir.Node.Index = null;
-    for (fields.names, 0..) |name, index| {
-        if (std.mem.eql(u8, name.get(&zoir), "budget")) budget = fields.vals.at(@intCast(index));
-    }
+    var doc = try Document.init(testing.allocator, source, .{ .parse_str_lits = false });
+    defer doc.deinit(testing.allocator);
+    const budget = (try doc.find("budget")).?;
 
     const Wire = struct { max_cost: f64, currency: []const u8 };
     var diag: std.zon.parse.Diagnostics = undefined;
-    const wire = try fromNode(Wire, testing.allocator, arena, source, &ast, &zoir, budget.?, &diag, .{});
+    const wire = try doc.parseBlock(Wire, testing.allocator, arena, budget, &diag);
 
     try testing.expectApproxEqAbs(@as(f64, 5.0), wire.max_cost, 1e-12);
     try testing.expectEqualStrings("USD", wire.currency);
@@ -110,17 +162,9 @@ test "a misspelled field inside the block is still refused" {
         \\}
     ;
 
-    var ast = try std.zig.Ast.parse(testing.allocator, source, .{ .mode = .zon });
-    defer ast.deinit(testing.allocator);
-    var zoir = try std.zig.ZonGen.generate(testing.allocator, ast, .{ .parse_str_lits = false });
-    defer zoir.deinit(testing.allocator);
-
-    const root: std.zig.Zoir.Node.Index = .root;
-    const fields = root.get(&zoir).struct_literal;
-    var budget: ?std.zig.Zoir.Node.Index = null;
-    for (fields.names, 0..) |name, index| {
-        if (std.mem.eql(u8, name.get(&zoir), "budget")) budget = fields.vals.at(@intCast(index));
-    }
+    var doc = try Document.init(testing.allocator, source, .{ .parse_str_lits = false });
+    defer doc.deinit(testing.allocator);
+    const budget = (try doc.find("budget")).?;
 
     const Wire = struct { max_cost: f64 = 0 };
     var diag: std.zon.parse.Diagnostics = undefined;
@@ -128,7 +172,7 @@ test "a misspelled field inside the block is still refused" {
     // relaxed to get past `.policy`.
     try testing.expectError(
         error.ParseZon,
-        fromNode(Wire, testing.allocator, arena, source, &ast, &zoir, budget.?, &diag, .{}),
+        doc.parseBlock(Wire, testing.allocator, arena, budget, &diag),
     );
 }
 
@@ -147,26 +191,18 @@ test "a block written across lines is cut whole, not down to its opening brace" 
         \\}
     ;
 
-    var ast = try std.zig.Ast.parse(testing.allocator, source, .{ .mode = .zon });
-    defer ast.deinit(testing.allocator);
-    var zoir = try std.zig.ZonGen.generate(testing.allocator, ast, .{ .parse_str_lits = false });
-    defer zoir.deinit(testing.allocator);
+    var doc = try Document.init(testing.allocator, source, .{ .parse_str_lits = false });
+    defer doc.deinit(testing.allocator);
+    const budget = (try doc.find("budget")).?;
 
-    const root: std.zig.Zoir.Node.Index = .root;
-    const fields = root.get(&zoir).struct_literal;
-    var budget: ?std.zig.Zoir.Node.Index = null;
-    for (fields.names, 0..) |name, index| {
-        if (std.mem.eql(u8, name.get(&zoir), "budget")) budget = fields.vals.at(@intCast(index));
-    }
-
-    const cut = try nodeSource(arena, source, &ast, &zoir, budget.?);
+    const cut = try nodeSource(arena, source, &doc.ast, &doc.zoir, budget);
     try testing.expect(std.mem.indexOf(u8, cut, "max_cost") != null);
     try testing.expect(std.mem.indexOf(u8, cut, "USD") != null);
     try testing.expect(std.mem.endsWith(u8, cut, "}"));
 
     const Wire = struct { max_cost: f64, currency: []const u8 };
     var diag: std.zon.parse.Diagnostics = undefined;
-    const wire = try fromNode(Wire, testing.allocator, arena, source, &ast, &zoir, budget.?, &diag, .{});
+    const wire = try doc.parseBlock(Wire, testing.allocator, arena, budget, &diag);
     try testing.expectApproxEqAbs(@as(f64, 5.0), wire.max_cost, 1e-12);
     try testing.expectEqualStrings("USD", wire.currency);
 }

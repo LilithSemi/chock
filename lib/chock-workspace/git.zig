@@ -1,9 +1,4 @@
-//! Reads facts out of a repository through ziggit. Nothing here falls back to
-//! `git`: a repository ziggit cannot read is refused with `Unsupported`,
-//! because a `git` process runs the hooks and the filters the repository's own
-//! configuration names. `run` stays for the tests, which read git as their
-//! oracle, and for `chock workspace select`, whose patch application ziggit
-//! cannot do.
+//! Repository operations backed by ziggit.
 
 const std = @import("std");
 const ziggit = @import("ziggit");
@@ -60,6 +55,7 @@ pub fn run(
     argv: []const []const u8,
     diag: ?*?Diagnostic,
 ) Error!Output {
+    if (!@import("builtin").is_test) @compileError("Git CLI oracle is test-only");
     var child_env = try buildEnviron(allocator, env);
     defer child_env.deinit();
 
@@ -69,27 +65,19 @@ pub fn run(
     @memcpy(full_argv[1..][0..forced_argv.len], &forced_argv);
     @memcpy(full_argv[1 + forced_argv.len ..], argv);
 
-    var child = std.process.spawn(io, .{
+    const result = std.process.run(allocator, io, .{
         .argv = full_argv,
         .cwd = .{ .path = cwd },
         .environ_map = &child_env,
-        .stdin = .ignore,
-        .stdout = .pipe,
-        .stderr = .pipe,
-    }) catch |err| return mapSpawnError(err, diag);
-
-    const streams = try readPipes(allocator, io, &child);
-    errdefer {
-        allocator.free(streams.stdout);
-        allocator.free(streams.stderr);
-    }
-
-    const term = child.wait(io) catch |err| {
-        diagnostic.noteErr(diag, .git_wait, err);
-        return error.Unexpected;
+    }) catch |err| switch (err) {
+        error.FileNotFound => return error.NotFound,
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            diagnostic.noteErr(diag, .git_spawn, err);
+            return error.Unexpected;
+        },
     };
-
-    return .{ .term = term, .stdout = streams.stdout, .stderr = streams.stderr };
+    return .{ .term = result.term, .stdout = result.stdout, .stderr = result.stderr };
 }
 
 pub fn isRepository(
@@ -326,8 +314,10 @@ pub fn addWorktree(
     };
     defer repo.deinit();
 
-    if (copiesPerWorktreeState(io, &repo))
-        return unsupported(diag, "it keeps a config.worktree or a sparse checkout, which only git copies into a new worktree");
+    if (repo.config.getBool("core.sparseCheckout") orelse false)
+        return unsupported(diag, "ziggit does not materialize sparse checkouts");
+    if (!try canCopyWorktreeConfig(allocator, io, &repo))
+        return unsupported(diag, "config.worktree has settings that ziggit does not apply when checking out a new worktree");
 
     const commit = try resolveCommit(allocator, &repo, revision, diag);
     if (needsFiltering(allocator, io, env, &repo, commit))
@@ -410,16 +400,32 @@ pub fn pruneWorktrees(
     };
 }
 
-/// git copies `config.worktree` and the sparse checkout patterns into a new
-/// worktree, and ziggit copies neither.
-fn copiesPerWorktreeState(io: std.Io, repo: *ziggit.Repository) bool {
-    if (repo.config.getBool("core.sparseCheckout") orelse false) return true;
-    _ = repo.layout.common_dir.statFile(io, "config.worktree", .{}) catch return false;
-    return true;
+/// ziggit copies the file but its checkout does not apply worktree-specific
+/// core settings or config includes.
+fn canCopyWorktreeConfig(allocator: std.mem.Allocator, io: std.Io, repo: *ziggit.Repository) std.mem.Allocator.Error!bool {
+    const bytes = repo.layout.common_dir.readFileAlloc(io, "config.worktree", allocator, .limited(1 << 20)) catch |err| switch (err) {
+        error.FileNotFound => return true,
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    defer allocator.free(bytes);
+    var config = ziggit.Config.init(allocator);
+    defer config.deinit();
+    config.addText(.worktree, bytes, null) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+
+    for ([_][]const u8{ "core", "extensions", "include" }) |section| {
+        var keys = config.sectionKeyIterator(section, null);
+        if (keys.next() != null) return false;
+    }
+    var conditional = config.subsectionIterator(allocator, "includeif");
+    defer conditional.deinit();
+    return (try conditional.next()) == null;
 }
 
-/// True when checking `commit` out through git could differ from ziggit's plain copy of
-/// the blobs. Any doubt, or any read that fails, answers true, so git does the work.
+/// Reject checkouts whose configured conversion could change file contents.
 fn needsFiltering(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -568,10 +574,6 @@ fn readChangesFrom(
     return readChanges(allocator, io, env, &repo, diag);
 }
 
-/// Gathers what the `Change` doc says. ziggit leaves three things to this
-/// function: an unmerged entry, which git reports as one conflicted path;
-/// a gitlink, which git compares with the submodule's own HEAD; and a nested
-/// repository, which git names as one directory.
 fn readChanges(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -599,57 +601,66 @@ fn readChanges(
     defer ignore.deinit();
     try addExcludes(io, env, repo, &ignore, diag);
 
+    var excludes: SubmoduleExcludes = .{ .allocator = allocator, .io = io, .env = env, .diag = diag };
     var found = ziggit.status(allocator, io, work_tree, &repo.odb, index, repo.format, .{
         .ignore = &ignore,
         .head_tree = head_tree,
-    }, &fault) catch |err| return fail(diag, err);
+        .git_compatible = true,
+        .submodule_excludes = .{ .context = &excludes, .apply = SubmoduleExcludes.apply },
+    }, &fault) catch |err| {
+        if (excludes.failure) |failure| return failure;
+        return switch (err) {
+            error.UnsupportedIndexVersion => unsupported(diag, "a submodule index is a version ziggit does not read"),
+            error.UnsupportedRepositoryFormat, error.UnsupportedExtension => unsupported(diag, "a submodule uses a format or extension ziggit does not read"),
+            else => fail(diag, err),
+        };
+    };
     defer found.deinit(allocator);
+    if (excludes.failure) |failure| return failure;
 
-    var scratch = std.heap.ArenaAllocator.init(allocator);
-    defer scratch.deinit();
-    var unmerged: std.StringHashMapUnmanaged(void) = .empty;
-    var submodules: std.ArrayList(ziggit.IndexEntry) = .empty;
-    for (index.entries) |entry| {
-        if (entry.stage != .merged) {
-            try unmerged.put(scratch.allocator(), entry.path, {});
-        } else if (entry.mode == .gitlink) {
-            try submodules.append(scratch.allocator(), entry);
-        }
+    const out = try allocator.alloc(Change, found.changes.len);
+    errdefer allocator.free(out);
+    var filled: usize = 0;
+    errdefer for (out[0..filled]) |one| allocator.free(one.path);
+    for (found.changes, out) |one, *slot| {
+        slot.* = .{ .path = try allocator.dupe(u8, one.path), .untracked = one.untracked };
+        filled += 1;
     }
-
-    var out: std.ArrayList(Change) = .empty;
-    errdefer {
-        for (out.items) |one| allocator.free(one.path);
-        out.deinit(allocator);
-    }
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
-    defer seen.deinit(allocator);
-    var nested_repository: std.StringHashMapUnmanaged(bool) = .empty;
-
-    next: for (found.changes) |one| {
-        if (unmerged.contains(one.path)) continue;
-        for (submodules.items) |submodule| if (pathContains(submodule.path, one.path)) continue :next;
-        if (one.untracked) {
-            if (try nestedRepositoryRoot(scratch.allocator(), io, work_tree, &nested_repository, one.path)) |root| {
-                try add(allocator, &out, &seen, root, true);
-                continue;
-            }
-        }
-        try add(allocator, &out, &seen, one.path, one.untracked);
-    }
-
-    var conflicted = unmerged.keyIterator();
-    while (conflicted.next()) |name| try add(allocator, &out, &seen, name.*, false);
-
-    for (submodules.items) |submodule| {
-        if (try submoduleChanged(allocator, io, env, work_tree, submodule, diag)) {
-            try add(allocator, &out, &seen, submodule.path, false);
-        }
-    }
-
-    std.mem.sort(Change, out.items, {}, changeLessThan);
-    return out.toOwnedSlice(allocator);
+    std.mem.sort(Change, out, {}, changeLessThan);
+    return out;
 }
+
+const SubmoduleExcludes = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    diag: ?*?Diagnostic,
+    failure: ?OpenError = null,
+
+    fn apply(
+        context: ?*anyopaque,
+        _: []const u8,
+        layout: ziggit.Layout,
+        matcher: *ziggit.IgnoreMatcher,
+    ) std.mem.Allocator.Error!void {
+        const self: *SubmoduleExcludes = @ptrCast(@alignCast(context.?));
+        if (self.failure != null) return;
+        const work_tree = layout.work_tree orelse return;
+        // Use the same repository config resolution as the outer worktree.
+        // The callback only supports allocation failures, so retain any other
+        // repository error for the caller after status returns.
+        var repo = openRepository(self.allocator, self.io, self.env, work_tree, null, self.diag) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            self.failure = err;
+            return;
+        };
+        defer repo.deinit();
+        addGlobalExcludes(self.io, self.env, &repo, matcher) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.IoFailed => self.failure = fail(self.diag, err),
+        };
+    }
+};
 
 fn changeLessThan(_: void, a: Change, b: Change) bool {
     if (a.untracked != b.untracked) return b.untracked;
@@ -671,60 +682,6 @@ fn add(
     try out.append(allocator, .{ .path = owned, .untracked = untracked });
 }
 
-/// git lists a directory holding its own `.git` as one `dir/` entry, and ziggit lists the files in it.
-fn nestedRepositoryRoot(
-    scratch: std.mem.Allocator,
-    io: std.Io,
-    work_tree: std.Io.Dir,
-    known: *std.StringHashMapUnmanaged(bool),
-    path: []const u8,
-) std.mem.Allocator.Error!?[]const u8 {
-    var cut: usize = 0;
-    while (std.mem.indexOfScalarPos(u8, path, cut, '/')) |slash| {
-        cut = slash + 1;
-        const directory = path[0..slash];
-        const entry = try known.getOrPut(scratch, directory);
-        if (!entry.found_existing) {
-            entry.key_ptr.* = try scratch.dupe(u8, directory);
-            const marker = try std.fmt.allocPrint(scratch, "{s}/.git", .{directory});
-            entry.value_ptr.* = if (work_tree.statFile(io, marker, .{ .follow_symlinks = false })) |_| true else |_| false;
-        }
-        if (entry.value_ptr.*) return try std.fmt.allocPrint(scratch, "{s}/", .{directory});
-    }
-    return null;
-}
-
-/// git compares a gitlink with the submodule's own HEAD, and reports any change or untracked file inside it.
-fn submoduleChanged(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    env: *const std.process.Environ.Map,
-    work_tree: std.Io.Dir,
-    submodule: ziggit.IndexEntry,
-    diag: ?*?Diagnostic,
-) OpenError!bool {
-    var directory = work_tree.openDir(io, submodule.path, .{ .iterate = true }) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir => return true,
-        else => return fail(diag, err),
-    };
-    defer directory.close(io);
-    // A submodule that was never initialised is an empty directory.
-    _ = directory.statFile(io, ".git", .{}) catch |err| switch (err) {
-        error.FileNotFound => return false,
-        else => return fail(diag, err),
-    };
-    var inner = openRepository(allocator, io, env, directory, null, diag) catch |err| switch (err) {
-        error.NotARepository => return true,
-        else => |e| return e,
-    };
-    defer inner.deinit();
-    const head = try headOid(allocator, &inner, diag) orelse return true;
-    if (!head.eql(submodule.oid)) return true;
-    const inside = try readChanges(allocator, io, env, &inner, diag);
-    defer freeChanges(allocator, inside);
-    return inside.len != 0;
-}
-
 /// Global excludes first and `info/exclude` second, because a source added later wins.
 fn addExcludes(
     io: std.Io,
@@ -733,11 +690,20 @@ fn addExcludes(
     ignore: *ziggit.IgnoreMatcher,
     diag: ?*?Diagnostic,
 ) Error!void {
+    addGlobalExcludes(io, env, repo, ignore) catch |err| return fail(diag, err);
+    ignore.addFile(io, repo.layout.common_dir, "info/exclude", "") catch |err| return fail(diag, err);
+}
+
+fn addGlobalExcludes(
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    repo: *ziggit.Repository,
+    ignore: *ziggit.IgnoreMatcher,
+) error{ IoFailed, OutOfMemory }!void {
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     if (globalExcludesPath(env, repo, &buffer)) |global| {
-        ignore.addFile(io, std.Io.Dir.cwd(), global, "") catch |err| return fail(diag, err);
+        try ignore.addFile(io, std.Io.Dir.cwd(), global, "");
     }
-    ignore.addFile(io, repo.layout.common_dir, "info/exclude", "") catch |err| return fail(diag, err);
 }
 
 /// `core.excludesFile` from the repository's own config, then the default
@@ -770,52 +736,6 @@ fn buildEnviron(allocator: std.mem.Allocator, env: *const std.process.Environ.Ma
     return child_env;
 }
 
-/// Reads both output pipes to the end without deadlocking if one fills its kernel buffer first.
-fn readPipes(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    child: *std.process.Child,
-) Error!struct { stdout: []u8, stderr: []u8 } {
-    var stderr_future = io.concurrent(readStreamAlloc, .{ allocator, io, child.stderr.? }) catch |err| switch (err) {
-        error.ConcurrencyUnavailable => return error.Unexpected,
-    };
-    // The stderr future must be awaited or canceled even if stdout fails.
-    errdefer if (stderr_future.cancel(io)) |slice| allocator.free(slice) else |_| {};
-
-    const stdout = readStreamAlloc(allocator, io, child.stdout.?) catch |err| return mapStreamError(err);
-    const stderr = stderr_future.await(io) catch |err| return mapStreamError(err);
-
-    return .{ .stdout = stdout, .stderr = stderr };
-}
-
-const ReadStreamError = std.mem.Allocator.Error || std.Io.File.Reader.Error || error{StreamTooLong};
-
-fn readStreamAlloc(allocator: std.mem.Allocator, io: std.Io, file: std.Io.File) ReadStreamError![]u8 {
-    var file_reader: std.Io.File.Reader = .initStreaming(file, io, &.{});
-    return file_reader.interface.allocRemaining(allocator, .unlimited) catch |err| switch (err) {
-        error.ReadFailed => return file_reader.err.?,
-        else => |e| return e,
-    };
-}
-
-fn mapStreamError(err: ReadStreamError) Error {
-    return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        else => error.Unexpected,
-    };
-}
-
-fn mapSpawnError(err: std.process.SpawnError, diag: ?*?Diagnostic) Error {
-    return switch (err) {
-        error.FileNotFound => error.NotFound,
-        error.OutOfMemory => error.OutOfMemory,
-        else => |e| {
-            diagnostic.noteErr(diag, .git_spawn, e);
-            return error.Unexpected;
-        },
-    };
-}
-
 const AbsoluteDirPathError = error{RealPathFailed};
 
 /// `std.testing.tmpDir` gives a directory reached only through a relative path.
@@ -825,7 +745,7 @@ fn absoluteDirPath(io: std.Io, buffer: []u8, dir: std.Io.Dir) AbsoluteDirPathErr
     return buffer[0..len :0];
 }
 
-fn testEnviron(allocator: std.mem.Allocator, scratch_path: []const u8) !std.process.Environ.Map {
+pub fn testEnviron(allocator: std.mem.Allocator, scratch_path: []const u8) !std.process.Environ.Map {
     var env = try std.testing.environ.createMap(allocator);
     errdefer env.deinit();
     const ceiling = std.fs.path.dirname(scratch_path) orelse scratch_path;
@@ -833,14 +753,58 @@ fn testEnviron(allocator: std.mem.Allocator, scratch_path: []const u8) !std.proc
     return env;
 }
 
-fn initTestRepo(
-    allocator: std.mem.Allocator,
-    env: *const std.process.Environ.Map,
-    path: [:0]const u8,
-) !void {
-    var output = try run(allocator, std.testing.io, env, path, &.{"init"}, null);
-    defer output.deinit(allocator);
-    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, output.term);
+pub fn initTestRepo(allocator: std.mem.Allocator, path: []const u8, branch: []const u8) !void {
+    const io = std.testing.io;
+    var dir = try std.Io.Dir.cwd().openDir(io, path, .{});
+    defer dir.close(io);
+    try ziggit.Repository.init(allocator, io, dir, .{ .initial_branch = branch });
+    var git_dir = try dir.openDir(io, ".git", .{});
+    defer git_dir.close(io);
+    var config = try git_dir.openFile(io, "config", .{ .mode = .write_only });
+    defer config.close(io);
+    const end = try config.length(io);
+    try config.writePositionalAll(io, "[user]\n\tname = Test\n\temail = test@example.com\n", end);
+}
+
+pub fn commitTestFiles(allocator: std.mem.Allocator, path: []const u8, message: []const u8) ![]u8 {
+    const io = std.testing.io;
+    var dir = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
+    defer dir.close(io);
+    const layout = try ziggit.discover(allocator, io, dir, .{}, null);
+    var repo = try ziggit.Repository.open(allocator, io, layout, .{}, null);
+    defer repo.deinit();
+
+    var head = try repo.refs.lookup("HEAD", null);
+    defer head.deinit(allocator);
+    const branch = switch (head.target) {
+        .symbolic => |branch| branch,
+        else => return error.TestUnexpectedResult,
+    };
+    const parent = repo.refs.resolve(branch, null) catch |err| switch (err) {
+        error.RefNotFound => null,
+        else => return err,
+    };
+
+    var index = try ziggit.stageWorktree(allocator, io, dir, &repo.odb, repo.format, .{});
+    defer index.deinit();
+    const tree = try ziggit.writeTreeFromIndex(allocator, &repo.odb, index, null);
+    const identity = repo.refs.committer.?.at(0);
+    var bytes: std.Io.Writer.Allocating = .init(allocator);
+    defer bytes.deinit();
+    const object: ziggit.Commit = .{
+        .tree = tree,
+        .parents = if (parent) |commit| &.{commit} else &.{},
+        .author = identity,
+        .committer = identity,
+        .extra_headers = &.{},
+        .message = message,
+    };
+    try object.write(&bytes.writer);
+    try bytes.writer.writeByte('\n');
+    const oid = try repo.odb.write(.commit, bytes.written(), null);
+    try ziggit.writeWorktreeIndex(index, io, repo.layout.git_dir, repo.format);
+    try repo.refs.update(branch, oid, parent, null, null);
+    return hex(allocator, oid);
 }
 
 test "isRepository is true for a repository and false for a plain directory" {
@@ -852,7 +816,7 @@ test "isRepository is true for a repository and false for a plain directory" {
     const repo_path = try absoluteDirPath(std.testing.io, &repo_path_buffer, repo_tmp.dir);
     var repo_env = try testEnviron(allocator, repo_path);
     defer repo_env.deinit();
-    try initTestRepo(allocator, &repo_env, repo_path);
+    try initTestRepo(allocator, repo_path, "master");
     try std.testing.expect(try isRepository(allocator, std.testing.io, &repo_env, repo_path, null));
 
     var plain_tmp = std.testing.tmpDir(.{});
@@ -873,7 +837,7 @@ test "topLevel gives the root of a repository from a directory inside it" {
     const root_path = try absoluteDirPath(std.testing.io, &path_buffer, tmp.dir);
     var env = try testEnviron(allocator, root_path);
     defer env.deinit();
-    try initTestRepo(allocator, &env, root_path);
+    try initTestRepo(allocator, root_path, "master");
 
     var child_path_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const child_path = try std.fmt.bufPrintSentinel(&child_path_buffer, "{s}/child", .{root_path}, 0);
@@ -894,7 +858,7 @@ test "run reports the exit status and the output of git, and does not use a shel
     const repo_path = try absoluteDirPath(std.testing.io, &path_buffer, tmp.dir);
     var env = try testEnviron(allocator, repo_path);
     defer env.deinit();
-    try initTestRepo(allocator, &env, repo_path);
+    try initTestRepo(allocator, repo_path, "master");
 
     var child_path_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const child_path = try std.fmt.bufPrintSentinel(&child_path_buffer, "{s}/a name with a space and a 'quote'", .{repo_path}, 0);
@@ -1220,6 +1184,13 @@ test "changes treats a submodule and a nested repository the way git does" {
         defer freeChanges(std.testing.allocator, clean);
         try std.testing.expectEqual(@as(usize, 0), clean.len);
     }
+
+    try source.write("status-excludes", "ignored.txt\n");
+    const excludes_file = try std.fs.path.join(std.testing.allocator, &.{ source.path, "status-excludes" });
+    defer std.testing.allocator.free(excludes_file);
+    try fixture.git(&.{ "-C", "sub", "config", "core.excludesFile", excludes_file });
+    try fixture.write("sub/ignored.txt", "ignored by the submodule config\n");
+    try fixture.expectChangesLikeGit(fixture.path);
 
     try fixture.write("sub/f.txt", "dirtied\n");
     try fixture.expectChangesLikeGit(fixture.path);

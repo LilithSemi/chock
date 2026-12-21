@@ -23,10 +23,10 @@ pub const Diagnostic = union(enum) {
         pub fn text(self: What) []const u8 {
             return switch (self) {
                 .dev_env_evaluation => "evaluating the dev shell",
-                .dev_env_build => "nix build of the dev environment",
+                .dev_env_build => "building the dev environment through the Nix daemon",
                 .dev_env_shell => "the shell that sources the dev environment",
-                .nix_path_info => "nix path-info",
-                .nix_store_add_root => "nix-store --add-root",
+                .nix_path_info => "querying the Nix store closure",
+                .nix_store_add_root => "registering a Nix garbage-collector root",
             };
         }
     };
@@ -88,7 +88,7 @@ pub const Diagnostic = union(enum) {
                 .{ fault.name, @errorName(fault.err) },
             ),
             .store_paths_dropped => |dropped| try writer.print(
-                "{d} store paths this dev shell names are not mounted, because nix path-info " ++
+                "{d} store paths this dev shell names are not mounted, because the Nix daemon " ++
                     "would not answer for them. A tool call that needs one of them fails. " ++
                     "nix said:\n{s}",
                 .{ dropped.count, dropped.said },

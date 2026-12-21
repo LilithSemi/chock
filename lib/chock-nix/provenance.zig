@@ -4,6 +4,7 @@
 //! the derivation, and each link can carry the link before it.
 
 const std = @import("std");
+const store = @import("store.zig");
 
 pub const Error = std.mem.Allocator.Error;
 
@@ -94,6 +95,67 @@ pub fn check(
     return .allowed;
 }
 
+/// Check provenance returned by the worker protocol on the host's daemon.
+pub fn checkDaemon(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    expectation: Expectation,
+    paths: []const []const u8,
+) Error!Verdict {
+    if (expectation.asksNothing()) return .allowed;
+    var client = store.connectHost(allocator, io, env, env.get("NIX_STORE_DIR") orelse store.default_prefix, null) catch |err|
+        return if (err == error.OutOfMemory) error.OutOfMemory else unreadable(allocator, @errorName(err));
+    defer client.deinit();
+
+    return checkClient(allocator, &client, expectation, paths);
+}
+
+pub fn checkSocket(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    socket: []const u8,
+    expectation: Expectation,
+    paths: []const []const u8,
+) Error!Verdict {
+    const daemon = @import("nix").daemon;
+    var client = daemon.Client.connect(allocator, io, .daemon, .{ .default_socket = socket }, null) catch |err|
+        return if (err == error.OutOfMemory) error.OutOfMemory else unreadable(allocator, @errorName(err));
+    defer client.deinit();
+    return checkClient(allocator, &client, expectation, paths);
+}
+
+fn checkClient(
+    allocator: std.mem.Allocator,
+    client: *@import("nix").daemon.Client,
+    expectation: Expectation,
+    paths: []const []const u8,
+) Error!Verdict {
+    for (paths) |path| {
+        var info = client.queryPathInfo(allocator, path, null) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.PathNotFound => return .{ .refused = .{ .path = try allocator.dupe(u8, path), .fault = .path_unknown } },
+            else => return unreadable(allocator, @errorName(err)),
+        };
+        defer info.deinit(allocator);
+        const fault: ?Fault = switch (info.provenance) {
+            .unsupported => return unreadable(allocator, "the Nix daemon does not support provenance"),
+            .missing => if (expectation.required) .no_provenance else null,
+            .recorded => |json| blk: {
+                const parsed = std.json.parseFromSlice(std.json.Value, allocator, json, .{}) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return unreadable(allocator, json),
+                };
+                defer parsed.deinit();
+                if (faultInChain(expectation, parsed.value)) |one| break :blk try ownFault(allocator, one);
+                break :blk null;
+            },
+        };
+        if (fault) |one| return .{ .refused = .{ .path = try allocator.dupe(u8, path), .fault = one } };
+    }
+    return .allowed;
+}
+
 fn unreadable(allocator: std.mem.Allocator, answer: []const u8) Error!Verdict {
     return .{ .refused = .{
         .path = "",
@@ -127,6 +189,10 @@ fn faultIn(expectation: Expectation, info: std.json.Value) ?Fault {
     const carried = info.object.get("provenance") orelse std.json.Value.null;
     if (carried == .null) return if (expectation.required) .no_provenance else null;
 
+    return faultInChain(expectation, carried);
+}
+
+fn faultInChain(expectation: Expectation, carried: std.json.Value) ?Fault {
     var link = carried;
     var depth: usize = 0;
     while (link == .object) {

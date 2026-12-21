@@ -97,172 +97,7 @@ pub fn createAtWithLayout(
     const base_commit = try readHeadWith(allocator, io, env, worktree_path, null, diag);
     errdefer allocator.free(base_commit);
 
-    const project_root_owned = try allocator.dupe(u8, project_root);
-    errdefer allocator.free(project_root_owned);
-
-    const git_dir = try std.fs.path.join(allocator, &.{ project_root_owned, ".git" });
-    errdefer allocator.free(git_dir);
-
-    const sandbox_root = try targetPath(allocator, layout, worktree_path, &.{project_root_owned});
-    errdefer allocator.free(sandbox_root);
-
-    const sandbox_git_root = try targetPath(allocator, layout, git_dir, &.{ sandbox_git_root_prefix, session_id });
-    errdefer allocator.free(sandbox_git_root);
-
-    const object_store_name = try std.fmt.allocPrint(allocator, "{s}.objects", .{session_id});
-    defer allocator.free(object_store_name);
-    const object_store_source = try std.fs.path.join(allocator, &.{ scratch_dir, object_store_name });
-    errdefer allocator.free(object_store_source);
-    std.Io.Dir.cwd().createDirPath(io, object_store_source) catch |err| {
-        diagnostic.noteErr(diag, .scratch_object_store_create, err);
-        return error.Unexpected;
-    };
-    errdefer std.Io.Dir.cwd().deleteTree(io, object_store_source) catch {};
-
-    const object_store_target = try targetPath(allocator, layout, object_store_source, &.{ object_store_prefix, session_id });
-    errdefer allocator.free(object_store_target);
-
-    const git_object_directory_env = try std.fmt.allocPrint(
-        allocator,
-        "GIT_OBJECT_DIRECTORY={s}",
-        .{object_store_target},
-    );
-    errdefer allocator.free(git_object_directory_env);
-
-    const real_objects_target = try std.fs.path.join(allocator, &.{ sandbox_git_root, "objects" });
-    defer allocator.free(real_objects_target);
-    const git_alternate_object_directories_env = try std.fmt.allocPrint(
-        allocator,
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES={s}",
-        .{real_objects_target},
-    );
-    errdefer allocator.free(git_alternate_object_directories_env);
-
-    const worktree_meta_source = try std.fs.path.join(allocator, &.{ git_dir, "worktrees", worktree_id });
-    errdefer allocator.free(worktree_meta_source);
-
-    const worktree_meta_bind_source = try metaBindSource(allocator, scratch_dir, session_id);
-    errdefer allocator.free(worktree_meta_bind_source);
-    const worktree_meta_is_copy = true;
-    try copyMetaDirectory(allocator, io, worktree_meta_source, worktree_meta_bind_source, git_dir, diag);
-    errdefer std.Io.Dir.cwd().deleteTree(io, worktree_meta_bind_source) catch {};
-
-    const worktree_meta_target = try metaTarget(allocator, layout, worktree_meta_bind_source, &.{ sandbox_git_root, "worktrees", worktree_id });
-    errdefer allocator.free(worktree_meta_target);
-
-    const git_dir_env: ?[]u8 = switch (layout) {
-        .remapped => null,
-        .in_place => try std.fmt.allocPrint(allocator, "GIT_DIR={s}", .{worktree_meta_target}),
-    };
-    errdefer if (git_dir_env) |value| allocator.free(value);
-
-    const git_work_tree_env: ?[]u8 = switch (layout) {
-        .remapped => null,
-        .in_place => try std.fmt.allocPrint(allocator, "GIT_WORK_TREE={s}", .{sandbox_root}),
-    };
-    errdefer if (git_work_tree_env) |value| allocator.free(value);
-
-    // The matching _source strings stay the project's own paths, readable after the session.
-    const worktree_index_source = try std.fs.path.join(allocator, &.{ worktree_meta_source, "index" });
-    errdefer allocator.free(worktree_index_source);
-    const worktree_index_target = try std.fs.path.join(allocator, &.{ worktree_meta_target, "index" });
-    errdefer allocator.free(worktree_index_target);
-
-    const worktree_head_source = try std.fs.path.join(allocator, &.{ worktree_meta_source, "HEAD" });
-    errdefer allocator.free(worktree_head_source);
-    const worktree_head_target = try std.fs.path.join(allocator, &.{ worktree_meta_target, "HEAD" });
-    errdefer allocator.free(worktree_head_target);
-
-    const worktree_logs_source = try std.fs.path.join(allocator, &.{ worktree_meta_source, "logs" });
-    errdefer allocator.free(worktree_logs_source);
-    const worktree_logs_target = try std.fs.path.join(allocator, &.{ worktree_meta_target, "logs" });
-    errdefer allocator.free(worktree_logs_target);
-
-    const worktree_commondir_source = try std.fs.path.join(allocator, &.{ worktree_meta_source, "commondir" });
-    errdefer allocator.free(worktree_commondir_source);
-    const worktree_commondir_target = try std.fs.path.join(allocator, &.{ worktree_meta_target, "commondir" });
-    errdefer allocator.free(worktree_commondir_target);
-
-    const worktree_gitdir_file_source = try std.fs.path.join(allocator, &.{ worktree_meta_source, "gitdir" });
-    errdefer allocator.free(worktree_gitdir_file_source);
-    const worktree_gitdir_file_target = try std.fs.path.join(allocator, &.{ worktree_meta_target, "gitdir" });
-    errdefer allocator.free(worktree_gitdir_file_target);
-
-    // This read decides which source mounts binds, never whether it binds one at all.
-    const config_worktree_source_candidate = try std.fs.path.join(allocator, &.{ worktree_meta_source, "config.worktree" });
-    const has_config_worktree = existsOnDisk(io, config_worktree_source_candidate) catch |err| {
-        allocator.free(config_worktree_source_candidate);
-        diagnostic.noteErr(diag, .config_worktree_check, err);
-        return error.Unexpected;
-    };
-
-    const worktree_config_worktree_target = try std.fs.path.join(allocator, &.{ worktree_meta_target, "config.worktree" });
-    errdefer allocator.free(worktree_config_worktree_target);
-
-    var worktree_config_worktree_source: []u8 = undefined;
-    var worktree_config_worktree_is_scratch: bool = undefined;
-    // .in_place needs no stand-in: the entry becomes a rule on the path itself.
-    if (has_config_worktree or layout == .in_place) {
-        worktree_config_worktree_source = config_worktree_source_candidate;
-        worktree_config_worktree_is_scratch = false;
-    } else {
-        allocator.free(config_worktree_source_candidate);
-        const scratch_name = try std.fmt.allocPrint(allocator, "{s}.config-worktree", .{session_id});
-        defer allocator.free(scratch_name);
-        const scratch_path = try std.fs.path.join(allocator, &.{ scratch_dir, scratch_name });
-        errdefer allocator.free(scratch_path);
-        try writeEmptyScratchFile(io, scratch_path, diag);
-        worktree_config_worktree_source = scratch_path;
-        worktree_config_worktree_is_scratch = true;
-    }
-    errdefer if (worktree_config_worktree_is_scratch) {
-        deleteFileAbsolute(io, worktree_config_worktree_source, diag) catch {};
-        allocator.free(worktree_config_worktree_source);
-    } else {
-        allocator.free(worktree_config_worktree_source);
-    };
-
-    const pointer_name = try std.fmt.allocPrint(allocator, "{s}.gitdir", .{session_id});
-    defer allocator.free(pointer_name);
-    const pointer_path = try std.fs.path.join(allocator, &.{ scratch_dir, pointer_name });
-    errdefer allocator.free(pointer_path);
-
-    try writePointerFile(allocator, io, pointer_path, worktree_meta_target, diag);
-
-    return .{
-        .path = worktree_path,
-        .project_root = project_root_owned,
-        .base_commit = base_commit,
-        .git_dir = git_dir,
-        .worktree_id = worktree_id,
-        .layout = layout,
-        .sandbox_root = sandbox_root,
-        .sandbox_git_root = sandbox_git_root,
-        .object_store_source = object_store_source,
-        .object_store_target = object_store_target,
-        .git_object_directory_env = git_object_directory_env,
-        .git_alternate_object_directories_env = git_alternate_object_directories_env,
-        .git_dir_env = git_dir_env,
-        .git_work_tree_env = git_work_tree_env,
-        .worktree_meta_source = worktree_meta_source,
-        .worktree_meta_target = worktree_meta_target,
-        .worktree_meta_bind_source = worktree_meta_bind_source,
-        .worktree_meta_is_copy = worktree_meta_is_copy,
-        .worktree_index_source = worktree_index_source,
-        .worktree_index_target = worktree_index_target,
-        .worktree_head_source = worktree_head_source,
-        .worktree_head_target = worktree_head_target,
-        .worktree_logs_source = worktree_logs_source,
-        .worktree_logs_target = worktree_logs_target,
-        .worktree_commondir_source = worktree_commondir_source,
-        .worktree_commondir_target = worktree_commondir_target,
-        .worktree_gitdir_file_source = worktree_gitdir_file_source,
-        .worktree_gitdir_file_target = worktree_gitdir_file_target,
-        .worktree_config_worktree_source = worktree_config_worktree_source,
-        .worktree_config_worktree_target = worktree_config_worktree_target,
-        .worktree_config_worktree_is_scratch = worktree_config_worktree_is_scratch,
-        .pointer_path = pointer_path,
-    };
+    return materialize(allocator, io, project_root, scratch_dir, session_id, worktree_path, worktree_id, base_commit, layout, diag, .create);
 }
 
 /// Rebuilds the `Worktree` value for a checkout already on disk. Runs no
@@ -320,6 +155,22 @@ pub fn adoptWithLayout(
     const base_commit_owned = try allocator.dupe(u8, base_commit);
     errdefer allocator.free(base_commit_owned);
 
+    return materialize(allocator, io, project_root, scratch_dir, session_id, worktree_path, worktree_id, base_commit_owned, layout, diag, .adopt);
+}
+
+fn materialize(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    project_root: []const u8,
+    scratch_dir: []const u8,
+    session_id: []const u8,
+    worktree_path: []u8,
+    worktree_id: []u8,
+    base_commit: []u8,
+    layout: Layout,
+    diag: ?*?Diagnostic,
+    mode: enum { create, adopt },
+) Error!Worktree {
     const project_root_owned = try allocator.dupe(u8, project_root);
     errdefer allocator.free(project_root_owned);
 
@@ -329,11 +180,13 @@ pub fn adoptWithLayout(
     const worktree_meta_source = try std.fs.path.join(allocator, &.{ git_dir, "worktrees", worktree_id });
     errdefer allocator.free(worktree_meta_source);
 
-    const registration_found = directoryOnDisk(io, worktree_meta_source) catch |err| {
-        diagnostic.noteErr(diag, .project_entry_check, err);
-        return error.Unexpected;
-    };
-    if (!registration_found) return error.WorktreeRegistrationGone;
+    if (mode == .adopt) {
+        const registration_found = directoryOnDisk(io, worktree_meta_source) catch |err| {
+            diagnostic.noteErr(diag, .project_entry_check, err);
+            return error.Unexpected;
+        };
+        if (!registration_found) return error.WorktreeRegistrationGone;
+    }
 
     const sandbox_root = try targetPath(allocator, layout, worktree_path, &.{project_root_owned});
     errdefer allocator.free(sandbox_root);
@@ -349,6 +202,7 @@ pub fn adoptWithLayout(
         diagnostic.noteErr(diag, .scratch_object_store_create, err);
         return error.Unexpected;
     };
+    errdefer if (mode == .create) std.Io.Dir.cwd().deleteTree(io, object_store_source) catch {};
 
     const object_store_target = try targetPath(allocator, layout, object_store_source, &.{ object_store_prefix, session_id });
     errdefer allocator.free(object_store_target);
@@ -371,14 +225,12 @@ pub fn adoptWithLayout(
 
     const worktree_meta_bind_source = try metaBindSource(allocator, scratch_dir, session_id);
     errdefer allocator.free(worktree_meta_bind_source);
-    const worktree_meta_is_copy = true;
-    const copy_found = directoryOnDisk(io, worktree_meta_bind_source) catch |err| {
+    const copy_found = mode == .adopt and (directoryOnDisk(io, worktree_meta_bind_source) catch |err| {
         diagnostic.noteErr(diag, .worktree_meta_copy, err);
         return error.Unexpected;
-    };
-    if (!copy_found) {
-        try copyMetaDirectory(allocator, io, worktree_meta_source, worktree_meta_bind_source, git_dir, diag);
-    }
+    });
+    if (!copy_found) try copyMetaDirectory(allocator, io, worktree_meta_source, worktree_meta_bind_source, git_dir, diag);
+    errdefer if (mode == .create) std.Io.Dir.cwd().deleteTree(io, worktree_meta_bind_source) catch {};
 
     const worktree_meta_target = try metaTarget(allocator, layout, worktree_meta_bind_source, &.{ sandbox_git_root, "worktrees", worktree_id });
     errdefer allocator.free(worktree_meta_target);
@@ -395,6 +247,7 @@ pub fn adoptWithLayout(
     };
     errdefer if (git_work_tree_env) |value| allocator.free(value);
 
+    // The matching _source strings stay the project's own paths, readable after the session.
     const worktree_index_source = try std.fs.path.join(allocator, &.{ worktree_meta_source, "index" });
     errdefer allocator.free(worktree_index_source);
     const worktree_index_target = try std.fs.path.join(allocator, &.{ worktree_meta_target, "index" });
@@ -420,9 +273,11 @@ pub fn adoptWithLayout(
     const worktree_gitdir_file_target = try std.fs.path.join(allocator, &.{ worktree_meta_target, "gitdir" });
     errdefer allocator.free(worktree_gitdir_file_target);
 
+    // This read decides which source mounts binds, never whether it binds one at all.
     const config_worktree_source_candidate = try std.fs.path.join(allocator, &.{ worktree_meta_source, "config.worktree" });
+    var candidate_owned = true;
+    defer if (candidate_owned) allocator.free(config_worktree_source_candidate);
     const has_config_worktree = existsOnDisk(io, config_worktree_source_candidate) catch |err| {
-        allocator.free(config_worktree_source_candidate);
         diagnostic.noteErr(diag, .config_worktree_check, err);
         return error.Unexpected;
     };
@@ -432,12 +287,12 @@ pub fn adoptWithLayout(
 
     var worktree_config_worktree_source: []u8 = undefined;
     var worktree_config_worktree_is_scratch: bool = undefined;
-    // .in_place needs no stand-in, as in create.
+    // .in_place needs no stand-in: the entry becomes a rule on the path itself.
     if (has_config_worktree or layout == .in_place) {
+        candidate_owned = false;
         worktree_config_worktree_source = config_worktree_source_candidate;
         worktree_config_worktree_is_scratch = false;
     } else {
-        allocator.free(config_worktree_source_candidate);
         const scratch_name = try std.fmt.allocPrint(allocator, "{s}.config-worktree", .{session_id});
         defer allocator.free(scratch_name);
         const scratch_path = try std.fs.path.join(allocator, &.{ scratch_dir, scratch_name });
@@ -446,7 +301,11 @@ pub fn adoptWithLayout(
         worktree_config_worktree_source = scratch_path;
         worktree_config_worktree_is_scratch = true;
     }
-    errdefer allocator.free(worktree_config_worktree_source);
+    errdefer {
+        if (mode == .create and worktree_config_worktree_is_scratch)
+            deleteFileAbsolute(io, worktree_config_worktree_source, diag) catch {};
+        allocator.free(worktree_config_worktree_source);
+    }
 
     const pointer_name = try std.fmt.allocPrint(allocator, "{s}.gitdir", .{session_id});
     defer allocator.free(pointer_name);
@@ -458,7 +317,7 @@ pub fn adoptWithLayout(
     return .{
         .path = worktree_path,
         .project_root = project_root_owned,
-        .base_commit = base_commit_owned,
+        .base_commit = base_commit,
         .git_dir = git_dir,
         .worktree_id = worktree_id,
         .layout = layout,
@@ -473,7 +332,7 @@ pub fn adoptWithLayout(
         .worktree_meta_source = worktree_meta_source,
         .worktree_meta_target = worktree_meta_target,
         .worktree_meta_bind_source = worktree_meta_bind_source,
-        .worktree_meta_is_copy = worktree_meta_is_copy,
+        .worktree_meta_is_copy = true,
         .worktree_index_source = worktree_index_source,
         .worktree_index_target = worktree_index_target,
         .worktree_head_source = worktree_head_source,
@@ -650,33 +509,12 @@ pub const TestProject = struct {
         var env = try testEnviron(allocator, tmp_path);
         errdefer env.deinit();
 
-        var init_output = try git.run(allocator, std.testing.io, &env, root_path, &.{"init"}, null);
-        defer init_output.deinit(allocator);
-        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, init_output.term);
-
-        var config_name = try git.run(allocator, std.testing.io, &env, root_path, &.{ "config", "user.email", "test@example.com" }, null);
-        defer config_name.deinit(allocator);
-        var config_email = try git.run(allocator, std.testing.io, &env, root_path, &.{ "config", "user.name", "Test" }, null);
-        defer config_email.deinit(allocator);
-
-        var tracked_buffer: [std.fs.max_path_bytes]u8 = undefined;
-        const tracked_path = try std.fmt.bufPrintSentinel(&tracked_buffer, "{s}/tracked.txt", .{root_path}, 0);
-        var tracked_file = try std.Io.Dir.createFileAbsolute(std.testing.io, tracked_path, .{});
-        try tracked_file.writeStreamingAll(std.testing.io, "hello\n");
-        tracked_file.close(std.testing.io);
-
-        var add_output = try git.run(allocator, std.testing.io, &env, root_path, &.{ "add", "tracked.txt" }, null);
-        defer add_output.deinit(allocator);
-        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, add_output.term);
-
-        var commit_output = try git.run(allocator, std.testing.io, &env, root_path, &.{ "commit", "-m", "first commit" }, null);
-        defer commit_output.deinit(allocator);
-        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, commit_output.term);
-
-        var head_output = try git.run(allocator, std.testing.io, &env, root_path, &.{ "rev-parse", "HEAD" }, null);
-        defer head_output.deinit(allocator);
-        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, head_output.term);
-        const head_sha = try allocator.dupe(u8, std.mem.trimEnd(u8, head_output.stdout, "\n"));
+        try git.initTestRepo(allocator, root_path, "master");
+        var dir = try std.Io.Dir.cwd().openDir(std.testing.io, root_path, .{});
+        defer dir.close(std.testing.io);
+        try dir.writeFile(std.testing.io, .{ .sub_path = "tracked.txt", .data = "hello\n" });
+        const head_sha = try git.commitTestFiles(allocator, root_path, "first commit");
+        errdefer allocator.free(head_sha);
 
         return .{
             .allocator = allocator,
@@ -983,32 +821,22 @@ test "the mount list keeps commondir and gitdir of the worktree's own metadata r
     try worktree.remove(allocator, std.testing.io, &project.env, null);
 }
 
-test "a project that already keeps a config.worktree is refused" {
+test "a copied config.worktree refuses unsupported checkout settings" {
     const allocator = std.testing.allocator;
+    const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var project = try TestProject.init(allocator, tmp);
     defer project.deinit();
 
-    var config_output = try git.run(allocator, std.testing.io, &project.env, project.root_path, &.{
-        "config", "extensions.worktreeConfig", "true",
-    }, null);
-    defer config_output.deinit(allocator);
-    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, config_output.term);
+    var dir = try std.Io.Dir.cwd().openDir(io, project.root_path, .{});
+    defer dir.close(io);
+    try dir.writeFile(io, .{ .sub_path = ".git/config.worktree", .data = "[core]\n\tsparseCheckout = true\n" });
 
-    var worktree_config_output = try git.run(allocator, std.testing.io, &project.env, project.root_path, &.{
-        "config", "--worktree", "chock.probe", "1",
-    }, null);
-    defer worktree_config_output.deinit(allocator);
-    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, worktree_config_output.term);
-
-    // Only git copies this file into a new worktree, so the session is refused
-    // and the reason is said. A project with the extension on and no file of
-    // its own is still made, and the scratch redirect covers it.
     var diag: ?Diagnostic = null;
     try std.testing.expectError(
         error.Unsupported,
-        createWithLayout(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", .remapped, &diag),
+        createWithLayout(allocator, io, &project.env, project.root_path, project.scratch_path, "sess1", .remapped, &diag),
     );
     try std.testing.expect(diag.? == .repository_unsupported);
 }
@@ -2491,25 +2319,29 @@ test "a session id that names a worktree already registered is refused" {
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(std.testing.io, other, .{}));
 }
 
-test "a project with a config.worktree gets its worktree from git, with the config copied" {
+test "ziggit copies safe worktree settings and Chock mounts them read only" {
     const allocator = std.testing.allocator;
+    const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var project = try TestProject.init(allocator, tmp);
     defer project.deinit();
 
-    const config_path = try std.fs.path.join(allocator, &.{ project.root_path, ".git", "config.worktree" });
-    defer allocator.free(config_path);
-    var file = try std.Io.Dir.createFileAbsolute(std.testing.io, config_path, .{});
-    file.close(std.testing.io);
+    var dir = try std.Io.Dir.cwd().openDir(io, project.root_path, .{});
+    defer dir.close(io);
+    const settings = "[chock]\n\tprobe = 1\n";
+    try dir.writeFile(io, .{ .sub_path = ".git/config.worktree", .data = settings });
 
-    const target = try std.fs.path.join(allocator, &.{ project.scratch_path, "sess1" });
-    defer allocator.free(target);
-    try std.testing.expectError(
-        error.Unsupported,
-        git.addWorktree(allocator, std.testing.io, &project.env, project.root_path, "sess1", target, "HEAD", null),
-    );
-    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(std.testing.io, target, .{}));
+    var worktree = try createWithLayout(allocator, io, &project.env, project.root_path, project.scratch_path, "sess1", .remapped, null);
+    defer worktree.remove(allocator, io, &project.env, null) catch unreachable;
+    try std.testing.expect(!worktree.worktree_config_worktree_is_scratch);
+    const copied = try readFile(allocator, worktree.worktree_config_worktree_source);
+    defer allocator.free(copied);
+    try std.testing.expectEqualStrings(settings, copied);
+    const mounts = try worktree.mounts(allocator);
+    defer allocator.free(mounts);
+    const mount = mostSpecificMount(mounts, worktree.worktree_config_worktree_target).?;
+    try std.testing.expect(mount.read_only);
 }
 
 /// A checkout that converts content is refused, and git's own answer shows what

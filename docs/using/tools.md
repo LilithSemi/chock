@@ -100,12 +100,12 @@ $ run_command {"argv":["rg","token","notes.txt"]}
 
 ### It is off until you turn it on
 
-Realising a package runs `nix build` on your machine, outside the sandbox, so
-it is checked against the `nix.build` policy key. The answer decides whether
-the tool exists at all, so it is read before the tool list the model sees is
-built, which is before the session starts. A project with no `chock.zon`
-answers `ask` for every key, and an `ask` at that moment reaches nobody, so the
-tool is not offered. Turn it on with a rule:
+The `nix.build` policy key controls whether the session offers `provide_tool`.
+Chock reads the rule at startup. Add an allow rule to offer the tool.
+
+Chock resolves package names offline in a Fix subprocess. It reuses cached
+outputs and sends missing outputs to isolated Nix workers. The session's phase-specific
+network policy controls which connections the workers can make.
 
 ```zon
 .{
@@ -133,9 +133,8 @@ needs every time belongs in `flake.nix`. See
 
 ### Where it came from
 
-A provisioned program is realised by the Nix on your machine, which either
-builds it here or copies it from a store. Which of the two happened, and where
-from, is a record Nix keeps. A project can demand that record:
+Nix can record whether an output was built or copied from a store and where
+it came from. A project can require that record in its configuration.
 
 ```zon
 .{
