@@ -2,6 +2,7 @@
 //! machine's default, `chock.zon` overrides it, and the org bundle ceils both.
 
 const std = @import("std");
+const chock_zon = @import("chock-zon");
 const builtin = @import("builtin");
 
 pub const file_name = "chock.zon";
@@ -295,34 +296,25 @@ pub fn parseFrom(
     source_name: []const u8,
     diag: ?*?Diagnostic,
 ) ParseError!Limits {
-    var ast = std.zig.Ast.parse(gpa, source, .{ .mode = .zon }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-    };
-    defer ast.deinit(gpa);
+    var doc = try chock_zon.Document.init(gpa, source, .{ .parse_str_lits = true });
+    defer doc.deinit(gpa);
 
-    // Left false, `zoir.string_bytes` is empty and a string field reads "".
-    var zoir = try std.zig.ZonGen.generate(gpa, ast, .{ .parse_str_lits = true });
-    defer zoir.deinit(gpa);
-
-    if (zoir.hasCompileErrors()) {
+    if (doc.zoir.hasCompileErrors()) {
         var arena: std.heap.ArenaAllocator = .init(gpa);
         var arena_owned = true;
         defer if (arena_owned) arena.deinit();
-        var zon_diag: std.zon.parse.Diagnostics = undefined;
-        _ = std.zon.parse.fromZoir(Limits, .{
-            .arena = arena.allocator(),
-            .ast = &ast,
-            .zoir = &zoir,
-            .diagnostics = &zon_diag,
-        }) catch {};
+        const zon_diag = doc.syntaxDiagnostics(Limits, arena.allocator());
         if (note(diag, source_name, .{ .file_not_zon = .{ .arena = arena, .diag = zon_diag } })) {
             arena_owned = false;
         }
         return error.InvalidLimits;
     }
 
-    const node = try findLimitsNode(zoir, source_name, diag) orelse return .{};
-    return parseFields(gpa, zoir, node, source_name, diag);
+    const node = (doc.find("limits") catch {
+        _ = note(diag, source_name, .not_a_struct_literal);
+        return error.InvalidLimits;
+    }) orelse return .{};
+    return parseFields(gpa, doc.zoir, node, source_name, diag);
 }
 
 fn parseFields(
@@ -410,29 +402,6 @@ fn intLiteralToU64(lit: anytype) IntLiteralError!u64 {
             error.TargetTooSmall => error.SettingOverflow,
         },
     };
-}
-
-fn findLimitsNode(
-    zoir: std.zig.Zoir,
-    source_name: []const u8,
-    diag: ?*?Diagnostic,
-) ParseError!?std.zig.Zoir.Node.Index {
-    const root: std.zig.Zoir.Node.Index = .root;
-    switch (root.get(&zoir)) {
-        .struct_literal => |fields| {
-            for (fields.names, 0..) |name, index| {
-                if (std.mem.eql(u8, name.get(&zoir), "limits")) {
-                    return fields.vals.at(@intCast(index));
-                }
-            }
-            return null;
-        },
-        .empty_literal => return null,
-        else => {
-            _ = note(diag, source_name, .not_a_struct_literal);
-            return error.InvalidLimits;
-        },
-    }
 }
 
 pub fn load(

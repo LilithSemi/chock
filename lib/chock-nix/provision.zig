@@ -3,8 +3,6 @@
 
 const std = @import("std");
 
-const diagnostic = @import("diagnostic.zig");
-pub const Diagnostic = diagnostic.Diagnostic;
 const proc = @import("proc.zig");
 pub const provenance = @import("provenance.zig");
 const store = @import("store.zig");
@@ -63,146 +61,6 @@ pub fn installableFor(
     return std.fmt.allocPrint(allocator, "{s}#{s}", .{ registry, program });
 }
 
-pub const Variable = struct {
-    name: []const u8,
-    value: []const u8,
-};
-
-/// Which of nix's names to run under. The binary is the same one, and it reads
-/// `argv[0]` to decide what it is, so this is a name and never a path.
-pub const Program = enum { nix, nix_store };
-
-pub const Invocation = struct {
-    program: Program = .nix,
-    args: []const []const u8,
-    pins: []const Variable = &.{},
-    /// Fed to the program on stdin. `nix-store --load-db` with nothing on
-    /// stdin loads nothing and still reports success, which leaves an empty
-    /// database that reads as a working one.
-    stdin: []const u8 = "",
-};
-
-pub const Runner = struct {
-    ptr: *anyopaque,
-    vtable: *const VTable,
-    store_env: ?*const std.process.Environ.Map = null,
-
-    pub const VTable = struct {
-        run: *const fn (
-            ptr: *anyopaque,
-            allocator: std.mem.Allocator,
-            io: std.Io,
-            call: Invocation,
-        ) Error!proc.Output,
-    };
-
-    pub fn run(
-        self: Runner,
-        allocator: std.mem.Allocator,
-        io: std.Io,
-        args: []const []const u8,
-    ) Error!proc.Output {
-        return self.vtable.run(self.ptr, allocator, io, .{ .args = args });
-    }
-
-    pub fn runPinned(
-        self: Runner,
-        allocator: std.mem.Allocator,
-        io: std.Io,
-        args: []const []const u8,
-        pins: []const Variable,
-    ) Error!proc.Output {
-        return self.vtable.run(self.ptr, allocator, io, .{ .args = args, .pins = pins });
-    }
-
-    pub fn runInvocation(
-        self: Runner,
-        allocator: std.mem.Allocator,
-        io: std.Io,
-        call: Invocation,
-    ) Error!proc.Output {
-        return self.vtable.run(self.ptr, allocator, io, call);
-    }
-};
-
-pub const Host = struct {
-    nix_program: []const u8 = "",
-    env: *const std.process.Environ.Map,
-    timeout_ns: u64 = default_timeout_ns,
-    diag: ?*?Diagnostic = null,
-
-    pub fn runner(self: *const Host) Runner {
-        return .{ .ptr = @constCast(self), .vtable = &vtable, .store_env = self.env };
-    }
-
-    const vtable = Runner.VTable{ .run = runFn };
-
-    fn runFn(
-        ptr: *anyopaque,
-        allocator: std.mem.Allocator,
-        io: std.Io,
-        call: Invocation,
-    ) Error!proc.Output {
-        if (!builtin.is_test) return error.RunnerFailed;
-        const self: *Host = @ptrCast(@alignCast(ptr));
-
-        const sink = diagnostic.sinkOf(allocator, self.diag);
-
-        var argv: std.ArrayList([]const u8) = .empty;
-        defer argv.deinit(allocator);
-        const program = switch (call.program) {
-            .nix => self.nix_program,
-            // The same binary under another name, so it has to be the one
-            // beside nix and not whatever a PATH search finds.
-            .nix_store => try std.fs.path.join(allocator, &.{
-                std.fs.path.dirname(self.nix_program) orelse ".",
-                "nix-store",
-            }),
-        };
-        defer if (call.program == .nix_store) allocator.free(program);
-
-        try argv.append(allocator, program);
-        try argv.appendSlice(allocator, call.args);
-
-        // The host's own environment stays whole, so nix still reads the user's configuration and registry. A pin is added on top of it and lives only as long as this one call.
-        var pinned: ?std.process.Environ.Map = if (call.pins.len == 0) null else try pinnedEnv(
-            allocator,
-            self.env,
-            call.pins,
-        );
-        defer if (pinned) |*one| one.deinit();
-
-        return proc.run(allocator, io, .{
-            .argv = argv.items,
-            .env = if (pinned) |*one| one else self.env,
-            // The same bound store.closureOf gives its own nix path-info: a closure of thirty thousand paths sits far below this, and a nix that writes without end must not take the session's memory with it.
-            .max_output_bytes = 10 * 1024 * 1024,
-            .timeout_ns = self.timeout_ns,
-            .stdin = call.stdin,
-            .diag = sink,
-        }) catch |err| switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            error.TimedOut => error.RunnerTimedOut,
-            else => {
-                _ = diagnostic.note(sink, .{ .nix_not_runnable = err });
-                return error.RunnerFailed;
-            },
-        };
-    }
-};
-
-fn pinnedEnv(
-    allocator: std.mem.Allocator,
-    base: *const std.process.Environ.Map,
-    pins: []const Variable,
-) std.mem.Allocator.Error!std.process.Environ.Map {
-    var copy = std.process.Environ.Map.init(allocator);
-    errdefer copy.deinit();
-    for (base.keys(), base.values()) |name, value| try copy.put(name, value);
-    for (pins) |one| try copy.put(one.name, one.value);
-    return copy;
-}
-
 pub const Request = struct {
     program: []const u8,
     registry: []const u8 = default_registry,
@@ -226,32 +84,21 @@ pub const Answer = union(enum) {
 pub fn resolve(
     allocator: std.mem.Allocator,
     io: std.Io,
-    runner: Runner,
+    env: *const std.process.Environ.Map,
     request: Request,
 ) Error!Answer {
     checkName(request.program) catch |err| return .{ .refused = try nameRefusal(allocator, request.program, err) };
-
     const installable = try installableFor(allocator, request.registry, request.program);
-
-    const env = runner.store_env orelse {
-        if (!@import("builtin").is_test) return error.RunnerFailed;
-        var output = try runner.run(allocator, io, &.{ "build", "--no-link", "--print-out-paths", installable });
-        defer output.deinit(allocator);
-        if (!output.succeeded()) return .{ .refused = try explainFailure(allocator, request, output.stderr) };
-        const paths = try store.parsePathList(allocator, output.stdout);
-        return providedFromOutputs(allocator, io, runner, request, installable, paths);
-    };
     const recipe = evaluatePackage(allocator, io, env, installable, .startup) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .refused = try explainFailure(allocator, request, @errorName(err)) },
     };
-    return realizePackage(allocator, io, runner, env, request, installable, recipe);
+    return realizePackage(allocator, io, env, request, installable, recipe);
 }
 
 pub fn realizePackage(
     allocator: std.mem.Allocator,
     io: std.Io,
-    runner: Runner,
     env: *const std.process.Environ.Map,
     request: Request,
     installable: []const u8,
@@ -265,13 +112,29 @@ pub fn realizePackage(
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .refused = try explainFailure(allocator, request, @errorName(err)) },
     };
-    return providedFromOutputs(allocator, io, runner, request, installable, out_paths);
+    return providedFromOutputs(allocator, io, env, request, installable, out_paths);
 }
 
 pub fn providedFromOutputs(
     allocator: std.mem.Allocator,
     io: std.Io,
-    runner: Runner,
+    env: *const std.process.Environ.Map,
+    request: Request,
+    installable: []const u8,
+    out_paths: []const []const u8,
+) Error!Answer {
+    return provideWithStore(allocator, io, .{ .daemon = env }, request, installable, out_paths);
+}
+
+const StoreAccess = union(enum) {
+    daemon: *const std.process.Environ.Map,
+    fixture: if (builtin.is_test) *FakeRunner else noreturn,
+};
+
+fn provideWithStore(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    access: StoreAccess,
     request: Request,
     installable: []const u8,
     out_paths: []const []const u8,
@@ -285,12 +148,12 @@ pub fn providedFromOutputs(
         ) };
     }
 
-    if (try refusedProvenance(allocator, io, runner, request, out_paths)) |refusal| {
+    if (try refusedProvenance(allocator, io, access, request, out_paths)) |refusal| {
         return .{ .refused = refusal };
     }
 
     var said: []const u8 = "";
-    const mounts = try mountsFor(allocator, io, runner, out_paths, &said) orelse {
+    const mounts = try mountsFor(allocator, io, access, out_paths, &said) orelse {
         return .{ .refused = try std.fmt.allocPrint(
             allocator,
             "{s} was built and what it needs could not be read, so it was not added to the " ++
@@ -459,18 +322,20 @@ pub fn inspectPackage(
 fn refusedProvenance(
     allocator: std.mem.Allocator,
     io: std.Io,
-    runner: Runner,
+    access: StoreAccess,
     request: Request,
     out_paths: []const []const u8,
 ) Error!?[]u8 {
     if (request.provenance.asksNothing()) return null;
 
-    const verdict = if (runner.store_env) |env|
-        try provenance.checkDaemon(allocator, io, env, request.provenance, out_paths)
-    else fixture: {
-        const args = try provenance.argsFor(allocator, out_paths);
-        const answered = try runner.run(allocator, io, args);
-        break :fixture try provenance.check(allocator, request.provenance, if (answered.succeeded()) answered.stdout else answered.stderr);
+    const verdict = switch (access) {
+        .daemon => |env| try provenance.checkDaemon(allocator, io, env, request.provenance, out_paths),
+        .fixture => |fixture| result: {
+            if (!builtin.is_test) unreachable;
+            const args = try provenance.argsFor(allocator, out_paths);
+            const answered = try fixture.run(allocator, args);
+            break :result try provenance.check(allocator, request.provenance, if (answered.succeeded()) answered.stdout else answered.stderr);
+        },
     };
 
     return switch (verdict) {
@@ -484,32 +349,34 @@ pub const Mounts = struct {
     store_paths: []const []const u8,
 };
 
-pub fn mountsFor(
+fn mountsFor(
     allocator: std.mem.Allocator,
     io: std.Io,
-    runner: Runner,
+    access: StoreAccess,
     out_paths: []const []const u8,
     said: *[]const u8,
 ) Error!?Mounts {
-    const paths = if (runner.store_env) |env|
-        store.strictHostClosure(allocator, io, env, out_paths) catch |err| switch (err) {
+    const paths = switch (access) {
+        .daemon => |env| store.strictHostClosure(allocator, io, env, out_paths) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 said.* = @errorName(err);
                 return null;
             },
-        }
-    else fixture: {
-        var closure_args: std.ArrayList([]const u8) = .empty;
-        defer closure_args.deinit(allocator);
-        try closure_args.appendSlice(allocator, &.{ "path-info", "-r", "--" });
-        try closure_args.appendSlice(allocator, out_paths);
-        const listed = try runner.run(allocator, io, closure_args.items);
-        if (!listed.succeeded()) {
-            said.* = lastLine(listed.stderr);
-            return null;
-        }
-        break :fixture try store.parsePathList(allocator, listed.stdout);
+        },
+        .fixture => |fixture| result: {
+            if (!builtin.is_test) unreachable;
+            var closure_args: std.ArrayList([]const u8) = .empty;
+            defer closure_args.deinit(allocator);
+            try closure_args.appendSlice(allocator, &.{ "path-info", "-r", "--" });
+            try closure_args.appendSlice(allocator, out_paths);
+            const listed = try fixture.run(allocator, closure_args.items);
+            if (!listed.succeeded()) {
+                said.* = lastLine(listed.stderr);
+                return null;
+            }
+            break :result try store.parsePathList(allocator, listed.stdout);
+        },
     };
 
     const bin_dirs = try allocator.alloc([]const u8, out_paths.len);
@@ -663,12 +530,21 @@ pub fn lastLine(stderr: []const u8) []const u8 {
 
 const testing = std.testing;
 
+fn resolveFixture(allocator: std.mem.Allocator, io: std.Io, fixture: *FakeRunner, request: Request) Error!Answer {
+    checkName(request.program) catch |err| return .{ .refused = try nameRefusal(allocator, request.program, err) };
+    const installable = try installableFor(allocator, request.registry, request.program);
+    var output = try fixture.run(allocator, &.{ "build", "--no-link", "--print-out-paths", installable });
+    defer output.deinit(allocator);
+    if (!output.succeeded()) return .{ .refused = try explainFailure(allocator, request, output.stderr) };
+    const paths = try store.parsePathList(allocator, output.stdout);
+    return provideWithStore(allocator, io, .{ .fixture = fixture }, request, installable, paths);
+}
+
 const FakeRunner = struct {
     replies: []const Reply,
     seen: std.ArrayList([]const []const u8) = .empty,
     gpa: std.mem.Allocator,
     calls: usize = 0,
-    last_pins: usize = 0,
 
     const Reply = struct {
         code: u8 = 0,
@@ -676,23 +552,8 @@ const FakeRunner = struct {
         stderr: []const u8 = "",
     };
 
-    fn runner(self: *FakeRunner) Runner {
-        return .{ .ptr = self, .vtable = &vtable };
-    }
-
-    const vtable = Runner.VTable{ .run = runFn };
-
-    fn runFn(
-        ptr: *anyopaque,
-        allocator: std.mem.Allocator,
-        io: std.Io,
-        call: Invocation,
-    ) Error!proc.Output {
-        const args = call.args;
-        _ = io;
-        const self: *FakeRunner = @ptrCast(@alignCast(ptr));
+    fn run(self: *FakeRunner, allocator: std.mem.Allocator, args: []const []const u8) Error!proc.Output {
         std.debug.assert(self.calls < self.replies.len);
-        self.last_pins = call.pins.len;
 
         const copy = try self.gpa.alloc([]const u8, args.len);
         for (args, copy) |from, *to| to.* = try self.gpa.dupe(u8, from);
@@ -738,7 +599,7 @@ test "a name that is not a package name is refused before nix is run at all" {
 
     var fake = FakeRunner{ .gpa = gpa, .replies = &.{} };
     defer fake.deinit();
-    const answer = try resolve(gpa, testing.io, fake.runner(), .{ .program = "github:someone/evil#payload" });
+    const answer = try resolveFixture(gpa, testing.io, &fake, .{ .program = "github:someone/evil#payload" });
     defer gpa.free(answer.refused);
     try testing.expectEqual(@as(usize, 0), fake.calls);
     try testing.expect(std.mem.indexOf(u8, answer.refused, "is not a package name") != null);
@@ -762,7 +623,7 @@ test "resolve builds the registry attribute and mounts the whole closure" {
     var fake = FakeRunner{ .gpa = gpa, .replies = &replies };
     defer fake.deinit();
 
-    const answer = try resolve(arena, testing.io, fake.runner(), .{ .program = "ripgrep" });
+    const answer = try resolveFixture(arena, testing.io, &fake, .{ .program = "ripgrep" });
     const provided = answer.provided;
 
     try testing.expectEqualStrings("nixpkgs#ripgrep", provided.installable);
@@ -806,7 +667,7 @@ test "a package with two outputs puts both bin directories on the path" {
     var fake = FakeRunner{ .gpa = gpa, .replies = &replies };
     defer fake.deinit();
 
-    const answer = try resolve(arena, testing.io, fake.runner(), .{ .program = "thing" });
+    const answer = try resolveFixture(arena, testing.io, &fake, .{ .program = "thing" });
     try testing.expectEqual(@as(usize, 2), answer.provided.bin_dirs.len);
     try testing.expectEqual(@as(usize, 5), fake.seen.items[1].len);
 }
@@ -824,7 +685,7 @@ test "a registry the project chose is the one that is searched" {
     var fake = FakeRunner{ .gpa = gpa, .replies = &replies };
     defer fake.deinit();
 
-    const answer = try resolve(arena, testing.io, fake.runner(), .{
+    const answer = try resolveFixture(arena, testing.io, &fake, .{
         .program = "tool",
         .registry = "git+file:///srv/our-nixpkgs",
     });
@@ -898,7 +759,7 @@ test "a build that produces no output path is a refusal and not an empty toolcha
     var fake = FakeRunner{ .gpa = gpa, .replies = &replies };
     defer fake.deinit();
 
-    const answer = try resolve(arena_state.allocator(), testing.io, fake.runner(), .{ .program = "empty" });
+    const answer = try resolveFixture(arena_state.allocator(), testing.io, &fake, .{ .program = "empty" });
 
     try testing.expectEqual(@as(usize, 1), fake.calls);
     try testing.expect(std.mem.indexOf(u8, answer.refused, "produced no output path") != null);
@@ -928,7 +789,7 @@ test "a tool from a store the project does not name is refused before it is moun
     var fake = FakeRunner{ .gpa = gpa, .replies = &replies };
     defer fake.deinit();
 
-    const answer = try resolve(arena, testing.io, fake.runner(), .{
+    const answer = try resolveFixture(arena, testing.io, &fake, .{
         .program = "ripgrep",
         .provenance = .{ .from = &.{"https://cache.nixos.org"} },
     });
@@ -962,7 +823,7 @@ test "a tool that answers the expectation is mounted, and the question is asked 
     var fake = FakeRunner{ .gpa = gpa, .replies = &replies };
     defer fake.deinit();
 
-    const answer = try resolve(arena, testing.io, fake.runner(), .{
+    const answer = try resolveFixture(arena, testing.io, &fake, .{
         .program = "ripgrep",
         .provenance = .{ .required = true, .built_by = &.{"zeta3a"} },
     });
@@ -983,7 +844,7 @@ test "a nix that cannot answer where a path came from keeps the tool out" {
     var fake = FakeRunner{ .gpa = gpa, .replies = &replies };
     defer fake.deinit();
 
-    const answer = try resolve(arena, testing.io, fake.runner(), .{
+    const answer = try resolveFixture(arena, testing.io, &fake, .{
         .program = "ripgrep",
         .provenance = .{ .required = true },
     });

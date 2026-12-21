@@ -11,7 +11,6 @@
   mcp-server-time,
   flakever,
   pkg-config,
-  sqlite,
   vulkan-loader,
   jdk17,
   gradle_8,
@@ -123,10 +122,8 @@ stdenv.mkDerivation (finalAttrs: {
 
   zigDeps = zig.fetchDeps {
     inherit (finalAttrs) src pname version;
-    hash = "sha256-RDRxDY7clkOo3TUwgPALsFeccAIdC4atLY9Q+8qbb+o=";
+    hash = "sha256-FuIURzamaxmPDKAa9PV4hsdQByqGaV4C2RNYKlFocvE=";
   };
-
-  buildInputs = [ sqlite ];
 
   nativeBuildInputs = [
     pkg-config
@@ -171,7 +168,6 @@ stdenv.mkDerivation (finalAttrs: {
         mcp-probe-http
         tree-sitter
         pkg-config
-        sqlite
         vulkan-loader
       ]
       ++ lib.optionals useAndroidSdk [

@@ -3,6 +3,7 @@
 //! driver for itself.
 
 const std = @import("std");
+const chock_zon = @import("chock-zon");
 
 const limits = @import("limits.zig");
 
@@ -253,41 +254,20 @@ pub fn parse(
     var zeroing: Zeroing = .{ .child = gpa };
     const tree = zeroing.allocator();
 
-    var ast = std.zig.Ast.parse(tree, source, .{ .mode = .zon }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-    };
-    defer ast.deinit(tree);
-
-    var zoir = try std.zig.ZonGen.generate(tree, ast, .{ .parse_str_lits = true });
-    defer zoir.deinit(tree);
+    var doc = try chock_zon.Document.init(tree, source, .{ .parse_str_lits = true });
+    defer doc.deinit(tree);
     // A file that cannot be read is a refusal. An empty block here would let a
     // typo above the sandbox block drop the driver the file asked for.
-    if (zoir.hasCompileErrors()) {
+    if (doc.zoir.hasCompileErrors()) {
         _ = note(diag, .malformed);
         return error.InvalidSandbox;
     }
 
-    const node = try findBlock(zoir, diag) orelse return .{};
-    return readDriver(gpa, zoir, node, diag);
-}
-
-fn findBlock(zoir: std.zig.Zoir, diag: ?*?Diagnostic) ParseError!?std.zig.Zoir.Node.Index {
-    const root: std.zig.Zoir.Node.Index = .root;
-    switch (root.get(&zoir)) {
-        .struct_literal => |fields| {
-            for (fields.names, 0..) |name, at| {
-                if (std.mem.eql(u8, name.get(&zoir), block_name)) {
-                    return fields.vals.at(@intCast(at));
-                }
-            }
-            return null;
-        },
-        .empty_literal => return null,
-        else => {
-            _ = note(diag, .not_a_struct_literal);
-            return error.InvalidSandbox;
-        },
-    }
+    const node = (doc.find(block_name) catch {
+        _ = note(diag, .not_a_struct_literal);
+        return error.InvalidSandbox;
+    }) orelse return .{};
+    return readDriver(gpa, doc.zoir, node, diag);
 }
 
 fn readDriver(

@@ -2,6 +2,7 @@
 //! one connected descriptor back.
 
 const std = @import("std");
+const packet = @import("packet.zig");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 
@@ -57,48 +58,29 @@ pub fn ask(fd: i32, host: []const u8, port: u16) AskError!Answer {
     var request = Request{ .port = port, .host_len = @intCast(host.len), .host = @splat(0) };
     @memcpy(request.host[0..host.len], host);
 
-    const sent = linux.sendto(
-        fd,
-        @ptrCast(&request),
-        @sizeOf(Request),
-        linux.MSG.NOSIGNAL,
-        null,
-        0,
-    );
+    const sent = linux.sendto(fd, @ptrCast(&request), @sizeOf(Request), linux.MSG.NOSIGNAL, null, 0);
     if (linux.errno(sent) != .SUCCESS or sent != @sizeOf(Request)) return error.BrokerGone;
-
     var reply: Reply = undefined;
-    var iov = [1]std.posix.iovec{.{ .base = @ptrCast(&reply), .len = @sizeOf(Reply) }};
-    var control: [control_bytes]u8 align(@alignOf(linux.cmsghdr)) = undefined;
-    var message = linux.msghdr{
-        .name = null,
-        .namelen = 0,
-        .iov = &iov,
-        .iovlen = 1,
-        .control = &control,
-        .controllen = control.len,
-        .flags = 0,
+    const received = switch (packet.receive(fd, std.mem.asBytes(&reply), true)) {
+        .packet => |message| message,
+        else => return error.BrokerGone,
     };
-
-    const rc = linux.recvmsg(fd, &message, linux.MSG.CMSG_CLOEXEC);
-    if (linux.errno(rc) != .SUCCESS) return error.BrokerGone;
-    if (rc == 0) return error.BrokerGone;
-    if (rc != @sizeOf(Reply)) return error.BrokerProtocol;
-    if (reply.magic != reply_magic) return error.BrokerProtocol;
-
-    const received = firstReceivedFd(&message, &control);
+    if (received.len != @sizeOf(Reply) or reply.magic != reply_magic) {
+        if (received.handle) |handle| _ = linux.close(handle);
+        return error.BrokerProtocol;
+    }
 
     switch (reply.status) {
         .granted => {
-            const handle = received orelse return error.BrokerProtocol;
+            const handle = received.handle orelse return error.BrokerProtocol;
             return .{ .granted = handle };
         },
         .refused => {
-            if (received) |handle| _ = linux.close(handle);
+            if (received.handle) |handle| _ = linux.close(handle);
             return .refused;
         },
         _ => {
-            if (received) |handle| _ = linux.close(handle);
+            if (received.handle) |handle| _ = linux.close(handle);
             return error.BrokerProtocol;
         },
     }
@@ -112,26 +94,12 @@ pub const Outcome = enum {
 
 pub fn serveOne(fd: i32, broker: NetBroker) Outcome {
     var request: Request = undefined;
-    var iov = [1]std.posix.iovec{.{ .base = @ptrCast(&request), .len = @sizeOf(Request) }};
-    var message = linux.msghdr{
-        .name = null,
-        .namelen = 0,
-        .iov = &iov,
-        .iovlen = 1,
-        .control = null,
-        .controllen = 0,
-        .flags = 0,
+    const received = switch (packet.receive(fd, std.mem.asBytes(&request), false)) {
+        .packet => |message| message,
+        .nothing => return .nothing,
+        .peer_gone => return .peer_gone,
     };
-
-    const rc = linux.recvmsg(fd, &message, 0);
-    switch (linux.errno(rc)) {
-        .SUCCESS => {},
-        .AGAIN, .INTR => return .nothing,
-        else => return .peer_gone,
-    }
-    if (rc == 0) return .peer_gone;
-    if (rc != @sizeOf(Request)) return refuse(fd);
-    if ((message.flags & linux.MSG.TRUNC) != 0) return refuse(fd);
+    if (received.len != @sizeOf(Request) or (received.flags & linux.MSG.TRUNC) != 0) return refuse(fd);
     if (request.magic != request_magic) return refuse(fd);
     if (request.port == 0) return refuse(fd);
     if (request.host_len == 0 or request.host_len > max_host_bytes) return refuse(fd);
@@ -171,94 +139,16 @@ pub fn hostBytesAreUsable(host: []const u8) bool {
 }
 
 fn refuse(fd: i32) Outcome {
-    var reply = Reply{ .status = .refused };
-    var iov = [1]std.posix.iovec_const{.{ .base = @ptrCast(&reply), .len = @sizeOf(Reply) }};
-    var message = linux.msghdr_const{
-        .name = null,
-        .namelen = 0,
-        .iov = &iov,
-        .iovlen = 1,
-        .control = null,
-        .controllen = 0,
-        .flags = 0,
-    };
-    const rc = linux.sendmsg(fd, &message, linux.MSG.NOSIGNAL);
-    if (linux.errno(rc) != .SUCCESS) return .peer_gone;
+    if (!packet.send(fd, std.mem.asBytes(&Reply{ .status = .refused }), null)) return .peer_gone;
     return .served;
 }
 
 fn grant(fd: i32, handle: i32) Outcome {
-    var reply = Reply{ .status = .granted };
-    var iov = [1]std.posix.iovec_const{.{ .base = @ptrCast(&reply), .len = @sizeOf(Reply) }};
-
-    var control: [control_bytes]u8 align(@alignOf(linux.cmsghdr)) = @splat(0);
-    const header: *linux.cmsghdr = @ptrCast(@alignCast(&control));
-    header.* = .{
-        .len = cmsg_len,
-        .level = linux.SOL.SOCKET,
-        .type = linux.SCM.RIGHTS,
-    };
-    @memcpy(control[cmsg_data_offset..][0..@sizeOf(i32)], std.mem.asBytes(&handle));
-
-    var message = linux.msghdr_const{
-        .name = null,
-        .namelen = 0,
-        .iov = &iov,
-        .iovlen = 1,
-        .control = &control,
-        .controllen = control.len,
-        .flags = 0,
-    };
-    const rc = linux.sendmsg(fd, &message, linux.MSG.NOSIGNAL);
-    if (linux.errno(rc) != .SUCCESS) return .peer_gone;
+    if (!packet.send(fd, std.mem.asBytes(&Reply{ .status = .granted }), handle)) return .peer_gone;
     return .served;
 }
 
-pub fn cmsgAlign(len: usize) usize {
-    const width: usize = @sizeOf(usize);
-    return (len + width - 1) & ~(width - 1);
-}
-
-pub const cmsg_data_offset: usize = cmsgAlign(@sizeOf(linux.cmsghdr));
-
-pub const cmsg_len: usize = cmsg_data_offset + @sizeOf(i32);
-
-pub const control_bytes: usize = cmsg_data_offset + cmsgAlign(@sizeOf(i32));
-
-pub fn firstReceivedFd(message: *const linux.msghdr, control: []align(@alignOf(linux.cmsghdr)) const u8) ?i32 {
-    if (message.controllen < cmsg_len) return null;
-    if ((message.flags & linux.MSG.CTRUNC) != 0) return null;
-
-    const header: *const linux.cmsghdr = @ptrCast(@alignCast(control.ptr));
-    if (header.level != linux.SOL.SOCKET or header.type != linux.SCM.RIGHTS) return null;
-    if (header.len < cmsg_len or header.len > message.controllen) return null;
-
-    const payload = header.len - cmsg_data_offset;
-    const count = payload / @sizeOf(i32);
-    if (count == 0) return null;
-
-    var first: i32 = undefined;
-    @memcpy(std.mem.asBytes(&first), control[cmsg_data_offset..][0..@sizeOf(i32)]);
-    var index: usize = 1;
-    while (index < count) : (index += 1) {
-        var extra: i32 = undefined;
-        @memcpy(std.mem.asBytes(&extra), control[cmsg_data_offset + index * @sizeOf(i32) ..][0..@sizeOf(i32)]);
-        _ = linux.close(extra);
-    }
-    return first;
-}
-
-pub fn makePair() error{SocketFailed}![2]i32 {
-    var fds: [2]i32 = undefined;
-    const rc = linux.socketpair(
-        linux.AF.UNIX,
-        linux.SOCK.SEQPACKET | linux.SOCK.CLOEXEC,
-        0,
-        &fds,
-    );
-    if (linux.errno(rc) != .SUCCESS) return error.SocketFailed;
-    return fds;
-}
+pub const makePair = packet.makePair;
 
 const testing = std.testing;
 
@@ -302,20 +192,11 @@ const ReadReply = struct {
 
 fn readReply(fd: i32) !ReadReply {
     var reply: Reply = undefined;
-    var iov = [1]std.posix.iovec{.{ .base = @ptrCast(&reply), .len = @sizeOf(Reply) }};
-    var control: [control_bytes]u8 align(@alignOf(linux.cmsghdr)) = @splat(0);
-    var message = linux.msghdr{
-        .name = null,
-        .namelen = 0,
-        .iov = &iov,
-        .iovlen = 1,
-        .control = &control,
-        .controllen = control.len,
-        .flags = 0,
+    const received = switch (packet.receive(fd, std.mem.asBytes(&reply), true)) {
+        .packet => |message| message,
+        else => return error.NothingArrived,
     };
-    const rc = linux.recvmsg(fd, &message, linux.MSG.CMSG_CLOEXEC);
-    if (linux.errno(rc) != .SUCCESS) return error.NothingArrived;
-    return .{ .reply = reply, .handle = firstReceivedFd(&message, &control), .bytes = rc };
+    return .{ .reply = reply, .handle = received.handle, .bytes = received.len };
 }
 
 fn sendRequest(fd: i32, host: []const u8, port: u16) !void {
@@ -486,10 +367,10 @@ test "a descriptor a sandboxed process sends across is never received" {
 
     var request = Request{ .port = 443, .host_len = 15, .host = fill("api.example.com") };
     var iov = [1]std.posix.iovec_const{.{ .base = @ptrCast(&request), .len = @sizeOf(Request) }};
-    var control: [control_bytes]u8 align(@alignOf(linux.cmsghdr)) = @splat(0);
+    var control: [packet.control_bytes]u8 align(@alignOf(linux.cmsghdr)) = @splat(0);
     const header: *linux.cmsghdr = @ptrCast(@alignCast(&control));
-    header.* = .{ .len = cmsg_len, .level = linux.SOL.SOCKET, .type = linux.SCM.RIGHTS };
-    @memcpy(control[cmsg_data_offset..][0..@sizeOf(i32)], std.mem.asBytes(&upstream[0]));
+    header.* = .{ .len = packet.cmsg_len, .level = linux.SOL.SOCKET, .type = linux.SCM.RIGHTS };
+    @memcpy(control[packet.cmsg_data_offset..][0..@sizeOf(i32)], std.mem.asBytes(&upstream[0]));
     var message = linux.msghdr_const{
         .name = null,
         .namelen = 0,
@@ -561,9 +442,9 @@ test "a name that is a name is accepted, and every shape rule is a rule that ref
 test "the wire structures have the size and the layout the kernel is given" {
     try testing.expectEqual(@as(usize, 264), @sizeOf(Request));
     try testing.expectEqual(@as(usize, 8), @sizeOf(Reply));
-    try testing.expectEqual(@as(usize, 16), cmsg_data_offset);
-    try testing.expectEqual(@as(usize, 20), cmsg_len);
-    try testing.expectEqual(@as(usize, 24), control_bytes);
+    try testing.expectEqual(@as(usize, 16), packet.cmsg_data_offset);
+    try testing.expectEqual(@as(usize, 20), packet.cmsg_len);
+    try testing.expectEqual(@as(usize, 24), packet.control_bytes);
 }
 
 test "a far end that has gone answers BrokerGone rather than waiting" {

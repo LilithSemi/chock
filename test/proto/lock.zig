@@ -58,6 +58,8 @@ const scanned_roots = [_][]const u8{ "lib", "src", "test" };
 const spawned_programs = [_][]const u8{
     // `main` points `src/tty.zig`'s streams at the process's own descriptors, so it may name standard error.
     "src/main.zig",
+    // The phase worker streams Nix build logs on its captured error descriptor.
+    "src/derive.zig",
     "test/sandbox/probe.zig",
     "test/sandbox/probe/",
     "test/workspace/escape_probe.zig",
@@ -75,6 +77,9 @@ const spawned_programs = [_][]const u8{
 /// test nothing, because under `zig build` descriptor 1 is the runner's pipe.
 const own_stdout_programs = [_][]const u8{
     "src/main.zig",
+    // These internal workers send their results over a dedicated stdout pipe.
+    "src/derive.zig",
+    "src/run/nix_eval.zig",
     "src/tty.zig",
     "src/ui.zig",
     "src/login.zig",

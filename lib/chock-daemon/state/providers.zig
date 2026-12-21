@@ -103,17 +103,6 @@ pub fn create(
     errdefer connection.rollback() catch {};
     var created_buffer: [24]u8 = undefined;
     const created_text = std.fmt.bufPrint(&created_buffer, "{d}", .{created_ms}) catch unreachable;
-    const types = [_]quarry.TypeId{
-        self.text_type, self.text_type, self.text_type, self.text_type,
-        self.text_type, self.text_type, self.text_type, self.text_type,
-        self.int_type,
-    };
-    const insert = try connection.prepare(
-        "INSERT INTO llm_providers (id, name, provider_kind, scope_kind, scope_id, configuration, credential_ref, created_by_identity_id, created_ms) " ++
-            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
-        &types,
-        null,
-    );
     const params = [_]quarry.Param{
         textParam(self.text_type, &id),
         textParam(self.text_type, name),
@@ -125,7 +114,12 @@ pub fn create(
         textParam(self.text_type, actor_identity_id),
         .{ .type_id = self.int_type, .format = .text, .bytes = created_text },
     };
-    var cursor = try connection.execute(insert, &params, null);
+    var cursor = try sql.execute(
+        connection,
+        "INSERT INTO llm_providers (id, name, provider_kind, scope_kind, scope_id, configuration, credential_ref, created_by_identity_id, created_ms) " ++
+            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        &params,
+    );
     try cursor.finish();
 
     const manager_rule: Rule = .{
@@ -270,14 +264,12 @@ pub fn credentialRef(
     if (!isUuid(provider_id)) return error.InvalidProvider;
     const connection = try self.pool.acquire();
     defer self.pool.release(connection);
-    const types = [_]quarry.TypeId{self.text_type};
-    const statement = try connection.prepare(
-        "SELECT credential_ref FROM llm_providers WHERE id = $1",
-        &types,
-        null,
-    );
     const params = [_]quarry.Param{textParam(self.text_type, provider_id)};
-    var cursor = try connection.execute(statement, &params, null);
+    var cursor = try sql.execute(
+        connection,
+        "SELECT credential_ref FROM llm_providers WHERE id = $1",
+        &params,
+    );
     const row = (try cursor.next()) orelse return error.InvalidProvider;
     const reference = try arena.dupe(u8, row.get(0) orelse return error.UnexpectedResult);
     if (try cursor.next() != null) return error.UnexpectedResult;

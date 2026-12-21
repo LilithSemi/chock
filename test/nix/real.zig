@@ -42,46 +42,14 @@ fn evaluateDerivation(
 }
 
 /// A fixed output derivation. The URL names a host nothing here ever reaches.
-fn evaluateFetchDerivation(
-    allocator: std.mem.Allocator,
-    driver: *chock_nix.backend.Driver,
-    name: []const u8,
-) ![]const u8 {
-    var session = try chock_nix.eval.Session.init(allocator, .{
-        .store_writes = true,
-        .store_backend = driver.backend(),
-    });
-    defer session.deinit();
-
-    const expression = try std.fmt.allocPrint(
-        allocator,
-        "derivation {{ name = \"{s}\"; builder = \"builtin:fetchurl\"; system = \"{s}\"; " ++
-            "outputHashMode = \"flat\"; outputHashAlgo = \"sha256\"; " ++
-            "outputHash = \"{s}\"; url = \"{s}\"; }}",
-        .{ name, no_such_system, @as([64]u8, @splat('0')), probe_url },
-    );
-    defer allocator.free(expression);
-
-    var buffer: [512]u8 = undefined;
-    const answer = try session.answer(&buffer, expression);
-    try session.ensureDerivation(answer.derivation_path.?);
-    return drvPathOf(driver).?;
-}
-
-const probe_url = "https://files.chock-test.invalid/probe.tar.gz";
-const probe_host = "files.chock-test.invalid";
-
 const RecordingGate = struct {
     gpa: std.mem.Allocator,
     permitted: bool,
     asked: std.ArrayList([]const u8) = .empty,
-    opaque_asked: std.ArrayList([]const u8) = .empty,
 
     fn deinit(self: *RecordingGate) void {
         for (self.asked.items) |one| self.gpa.free(one);
         self.asked.deinit(self.gpa);
-        for (self.opaque_asked.items) |one| self.gpa.free(one);
-        self.opaque_asked.deinit(self.gpa);
     }
 
     fn gate(self: *RecordingGate) chock_nix.fetch.Gate {
@@ -90,36 +58,11 @@ const RecordingGate = struct {
 
     const vtable = chock_nix.fetch.Gate.VTable{
         .permit_all = permitAllFn,
-        .permit_opaque = permitOpaqueFn,
         .rule_for = settlesNothing,
-        .permit_site = permitSiteFn,
     };
-
-    fn permitOpaqueFn(
-        ptr: *anyopaque,
-        allocator: std.mem.Allocator,
-        subjects: []const []const u8,
-    ) std.mem.Allocator.Error!chock_nix.fetch.Verdict {
-        const self: *RecordingGate = @ptrCast(@alignCast(ptr));
-        try self.opaque_asked.append(self.gpa, try self.gpa.dupe(u8, subjects[0]));
-        if (self.permitted) return .permitted;
-        return .{ .refused = try allocator.dupe(u8, "no rule allows a fetch with no url") };
-    }
 
     fn settlesNothing(_: *anyopaque, _: chock_nix.fetch.Fetch) chock_nix.fetch.RuleAnswer {
         return .unsettled;
-    }
-
-    fn permitSiteFn(
-        ptr: *anyopaque,
-        allocator: std.mem.Allocator,
-        _: chock_nix.fetch.MirrorSite,
-        chosen: chock_nix.fetch.Fetch,
-    ) std.mem.Allocator.Error!chock_nix.fetch.Verdict {
-        const self: *RecordingGate = @ptrCast(@alignCast(ptr));
-        try self.asked.append(self.gpa, try self.gpa.dupe(u8, chosen.host));
-        if (self.permitted) return .permitted;
-        return .{ .refused = try allocator.dupe(u8, "no rule allows this mirror set") };
     }
 
     fn permitAllFn(
@@ -177,369 +120,19 @@ test "the derivation this session evaluated is in the host store, at the path fi
     try testing.expect(budget.written_bytes != 0);
 }
 
-test "a real nix that will not build answers in its own words, and the model reads a sentence" {
-    if (nix_path.len == 0) return error.SkipZigTest;
-
-    const gpa = testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const io = testing.io;
-
-    var store_writer = chock_nix.build.DaemonWriter.connect(
-        gpa,
-        io,
-        chock_nix.build.default_daemon_socket,
-    ) catch return error.SkipZigTest;
-    defer store_writer.deinit();
-
-    var budget: chock_nix.build.Budget = .{};
-    var writing = chock_nix.build.Writing{
-        .writer = store_writer.writer(),
-        .budget = &budget,
-    };
-
-    var driver = chock_nix.backend.Driver.init(gpa, writing.seam());
-    defer driver.deinit();
-    const drv = evaluateDerivation(gpa, &driver, "chock-refused-build-probe") catch
-        return error.SkipZigTest;
-
-    // The host's own environment is not reachable from a test, so `nix` gets an empty one.
-    var env = std.process.Environ.Map.init(gpa);
-    defer env.deinit();
-
-    var host = chock_nix.provision.Host{ .nix_program = nix_path, .env = &env };
-
-    // Nothing of this closure fetches, so a permitting gate makes a reader that found a host fail below.
-    var gate = RecordingGate{ .gpa = gpa, .permitted = true };
-    defer gate.deinit();
-
-    const installable = "/nonexistent-flake-for-this-test#packages.x86_64-linux.default";
-    const answer = chock_nix.build.realise(
-        arena,
-        io,
-        host.runner(),
-        &driver,
-        gate.gate(),
-        .{ .derivation_path = drv, .installable = installable },
-    ) catch |err| switch (err) {
-        // A `nix` that will not start tried nothing, so it claims nothing.
-        error.RunnerFailed => return error.SkipZigTest,
-        else => return err,
-    };
-
-    try testing.expect(answer == .refused);
-    try testing.expect(std.mem.indexOf(u8, answer.refused, installable) != null);
-    try testing.expect(answer.refused.len > installable.len);
-    try testing.expectEqual(@as(usize, 0), gate.asked.items.len);
-}
-
-test "a build of a path this session never produced never reaches the nix on this machine" {
-    if (nix_path.len == 0) return error.SkipZigTest;
-
-    const gpa = testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const io = testing.io;
-
-    var driver = chock_nix.backend.Driver.init(gpa, chock_nix.backend.Seam.refusing);
-    defer driver.deinit();
-
-    var env = std.process.Environ.Map.init(gpa);
-    defer env.deinit();
-    var host = chock_nix.provision.Host{ .nix_program = nix_path, .env = &env };
-
-    const other = "/nix/store/11111111111111111111111111111111-other.drv";
-    const answer = try chock_nix.build.realise(
-        arena,
-        io,
-        host.runner(),
-        &driver,
-        chock_nix.fetch.Gate.refusing,
-        .{
-            .derivation_path = other,
-            .installable = "/nonexistent-flake-for-this-test#packages.x86_64-linux.default",
-        },
-    );
-
-    try testing.expect(answer == .refused);
-    // Nix says nothing like this, so a refusal holding it never started `nix`.
-    try testing.expect(std.mem.indexOf(u8, answer.refused, other) != null);
-    try testing.expect(std.mem.indexOf(u8, answer.refused, "did not produce") != null);
-}
-
-test "a real closure holding a fixed output derivation names its host, and a no stops the build" {
-    if (nix_path.len == 0) return error.SkipZigTest;
-
-    const gpa = testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const io = testing.io;
-
-    var store_writer = chock_nix.build.DaemonWriter.connect(
-        gpa,
-        io,
-        chock_nix.build.default_daemon_socket,
-    ) catch return error.SkipZigTest;
-    defer store_writer.deinit();
-
-    var budget: chock_nix.build.Budget = .{};
-    var writing = chock_nix.build.Writing{
-        .writer = store_writer.writer(),
-        .budget = &budget,
-    };
-
-    var driver = chock_nix.backend.Driver.init(gpa, writing.seam());
-    defer driver.deinit();
-    const drv = evaluateFetchDerivation(gpa, &driver, "chock-fetch-probe") catch
-        return error.SkipZigTest;
-
-    var env = std.process.Environ.Map.init(gpa);
-    defer env.deinit();
-    var host = chock_nix.provision.Host{ .nix_program = nix_path, .env = &env };
-
-    var gate = RecordingGate{ .gpa = gpa, .permitted = false };
-    defer gate.deinit();
-
-    const installable = "/nonexistent-flake-for-this-test#packages.x86_64-linux.default";
-    const answer = chock_nix.build.realise(
-        arena,
-        io,
-        host.runner(),
-        &driver,
-        gate.gate(),
-        .{ .derivation_path = drv, .installable = installable },
-    ) catch |err| switch (err) {
-        error.RunnerFailed => return error.SkipZigTest,
-        else => return err,
-    };
-
-    try testing.expectEqual(@as(usize, 1), gate.asked.items.len);
-    try testing.expectEqualStrings(probe_host, gate.asked.items[0]);
-
-    try testing.expect(answer == .refused);
-    try testing.expect(std.mem.indexOf(u8, answer.refused, probe_host) != null);
-    try testing.expect(std.mem.indexOf(u8, answer.refused, installable) != null);
-}
-
-/// A real mirrors list found in this machine's store. Null is a reason to skip.
-fn findMirrorsList(arena: std.mem.Allocator, io: std.Io) !?struct {
-    path: []const u8,
-    first_gnu_host: []const u8,
-} {
-    var store = std.Io.Dir.cwd().openDir(io, "/nix/store", .{ .iterate = true }) catch return null;
-    defer store.close(io);
-
-    var walk = store.iterate();
-    while (walk.next(io) catch null) |entry| {
-        if (entry.kind != .file) continue;
-        if (!std.mem.endsWith(u8, entry.name, "-mirrors-list")) continue;
-
-        const path = try std.fmt.allocPrint(arena, "/nix/store/{s}", .{entry.name});
-        const text = std.Io.Dir.cwd().readFileAlloc(
-            io,
-            path,
-            arena,
-            .limited(chock_nix.fetch.max_mirrors_bytes),
-        ) catch continue;
-
-        const host = firstGnuHost(text) orelse continue;
-        return .{ .path = path, .first_gnu_host = host };
-    }
-    return null;
-}
-
-/// Read by hand, so this test does not answer with the parser it checks.
-fn firstGnuHost(text: []const u8) ?[]const u8 {
-    var lines = std.mem.tokenizeScalar(u8, text, '\n');
-    while (lines.next()) |line| {
-        if (std.mem.indexOf(u8, line, "_mirror_gnu=") == null and
-            !std.mem.startsWith(u8, line, "gnu=")) continue;
-
-        const mark = std.mem.indexOf(u8, line, "https://") orelse continue;
-        const rest = line[mark + "https://".len ..];
-        const end = std.mem.indexOfAny(u8, rest, "/ )") orelse rest.len;
-        if (end == 0) continue;
-        return rest[0..end];
-    }
-    return null;
-}
-
-fn evaluateMirrorDerivation(
-    allocator: std.mem.Allocator,
-    driver: *chock_nix.backend.Driver,
-    mirrors_path: []const u8,
-) ![]const u8 {
-    var session = try chock_nix.eval.Session.init(allocator, .{
-        .store_writes = true,
-        .store_backend = driver.backend(),
-    });
-    defer session.deinit();
-
-    const expression = try std.fmt.allocPrint(
-        allocator,
-        "derivation {{ name = \"chock-mirror-probe\"; builder = \"builtin:fetchurl\"; " ++
-            "system = \"{s}\"; outputHashMode = \"flat\"; outputHashAlgo = \"sha256\"; " ++
-            "outputHash = \"{s}\"; url = \"mirror://gnu/hello/hello-2.12.3.tar.gz\"; " ++
-            "mirrorsFile = \"{s}\"; }}",
-        .{ no_such_system, @as([64]u8, @splat('0')), mirrors_path },
-    );
-    defer allocator.free(expression);
-
-    var buffer: [512]u8 = undefined;
-    const answer = try session.answer(&buffer, expression);
-    try session.ensureDerivation(answer.derivation_path.?);
-    return drvPathOf(driver).?;
-}
-
-test "a real mirrors list of this store turns the gnu site into one host, and a no names both" {
-    if (nix_path.len == 0) return error.SkipZigTest;
-
-    const gpa = testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const io = testing.io;
-
-    const found = (try findMirrorsList(arena, io)) orelse return error.SkipZigTest;
-
-    var store_writer = chock_nix.build.DaemonWriter.connect(
-        gpa,
-        io,
-        chock_nix.build.default_daemon_socket,
-    ) catch return error.SkipZigTest;
-    defer store_writer.deinit();
-
-    var budget: chock_nix.build.Budget = .{};
-    var writing = chock_nix.build.Writing{
-        .writer = store_writer.writer(),
-        .budget = &budget,
-    };
-
-    var driver = chock_nix.backend.Driver.init(gpa, writing.seam());
-    defer driver.deinit();
-    const drv = evaluateMirrorDerivation(gpa, &driver, found.path) catch
-        return error.SkipZigTest;
-
-    var env = std.process.Environ.Map.init(gpa);
-    defer env.deinit();
-    var host = chock_nix.provision.Host{ .nix_program = nix_path, .env = &env };
-
-    var gate = RecordingGate{ .gpa = gpa, .permitted = false };
-    defer gate.deinit();
-
-    const installable = "/nonexistent-flake-for-this-test#packages.x86_64-linux.default";
-    const answer = chock_nix.build.realise(
-        arena,
-        io,
-        host.runner(),
-        &driver,
-        gate.gate(),
-        .{ .derivation_path = drv, .installable = installable },
-    ) catch |err| switch (err) {
-        error.RunnerFailed => return error.SkipZigTest,
-        else => return err,
-    };
-
-    try testing.expectEqual(@as(usize, 1), gate.asked.items.len);
-    try testing.expectEqualStrings(found.first_gnu_host, gate.asked.items[0]);
-
-    try testing.expect(answer == .refused);
-    try testing.expect(std.mem.indexOf(u8, answer.refused, "gnu") != null);
-    try testing.expect(std.mem.indexOf(u8, answer.refused, found.first_gnu_host) != null);
-}
-
-/// A real nixpkgs `fetchurl` derivation of this store. Null is a reason to skip.
-fn findFetchDerivation(arena: std.mem.Allocator, io: std.Io) !?[]const u8 {
-    const endings = [_][]const u8{
-        ".tar.gz.drv",
-        ".tar.xz.drv",
-        ".tar.bz2.drv",
-        ".cabal.drv",
-        ".zip.drv",
-    };
-
-    var store = std.Io.Dir.cwd().openDir(io, "/nix/store", .{ .iterate = true }) catch return null;
-    defer store.close(io);
-
-    var any: ?[]const u8 = null;
-    var walk = store.iterate();
-    while (walk.next(io) catch null) |entry| {
-        if (entry.kind != .file) continue;
-        const named = for (endings) |ending| {
-            if (std.mem.endsWith(u8, entry.name, ending)) break true;
-        } else false;
-        if (!named) continue;
-
-        const path = try std.fmt.allocPrint(arena, "/nix/store/{s}", .{entry.name});
-        const text = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20)) catch
-            continue;
-        if (std.mem.indexOf(u8, text, "mirrorsFile") == null and
-            std.mem.indexOf(u8, text, "mirrorsListFile") == null) continue;
-
-        const mirrors = mirrorsPathIn(text) orelse {
-            if (any == null) any = path;
-            continue;
-        };
-        var buffer: [std.fs.max_path_bytes]u8 = undefined;
-        _ = std.Io.Dir.cwd().realPathFile(io, mirrors, &buffer) catch return path;
-        if (any == null) any = path;
-    }
-    return any;
-}
-
-/// Read out of the ATerm a `.drv` file is written in.
-fn mirrorsPathIn(text: []const u8) ?[]const u8 {
-    const ending = "-mirrors-list";
-    const at = std.mem.indexOf(u8, text, ending) orelse return null;
-    const before = std.mem.lastIndexOf(u8, text[0..at], "/nix/store/") orelse return null;
-    return text[before .. at + ending.len];
-}
-
-test "a real fetchurl derivation has its mirrors list read, realised first when it is absent" {
-    if (nix_path.len == 0) return error.SkipZigTest;
-
-    const gpa = testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const io = testing.io;
-
-    const drv = (try findFetchDerivation(arena, io)) orelse return error.SkipZigTest;
-
-    // An empty environment is enough: `nix` still finds the store and the daemon.
-    var env = std.process.Environ.Map.init(gpa);
-    defer env.deinit();
-    var host = chock_nix.provision.Host{ .nix_program = nix_path, .env = &env };
-
-    const closure = chock_nix.fetch.fetchesOf(arena, io, host.runner(), drv) catch |err| switch (err) {
-        error.RunnerFailed => return error.SkipZigTest,
-        else => return err,
-    };
-    if (closure == .nix_said) return error.SkipZigTest;
-
-    try testing.expect(closure == .reached);
-    try testing.expect(closure.reached.reads_mirrors);
-    try testing.expect(closure.reached.hashed.len != 0);
-    try testing.expect(closure.reached.hashed[0].target != null);
-}
-
-/// What `nix` wrote on standard output. Null when it refused.
 fn nixSaid(
     arena: std.mem.Allocator,
     io: std.Io,
     args: []const []const u8,
 ) ?[]const u8 {
     var env = std.process.Environ.Map.init(arena);
-    var host = chock_nix.provision.Host{ .nix_program = nix_path, .env = &env };
-    const output = host.runner().run(arena, io, args) catch return null;
+    const argv = std.mem.concat(arena, []const u8, &.{ &.{nix_path}, args }) catch return null;
+    const output = chock_nix.proc.run(arena, io, .{
+        .argv = argv,
+        .env = &env,
+        .timeout_ns = chock_nix.provision.default_timeout_ns,
+        .max_output_bytes = 10 * 1024 * 1024,
+    }) catch return null;
     if (!output.succeeded()) return null;
     return std.mem.trimEnd(u8, output.stdout, "\n");
 }
@@ -830,6 +423,11 @@ test "Fix prefetch materializes a locked workspace path without evaluating its f
     const workspace = buffer[0..try tmp.dir.realPath(io, &buffer)];
     var env: std.process.Environ.Map = .init(arena);
     defer env.deinit();
+    var client = chock_nix.store.connectHost(arena, io, &env, chock_nix.store.default_prefix, null) catch |err| switch (err) {
+        error.FileNotFound, error.ConnectionRefused, error.AccessDenied => return error.SkipZigTest,
+        else => return err,
+    };
+    client.deinit();
     var gate = RecordingGate{ .gpa = gpa, .permitted = true };
     defer gate.deinit();
 
@@ -998,14 +596,13 @@ test "package provisioning realizes and reuses outputs through the Unix daemon" 
     , .{ target_system, package_name, target_system, bash_package, bash_package }));
     const registry = try std.fmt.allocPrint(arena, "path:{s}", .{root});
     // Any attempt to run the Nix CLI must fail. The daemon is already running.
-    const resolver = try std.fs.path.join(arena, &.{ root, "deny-nix" });
     try tmp.dir.writeFile(io, .{
-        .sub_path = "deny-nix",
+        .sub_path = "nix",
         .data = try std.fmt.allocPrint(arena, "#!{s}\nexit 91\n", .{bash}),
         .flags = .{ .permissions = .executable_file },
     });
-    var host = chock_nix.provision.Host{ .nix_program = resolver, .env = &env };
-    const answer = try chock_nix.provision.resolve(arena, io, host.runner(), .{
+    try env.put("PATH", root);
+    const answer = try chock_nix.provision.resolve(arena, io, &env, .{
         .program = "probe",
         .registry = registry,
     });
@@ -1013,7 +610,7 @@ test "package provisioning realizes and reuses outputs through the Unix daemon" 
         std.log.err("package provisioning refused the fixture: {s}", .{answer.refused});
         return error.TestUnexpectedResult;
     }
-    const reused = try chock_nix.provision.resolve(arena, io, host.runner(), .{
+    const reused = try chock_nix.provision.resolve(arena, io, &env, .{
         .program = "probe",
         .registry = registry,
     });
@@ -1109,5 +706,69 @@ test "a dev shell's environment is evaluated with Fix and built through the daem
     // call at the builder's scratch directory.
     for ([_][]const u8{ "declare -x TMPDIR=", "declare -x out=", "declare -x NIX_BUILD_TOP=" }) |name| {
         try testing.expect(std.mem.indexOf(u8, script, name) == null);
+    }
+}
+
+test "phase registration loads metadata in one batch and leaves existing store files in place" {
+    if (nix_path.len == 0) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage = std.heap.ArenaAllocator.init(testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const store_url = try std.fmt.allocPrint(arena, "local?root={s}", .{root});
+
+    var env = std.process.Environ.Map.init(arena);
+    defer env.deinit();
+    try env.put("HOME", root);
+    try env.put("NIX_CONF_DIR", root);
+    try env.put("NIX_REMOTE", store_url);
+
+    const nix_program = try std.Io.Dir.cwd().realPathFileAlloc(io, nix_path, arena);
+    const nix_store = try std.fs.path.join(arena, &.{ std.fs.path.dirname(nix_program).?, "nix-store" });
+    std.Io.Dir.accessAbsolute(io, nix_store, .{}) catch return error.SkipZigTest;
+
+    const input = "/nix/store/00000000000000000000000000000000-chock-registration-input";
+    const output = "/nix/store/11111111111111111111111111111111-chock-registration-output";
+    const fixtures = [_][]const u8{ input, output };
+    const contents = "read-only backing for registration\n";
+    var records: [fixtures.len]std.ArrayList(u8) = @splat(.empty);
+    var files: [fixtures.len][]const u8 = undefined;
+
+    try tmp.dir.createDirPath(io, "nix/store");
+    for (fixtures, &records, &files, 0..) |store_path, *record, *file, index| {
+        const relative = store_path[1..];
+        var held = try tmp.dir.createFile(io, relative, .{ .permissions = .fromMode(0o444) });
+        defer held.close(io);
+        try held.writeStreamingAll(io, contents);
+        const nar = try chock_nix.build.narOfRegularFile(arena, contents);
+        try chock_nix.build.appendRegistration(arena, record, store_path, nar, if (index == 0) &.{} else &.{input});
+        const filename = try std.fmt.allocPrint(arena, "registration-{d}", .{index});
+        try tmp.dir.writeFile(io, .{ .sub_path = filename, .data = record.items });
+        file.* = try std.fs.path.join(arena, &.{ root, filename });
+    }
+
+    var log: std.Io.Writer.Allocating = .init(arena);
+    defer log.deinit();
+    for (0..2) |_| {
+        chock_nix.registration.applyPending(arena, io, nix_program, &env, &files, &log.writer) catch |err| {
+            std.log.warn("phase registration failed: {s}\n", .{log.written()});
+            return err;
+        };
+    }
+
+    var result = try chock_nix.proc.run(arena, io, .{
+        .argv = &.{ nix_program, "--extra-experimental-features", "nix-command", "path-info", "--recursive", "--", output },
+        .env = &env,
+        .max_output_bytes = 4096,
+        .timeout_ns = 30 * std.time.ns_per_s,
+    });
+    defer result.deinit(arena);
+    try testing.expect(result.succeeded());
+    for (fixtures) |store_path| {
+        try testing.expect(std.mem.indexOf(u8, result.stdout, store_path) != null);
+        try testing.expectEqualStrings(contents, try tmp.dir.readFileAlloc(io, store_path[1..], arena, .limited(1024)));
     }
 }

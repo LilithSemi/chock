@@ -649,13 +649,8 @@ pub fn parse(
     source: [:0]const u8,
     diag: ?*?Diagnostic,
 ) ParseError!?[]const Settings {
-    var ast = std.zig.Ast.parse(gpa, source, .{ .mode = .zon }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-    };
-    defer ast.deinit(gpa);
-
-    var zoir = try std.zig.ZonGen.generate(gpa, ast, .{ .parse_str_lits = false });
-    defer zoir.deinit(gpa);
+    var doc = try chock_zon.Document.init(gpa, source, .{ .parse_str_lits = false });
+    defer doc.deinit(gpa);
 
     // The arena backs the parsed value and the diagnostics; `note` takes it
     // over on a fault, otherwise it is released here.
@@ -663,32 +658,19 @@ pub fn parse(
     var arena_owned = true;
     defer if (arena_owned) arena.deinit();
 
-    if (zoir.hasCompileErrors()) {
-        var zon_diag: std.zon.parse.Diagnostics = undefined;
-        _ = std.zon.parse.fromZoir([]const WireServer, .{
-            .arena = arena.allocator(),
-            .ast = &ast,
-            .zoir = &zoir,
-            .diagnostics = &zon_diag,
-        }) catch {};
+    if (doc.zoir.hasCompileErrors()) {
+        const zon_diag = doc.syntaxDiagnostics([]const WireServer, arena.allocator());
         if (note(diag, .{ .file_not_zon = .{ .arena = arena, .diag = zon_diag } })) arena_owned = false;
         return error.InvalidMcpServers;
     }
 
-    const node = try findBlockNode(zoir, diag) orelse return null;
+    const node = (doc.find("mcp_servers") catch {
+        _ = note(diag, .not_a_struct_literal);
+        return error.InvalidMcpServers;
+    }) orelse return null;
 
     var zon_diag: std.zon.parse.Diagnostics = undefined;
-    const wire = chock_zon.fromNode(
-        []const WireServer,
-        gpa,
-        arena.allocator(),
-        source,
-        &ast,
-        &zoir,
-        node,
-        &zon_diag,
-        .{},
-    ) catch |err| switch (err) {
+    const wire = doc.parseBlock([]const WireServer, gpa, arena.allocator(), node, &zon_diag) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ParseZon => {
             if (note(diag, .{ .block_not_valid = .{ .arena = arena, .diag = zon_diag } })) arena_owned = false;
@@ -791,25 +773,6 @@ pub fn load(
     defer gpa.free(source);
 
     return parse(gpa, source, diag);
-}
-
-fn findBlockNode(zoir: std.zig.Zoir, diag: ?*?Diagnostic) ParseError!?std.zig.Zoir.Node.Index {
-    const root: std.zig.Zoir.Node.Index = .root;
-    switch (root.get(&zoir)) {
-        .struct_literal => |fields| {
-            for (fields.names, 0..) |name, index| {
-                if (std.mem.eql(u8, name.get(&zoir), "mcp_servers")) {
-                    return fields.vals.at(@intCast(index));
-                }
-            }
-            return null;
-        },
-        .empty_literal => return null,
-        else => {
-            _ = note(diag, .not_a_struct_literal);
-            return error.InvalidMcpServers;
-        },
-    }
 }
 
 const testing = std.testing;

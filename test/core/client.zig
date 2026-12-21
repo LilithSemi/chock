@@ -27,6 +27,29 @@ fn testRequest(messages: []const message.Message) message.Request {
     return .{ .model = "glm4.7-flash:A3B", .system = "", .messages = messages };
 }
 
+/// Send the ordinary one-message request and finish capturing the exchange.
+fn assembleProbe(fp: *fake_provider.FakeProvider) !provider.Client.AssembledReply {
+    const allocator = std.testing.allocator;
+    var base_buf: [64]u8 = undefined;
+    var client = HttpClient.init(allocator, std.testing.io, fp.baseUrl(&base_buf), "test-key");
+    defer client.deinit();
+
+    const parts = [_]message.ContentPart{.{ .text = "hi" }};
+    const messages = [_]message.Message{.{ .role = .user, .content = &parts }};
+    const reply = try sendAndAssemble(client.client(), allocator, testRequest(&messages));
+    fp.join();
+    return reply;
+}
+
+fn freeReply(allocator: std.mem.Allocator, reply: provider.Client.AssembledReply) void {
+    freeUsage(allocator, reply.usage);
+    switch (reply.outcome) {
+        .message => |msg| freeAssembledMessage(allocator, msg),
+        .status_error => |status_error| allocator.free(status_error.body),
+        .failed => |failed| freeAssembledMessage(allocator, failed.partial),
+    }
+}
+
 /// Answers from a script and lets one more piece of the reply out per answer, so a test pins an order.
 const ScriptedWire = struct {
     gate: *fake_provider.Gate,
@@ -78,15 +101,7 @@ test "a complete streamed reply arrives as one assembled message" {
         },
     });
 
-    var base_buf: [64]u8 = undefined;
-    var http_client = HttpClient.init(allocator, io, fp.baseUrl(&base_buf), "test-key");
-    defer http_client.deinit();
-
-    const user_content = [_]message.ContentPart{.{ .text = "hi" }};
-    const messages = [_]message.Message{.{ .role = .user, .content = &user_content }};
-
-    const reply = try sendAndAssemble(http_client.client(), allocator, testRequest(&messages));
-    fp.join();
+    const reply = try assembleProbe(fp);
     defer fp.deinit();
 
     defer freeUsage(allocator, reply.usage);
@@ -117,15 +132,7 @@ test "a stream that stops in the middle is an error and not a short message" {
         },
     });
 
-    var base_buf: [64]u8 = undefined;
-    var http_client = HttpClient.init(allocator, io, fp.baseUrl(&base_buf), "test-key");
-    defer http_client.deinit();
-
-    const user_content = [_]message.ContentPart{.{ .text = "hi" }};
-    const messages = [_]message.Message{.{ .role = .user, .content = &user_content }};
-
-    const reply = try sendAndAssemble(http_client.client(), allocator, testRequest(&messages));
-    fp.join();
+    const reply = try assembleProbe(fp);
     defer fp.deinit();
 
     defer freeUsage(allocator, reply.usage);
@@ -373,12 +380,7 @@ test "the key travels in a header and appears in no log line" {
     const reply = try sendAndAssemble(http_client.client(), allocator, testRequest(&messages));
     fp.join();
     defer fp.deinit();
-    defer freeUsage(allocator, reply.usage);
-    defer switch (reply.outcome) {
-        .message => |msg| freeAssembledMessage(allocator, msg),
-        .status_error => |status_error| allocator.free(status_error.body),
-        .failed => |failed| freeAssembledMessage(allocator, failed.partial),
-    };
+    defer freeReply(allocator, reply);
 
     try std.testing.expect(std.mem.indexOf(u8, fp.captured.head, "authorization: Bearer " ++ key) != null);
     try std.testing.expect(std.mem.indexOf(u8, fp.captured.body, key) == null);
@@ -417,12 +419,7 @@ test "the fake and the HTTP client produce the same assembled message for the sa
 
     var stub = StubClient{ .deltas = &.{ .{ .text = "Hello" }, .{ .text = ", world" } } };
     const stub_reply = try sendAndAssemble(stub.client(), allocator, request);
-    defer freeUsage(allocator, stub_reply.usage);
-    defer switch (stub_reply.outcome) {
-        .message => |msg| freeAssembledMessage(allocator, msg),
-        .status_error => |status_error| allocator.free(status_error.body),
-        .failed => |failed| freeAssembledMessage(allocator, failed.partial),
-    };
+    defer freeReply(allocator, stub_reply);
 
     var fp = try fake_provider.FakeProvider.start(allocator, io, .{
         .head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n" ++
@@ -446,12 +443,7 @@ test "the fake and the HTTP client produce the same assembled message for the sa
     const http_reply = try sendAndAssemble(http_client.client(), allocator, request);
     fp.join();
     defer fp.deinit();
-    defer freeUsage(allocator, http_reply.usage);
-    defer switch (http_reply.outcome) {
-        .message => |msg| freeAssembledMessage(allocator, msg),
-        .status_error => |status_error| allocator.free(status_error.body),
-        .failed => |failed| freeAssembledMessage(allocator, failed.partial),
-    };
+    defer freeReply(allocator, http_reply);
 
     try std.testing.expect(stub_reply.outcome == .message);
     try std.testing.expect(http_reply.outcome == .message);
@@ -545,12 +537,7 @@ test "an empty key sends no Authorization header at all, not an empty one" {
     const reply = try sendAndAssemble(http_client.client(), allocator, testRequest(&messages));
     fp.join();
     defer fp.deinit();
-    defer freeUsage(allocator, reply.usage);
-    defer switch (reply.outcome) {
-        .message => |msg| freeAssembledMessage(allocator, msg),
-        .status_error => |status_error| allocator.free(status_error.body),
-        .failed => |failed| freeAssembledMessage(allocator, failed.partial),
-    };
+    defer freeReply(allocator, reply);
 
     try std.testing.expect(std.mem.indexOf(u8, fp.captured.head, "authorization") == null);
     try std.testing.expect(std.mem.indexOf(u8, fp.captured.head, "Authorization") == null);
@@ -679,12 +666,7 @@ test "the Anthropic key travels in x-api-key, not Authorization, and appears in 
     const reply = try sendAndAssemble(http_client.client(), allocator, testRequest(&messages));
     fp.join();
     defer fp.deinit();
-    defer freeUsage(allocator, reply.usage);
-    defer switch (reply.outcome) {
-        .message => |msg| freeAssembledMessage(allocator, msg),
-        .status_error => |status_error| allocator.free(status_error.body),
-        .failed => |failed| freeAssembledMessage(allocator, failed.partial),
-    };
+    defer freeReply(allocator, reply);
 
     try std.testing.expect(std.mem.indexOf(u8, fp.captured.head, "x-api-key: " ++ key) != null);
     try std.testing.expect(std.mem.indexOf(u8, fp.captured.head, "anthropic-version: 2023-06-01") != null);
@@ -804,12 +786,7 @@ test "the request asks for the bytes as they are, because a compressed body is n
     const reply = try sendAndAssemble(http_client.client(), allocator, testRequest(&messages));
     fp.join();
     defer fp.deinit();
-    defer freeUsage(allocator, reply.usage);
-    defer switch (reply.outcome) {
-        .message => |msg| freeAssembledMessage(allocator, msg),
-        .status_error => |status_error| allocator.free(status_error.body),
-        .failed => |failed| freeAssembledMessage(allocator, failed.partial),
-    };
+    defer freeReply(allocator, reply);
 
     try std.testing.expect(std.mem.indexOf(u8, fp.captured.head, "accept-encoding: identity") != null);
     try std.testing.expect(std.mem.indexOf(u8, fp.captured.head, "gzip") == null);
@@ -872,22 +849,9 @@ test "an OpenAI compatible stream's final usage chunk reaches the caller instead
         },
     });
 
-    var base_buf: [64]u8 = undefined;
-    var http_client = HttpClient.init(allocator, io, fp.baseUrl(&base_buf), "test-key");
-    defer http_client.deinit();
-
-    const user_content = [_]message.ContentPart{.{ .text = "hi" }};
-    const messages = [_]message.Message{.{ .role = .user, .content = &user_content }};
-
-    const reply = try sendAndAssemble(http_client.client(), allocator, testRequest(&messages));
-    fp.join();
+    const reply = try assembleProbe(fp);
     defer fp.deinit();
-    defer freeUsage(allocator, reply.usage);
-    defer switch (reply.outcome) {
-        .message => |msg| freeAssembledMessage(allocator, msg),
-        .status_error => |status_error| allocator.free(status_error.body),
-        .failed => |failed| freeAssembledMessage(allocator, failed.partial),
-    };
+    defer freeReply(allocator, reply);
 
     try std.testing.expect(reply.outcome == .message);
     try std.testing.expectEqualStrings("ok", reply.outcome.message.content[0].text);
@@ -926,22 +890,9 @@ test "ai&'s metrics trailer is the token count and the cost of a turn, and it la
         },
     });
 
-    var base_buf: [64]u8 = undefined;
-    var http_client = HttpClient.init(allocator, io, fp.baseUrl(&base_buf), "test-key");
-    defer http_client.deinit();
-
-    const user_content = [_]message.ContentPart{.{ .text = "hi" }};
-    const messages = [_]message.Message{.{ .role = .user, .content = &user_content }};
-
-    const reply = try sendAndAssemble(http_client.client(), allocator, testRequest(&messages));
-    fp.join();
+    const reply = try assembleProbe(fp);
     defer fp.deinit();
-    defer freeUsage(allocator, reply.usage);
-    defer switch (reply.outcome) {
-        .message => |msg| freeAssembledMessage(allocator, msg),
-        .status_error => |status_error| allocator.free(status_error.body),
-        .failed => |failed| freeAssembledMessage(allocator, failed.partial),
-    };
+    defer freeReply(allocator, reply);
 
     try std.testing.expect(reply.outcome == .message);
     try std.testing.expectEqual(@as(usize, 1), reply.outcome.message.content.len);
@@ -975,22 +926,9 @@ test "a connection that fails after the reply is whole delivers the reply, and n
         },
     });
 
-    var base_buf: [64]u8 = undefined;
-    var http_client = HttpClient.init(allocator, io, fp.baseUrl(&base_buf), "test-key");
-    defer http_client.deinit();
-
-    const user_content = [_]message.ContentPart{.{ .text = "hi" }};
-    const messages = [_]message.Message{.{ .role = .user, .content = &user_content }};
-
-    const reply = try sendAndAssemble(http_client.client(), allocator, testRequest(&messages));
-    fp.join();
+    const reply = try assembleProbe(fp);
     defer fp.deinit();
-    defer freeUsage(allocator, reply.usage);
-    defer switch (reply.outcome) {
-        .message => |msg| freeAssembledMessage(allocator, msg),
-        .status_error => |status_error| allocator.free(status_error.body),
-        .failed => |failed| freeAssembledMessage(allocator, failed.partial),
-    };
+    defer freeReply(allocator, reply);
 
     try std.testing.expect(reply.outcome == .message);
     try std.testing.expectEqual(@as(usize, 1), reply.outcome.message.content.len);
@@ -1011,15 +949,7 @@ test "a connection that fails before the end marker is still a truncated stream"
         },
     });
 
-    var base_buf: [64]u8 = undefined;
-    var http_client = HttpClient.init(allocator, io, fp.baseUrl(&base_buf), "test-key");
-    defer http_client.deinit();
-
-    const user_content = [_]message.ContentPart{.{ .text = "hi" }};
-    const messages = [_]message.Message{.{ .role = .user, .content = &user_content }};
-
-    const reply = try sendAndAssemble(http_client.client(), allocator, testRequest(&messages));
-    fp.join();
+    const reply = try assembleProbe(fp);
     defer fp.deinit();
     defer freeUsage(allocator, reply.usage);
 
@@ -1052,22 +982,9 @@ test "a malformed metrics trailer costs the cost line and never the reply" {
         },
     });
 
-    var base_buf: [64]u8 = undefined;
-    var http_client = HttpClient.init(allocator, io, fp.baseUrl(&base_buf), "test-key");
-    defer http_client.deinit();
-
-    const user_content = [_]message.ContentPart{.{ .text = "hi" }};
-    const messages = [_]message.Message{.{ .role = .user, .content = &user_content }};
-
-    const reply = try sendAndAssemble(http_client.client(), allocator, testRequest(&messages));
-    fp.join();
+    const reply = try assembleProbe(fp);
     defer fp.deinit();
-    defer freeUsage(allocator, reply.usage);
-    defer switch (reply.outcome) {
-        .message => |msg| freeAssembledMessage(allocator, msg),
-        .status_error => |status_error| allocator.free(status_error.body),
-        .failed => |failed| freeAssembledMessage(allocator, failed.partial),
-    };
+    defer freeReply(allocator, reply);
 
     try std.testing.expect(reply.outcome == .message);
     try std.testing.expectEqualStrings("ok", reply.outcome.message.content[0].text);
@@ -1091,22 +1008,9 @@ test "a trailer that is still arriving when the connection dies costs nothing bu
         },
     });
 
-    var base_buf: [64]u8 = undefined;
-    var http_client = HttpClient.init(allocator, io, fp.baseUrl(&base_buf), "test-key");
-    defer http_client.deinit();
-
-    const user_content = [_]message.ContentPart{.{ .text = "hi" }};
-    const messages = [_]message.Message{.{ .role = .user, .content = &user_content }};
-
-    const reply = try sendAndAssemble(http_client.client(), allocator, testRequest(&messages));
-    fp.join();
+    const reply = try assembleProbe(fp);
     defer fp.deinit();
-    defer freeUsage(allocator, reply.usage);
-    defer switch (reply.outcome) {
-        .message => |msg| freeAssembledMessage(allocator, msg),
-        .status_error => |status_error| allocator.free(status_error.body),
-        .failed => |failed| freeAssembledMessage(allocator, failed.partial),
-    };
+    defer freeReply(allocator, reply);
 
     try std.testing.expect(reply.outcome == .message);
     try std.testing.expectEqualStrings("the whole answer", reply.outcome.message.content[0].text);
@@ -1132,22 +1036,9 @@ test "a stream with no trailer at all is read exactly as it was, which is what O
         },
     });
 
-    var base_buf: [64]u8 = undefined;
-    var http_client = HttpClient.init(allocator, io, fp.baseUrl(&base_buf), "test-key");
-    defer http_client.deinit();
-
-    const user_content = [_]message.ContentPart{.{ .text = "hi" }};
-    const messages = [_]message.Message{.{ .role = .user, .content = &user_content }};
-
-    const reply = try sendAndAssemble(http_client.client(), allocator, testRequest(&messages));
-    fp.join();
+    const reply = try assembleProbe(fp);
     defer fp.deinit();
-    defer freeUsage(allocator, reply.usage);
-    defer switch (reply.outcome) {
-        .message => |msg| freeAssembledMessage(allocator, msg),
-        .status_error => |status_error| allocator.free(status_error.body),
-        .failed => |failed| freeAssembledMessage(allocator, failed.partial),
-    };
+    defer freeReply(allocator, reply);
 
     try std.testing.expect(reply.outcome == .message);
     try std.testing.expectEqualStrings("ok", reply.outcome.message.content[0].text);
@@ -1177,15 +1068,7 @@ test "an OpenAI compatible reply with no content at all assembles to an empty me
         },
     });
 
-    var base_buf: [64]u8 = undefined;
-    var http_client = HttpClient.init(allocator, io, fp.baseUrl(&base_buf), "test-key");
-    defer http_client.deinit();
-
-    const user_content = [_]message.ContentPart{.{ .text = "hi" }};
-    const messages = [_]message.Message{.{ .role = .user, .content = &user_content }};
-
-    const reply = try sendAndAssemble(http_client.client(), allocator, testRequest(&messages));
-    fp.join();
+    const reply = try assembleProbe(fp);
     defer fp.deinit();
 
     defer freeUsage(allocator, reply.usage);

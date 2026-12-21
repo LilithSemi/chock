@@ -52,13 +52,12 @@ client ID and host ID OpenAI issued for that account.
 
 ## Remote Git credentials
 
-An approved `git push`, `clone`, `fetch`, `pull` or `ls-remote` runs the real
-git inside the sandbox. For HTTPS, Chock prompts for a password and exposes the
-internal `chock askpass` helper only for that tool call. The password is held in
-memory, covered by output redaction, and overwritten when the call ends; it is
-never put in this credential store. For SSH, Chock proxies the host SSH agent,
-so the sandbox can request a signature but never receives a private key. Both
-sockets close at the end of the call.
+`chock askpass` answers a Git or SSH password prompt over an existing askpass
+socket.
+
+Remote Git operations use Chock's structured actions. A brokered push uses
+ziggit and its action-specific transport policy. The legacy command-line
+password prompt is no longer used.
 
 ## Where a credential is kept
 

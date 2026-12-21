@@ -136,37 +136,27 @@ pub fn parseEntries(
     project_root: []const u8,
     diag: ?*?Diagnostic,
 ) Error![]const []u8 {
-    var ast = std.zig.Ast.parse(gpa, source, .{ .mode = .zon }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-    };
-    defer ast.deinit(gpa);
+    var doc = try chock_zon.Document.init(gpa, source, .{ .parse_str_lits = false });
+    defer doc.deinit(gpa);
 
-    var zoir = try std.zig.ZonGen.generate(gpa, ast, .{ .parse_str_lits = false });
-    defer zoir.deinit(gpa);
-
-    if (zoir.hasCompileErrors()) {
-        diagnostic.note(diag, .{ .chock_zon_not_valid = saidOf(gpa, ast, zoir) });
+    if (doc.zoir.hasCompileErrors()) {
+        diagnostic.note(diag, .{ .chock_zon_not_valid = saidOf(gpa, &doc) });
         return error.ChockZonNotValid;
     }
 
-    const node = try findBlockNode(zoir, diag) orelse return &.{};
+    const node = (doc.find(block_name) catch {
+        diagnostic.note(diag, .{
+            .chock_zon_not_valid = .ofText("the file must hold a struct literal"),
+        });
+        return error.ChockZonNotValid;
+    }) orelse return &.{};
 
     // `Said.of` copies the message out below, so the arena need not
     // outlive this call.
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var zon_diag: std.zon.parse.Diagnostics = undefined;
-    const entries = chock_zon.fromNode(
-        []const []const u8,
-        gpa,
-        arena_state.allocator(),
-        source,
-        &ast,
-        &zoir,
-        node,
-        &zon_diag,
-        .{},
-    ) catch |err| switch (err) {
+    const entries = doc.parseBlock([]const []const u8, gpa, arena_state.allocator(), node, &zon_diag) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ParseZon => {
             diagnostic.note(diag, .{ .deny_block_not_valid = .of(&zon_diag) });
@@ -227,37 +217,10 @@ pub fn check(entry: []const u8) Error!void {
     if (named == 1 and std.mem.eql(u8, last, file_name)) return error.DenyPathIsChockZon;
 }
 
-fn findBlockNode(zoir: std.zig.Zoir, diag: ?*?Diagnostic) Error!?std.zig.Zoir.Node.Index {
-    const root: std.zig.Zoir.Node.Index = .root;
-    switch (root.get(&zoir)) {
-        .struct_literal => |fields| {
-            for (fields.names, 0..) |name, index| {
-                if (std.mem.eql(u8, name.get(&zoir), block_name)) {
-                    return fields.vals.at(@intCast(index));
-                }
-            }
-            return null;
-        },
-        .empty_literal => return null,
-        else => {
-            diagnostic.note(diag, .{
-                .chock_zon_not_valid = .ofText("the file must hold a struct literal"),
-            });
-            return error.ChockZonNotValid;
-        },
-    }
-}
-
-fn saidOf(gpa: std.mem.Allocator, ast: std.zig.Ast, zoir: std.zig.Zoir) Diagnostic.Said {
+fn saidOf(gpa: std.mem.Allocator, doc: *const chock_zon.Document) Diagnostic.Said {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
-    var zon_diag: std.zon.parse.Diagnostics = undefined;
-    _ = std.zon.parse.fromZoir([]const []const u8, .{
-        .arena = arena_state.allocator(),
-        .ast = &ast,
-        .zoir = &zoir,
-        .diagnostics = &zon_diag,
-    }) catch {};
+    const zon_diag = doc.syntaxDiagnostics([]const []const u8, arena_state.allocator());
     return .of(&zon_diag);
 }
 

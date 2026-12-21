@@ -37,8 +37,8 @@
             .hash = "palisade-0.1.0-kI7k7_1CCQABacAs6NwXl11D31bspmnFyBPfk4Fbwyyq",
         },
         .ziggit = .{
-            .url = "git+https://git.lilithsemi.com/LilithSemi/ziggit#a5f16f5c84f17410acc4a6d9666eda5d08d01835",
-            .hash = "ziggit-0.1.0-KYLpgYGpHQCi4AIZLwVk9n_H9O5Ux90Ad-3Ba0nTi2CD",
+            .url = "git+https://git.lilithsemi.com/LilithSemi/ziggit#2e1c7a65459c5a625fc7e095213f82d6a45b4a92",
+            .hash = "ziggit-0.1.0-KYLpgVzhHQBMfKD-xjpZM1qgnIGFRNgNqwpF3KiM2Zkz",
         },
         .pcsc = .{
             .url = "git+https://git.lilithsemi.com/LilithSemi/pcsc.zig#9fa2f723e7747db81b4b238da23d85be37bcb88b",

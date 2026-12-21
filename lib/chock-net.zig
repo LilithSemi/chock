@@ -26,6 +26,7 @@ pub const resolver_reads = links.resolver_reads;
 pub const shapeHash = links.shapeHash;
 
 pub const netns = @import("chock-net/linux/netns.zig");
+pub const unix_packet = @import("chock-net/linux/packet.zig");
 pub const net_broker = @import("chock-net/linux/netbroker.zig");
 pub const nftables = @import("chock-net/linux/nftables.zig");
 pub const router = @import("chock-net/linux/router.zig");

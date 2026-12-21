@@ -1,44 +1,18 @@
 //! What the `chock-vmm` module is on a build that cannot run a guest.
 
 const std = @import("std");
+const types = @import("vmm_types.zig");
 
 pub const available = false;
 pub const snapshots = false;
 
-pub const Sev = enum {
-    off,
-    sev,
+pub const Sev = types.Sev;
 
-    pub fn text(self: Sev) []const u8 {
-        return switch (self) {
-            .off => "off",
-            .sev => "sev",
-        };
-    }
-};
+pub const Options = types.Options(Share, "");
 
-pub const Options = struct {
-    kernel: []const u8 = "",
-    initrd: ?[]const u8 = null,
-    cmdline: []const u8 = "",
-    memory_mb: u64 = 512,
-    cpus: u32 = 1,
-    session: []const u8 = "",
-    port: u32 = 1024,
-    shares: []const Share = &.{},
-    seconds: ?u64 = null,
-    restore: ?[]const u8 = null,
-    save: ?[]const u8 = null,
-    control: i32,
+const Share = struct { name: []const u8, host_path: []const u8, writable: bool };
 
-    pub const Share = struct {
-        name: []const u8,
-        host_path: []const u8,
-        writable: bool,
-    };
-};
-
-pub const fork_sets_control: i32 = -1;
+pub const fork_sets_control = types.fork_sets_control;
 
 pub fn shareCovers(path: []const u8, root: []const u8) bool {
     if (root.len == 0) return false;
@@ -57,15 +31,9 @@ pub fn shareNameFor(
     return allocator.dupe(u8, std.fs.path.basename(directory));
 }
 
-pub const Reached = union(enum) {
-    connected: std.posix.fd_t,
-    refused,
-};
+pub const Reached = types.Reached;
 
-pub const Reaches = struct {
-    ptr: *anyopaque,
-    decide: *const fn (ptr: *anyopaque, text: []const u8, port: u16) Reached,
-};
+pub const Reaches = types.Reaches;
 
 pub fn serveReaching(
     io: std.Io,
@@ -79,22 +47,15 @@ pub fn serveReaching(
     _ = stopping;
 }
 
-pub const Fault = struct {
-    said: []const u8,
-    detail: []const u8 = "",
-};
+pub const Fault = types.Fault;
 
-pub const ForkError = error{
-    NoChannel,
-    NoFork,
-    NoGuest,
-};
+pub const ForkError = types.ForkError;
 
-pub const SendError = error{ OutOfMemory, Broke };
+pub const SendError = types.SendError;
 
-pub const SnapshotError = error{Broke};
+pub const SnapshotError = types.SnapshotError;
 
-pub const ReadyError = error{ GuestRefused, GuestGone, GuestSlow };
+pub const ReadyError = types.ReadyError;
 
 pub const Child = struct {
     pid: std.posix.pid_t,
@@ -150,16 +111,9 @@ pub fn forkHost(io: std.Io, options: Options, console_fd: std.posix.fd_t) ForkEr
     return error.NoGuest;
 }
 
-pub const Attached = struct {
-    control: std.posix.fd_t,
-    stream: std.posix.fd_t,
-};
+pub const Attached = types.Attached;
 
-pub const AttachError = error{
-    NoGuest,
-    ShareRefused,
-    NoStream,
-};
+pub const AttachError = types.AttachError;
 
 pub fn attach(
     io: std.Io,

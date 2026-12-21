@@ -59,15 +59,6 @@ fn registerProjectSource(
     try connection.begin(.read_committed);
     errdefer connection.rollback() catch {};
 
-    const project_types = [_]quarry.TypeId{
-        self.text_type, self.text_type, self.text_type, self.text_type, self.text_type, self.text_type, self.int_type,
-    };
-    const project_insert = try connection.prepare(
-        "INSERT INTO daemon_projects (id, owner_identity_id, name, source_kind, source_locator, execution_root, status, created_ms) " ++
-            "VALUES ($1, $2, $3, $4, $5, $6, 'ready', $7)",
-        &project_types,
-        null,
-    );
     var created_buffer: [24]u8 = undefined;
     const created_text = std.fmt.bufPrint(&created_buffer, "{d}", .{created_ms}) catch unreachable;
     const project_params = [_]quarry.Param{
@@ -79,7 +70,12 @@ fn registerProjectSource(
         textParam(self.text_type, execution_root),
         .{ .type_id = self.int_type, .format = .text, .bytes = created_text },
     };
-    var project_cursor = try connection.execute(project_insert, &project_params, null);
+    var project_cursor = try sql.execute(
+        connection,
+        "INSERT INTO daemon_projects (id, owner_identity_id, name, source_kind, source_locator, execution_root, status, created_ms) " ++
+            "VALUES ($1, $2, $3, $4, $5, $6, 'ready', $7)",
+        &project_params,
+    );
     try project_cursor.finish();
 
     const acl_types = [_]quarry.TypeId{
@@ -173,17 +169,15 @@ pub fn setProjectArchived(
         return error.NotProjectManager;
     const connection = try self.pool.acquire();
     defer self.pool.release(connection);
-    const types = [_]quarry.TypeId{ self.text_type, self.text_type };
-    const statement = try connection.prepare(
-        "UPDATE daemon_projects SET status = $1 WHERE id = $2 AND status IN ('ready', 'archived')",
-        &types,
-        null,
-    );
     const params = [_]quarry.Param{
         textParam(self.text_type, if (archived) "archived" else "ready"),
         textParam(self.text_type, project_id),
     };
-    var cursor = try connection.execute(statement, &params, null);
+    var cursor = try sql.execute(
+        connection,
+        "UPDATE daemon_projects SET status = $1 WHERE id = $2 AND status IN ('ready', 'archived')",
+        &params,
+    );
     try cursor.finish();
     if ((cursor.rowsAffected() orelse return error.UnexpectedResult) != 1)
         return error.InvalidProject;
@@ -221,14 +215,12 @@ pub fn projectAcceptsNewSessions(
 pub fn projectIdForRoot(self: *Database, root: []const u8) (quarry.Error || error{UnexpectedResult})!?[36]u8 {
     const connection = try self.pool.acquire();
     defer self.pool.release(connection);
-    const types = [_]quarry.TypeId{self.text_type};
-    const statement = try connection.prepare(
-        "SELECT id FROM daemon_projects WHERE execution_root = $1 ORDER BY id LIMIT 1",
-        &types,
-        null,
-    );
     const params = [_]quarry.Param{textParam(self.text_type, root)};
-    var cursor = try connection.execute(statement, &params, null);
+    var cursor = try sql.execute(
+        connection,
+        "SELECT id FROM daemon_projects WHERE execution_root = $1 ORDER BY id LIMIT 1",
+        &params,
+    );
     const row = (try cursor.next()) orelse {
         try cursor.finish();
         return null;

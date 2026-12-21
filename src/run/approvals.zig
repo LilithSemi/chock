@@ -31,7 +31,6 @@ const reviewerFor = run_subagents.reviewerFor;
 const logNetworkSummary = @import("audit_events.zig").logNetworkSummary;
 const McpState = @import("mcp.zig").McpState;
 const NixBuildToolRunner = @import("nix_build.zig").NixBuildToolRunner;
-const GitToolRunner = @import("git_credentials.zig").GitToolRunner;
 const run_tool_secrets = @import("tool_secrets.zig");
 const ToolSecrets = run_tool_secrets.ToolSecrets;
 const ServerSecrets = run_tool_secrets.ServerSecrets;
@@ -564,7 +563,6 @@ pub const GiveLockedToAll = struct {
     style: *StyleState,
     io: std.Io,
     plugins: *chock_core.plugin.Session,
-    git: *GitToolRunner,
     nix: *NixBuildToolRunner,
     secrets: *ToolSecrets,
     server_secrets: *ServerSecrets,
@@ -578,7 +576,7 @@ pub const GiveLockedToAll = struct {
     pub fn giveFn(ptr: *anyopaque, locked: *chock_core.arbiter.Locked) void {
         const self: *GiveLockedToAll = @ptrCast(@alignCast(ptr));
         ToolNetwork.giveFn(self.network, locked);
-        giveLockedToAskers(self.mcp, self.plugins, self.git, self.nix, self.secrets, locked);
+        giveLockedToAskers(self.mcp, self.plugins, self.nix, self.secrets, locked);
         self.mcp.giveLocked(locked);
         self.server_secrets.giveLocked(locked);
         self.style.giveLocked(locked, self.io);
@@ -588,14 +586,12 @@ pub const GiveLockedToAll = struct {
 pub fn giveLockedToAskers(
     mcp_state: *McpState,
     plugin_session: *chock_core.plugin.Session,
-    git_runner: *GitToolRunner,
     nix_runner: *NixBuildToolRunner,
     secret_runner: *ToolSecrets,
     locked: *chock_core.arbiter.Locked,
 ) void {
     mcp_state.session.giveLocked(locked);
     plugin_session.giveLocked(locked);
-    git_runner.giveLocked(locked);
     nix_runner.giveLocked(locked);
     secret_runner.giveLocked(locked);
 }

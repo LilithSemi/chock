@@ -724,30 +724,11 @@ const AnsweringGate = struct {
 
     const vtable: fetch.Gate.VTable = .{
         .permit_all = permitAllFn,
-        .permit_opaque = permitNothing,
         .rule_for = settlesNothing,
-        .permit_site = permitNoSite,
     };
-
-    fn permitNothing(
-        _: *anyopaque,
-        _: std.mem.Allocator,
-        _: []const []const u8,
-    ) std.mem.Allocator.Error!fetch.Verdict {
-        return .{ .refused = "a flake input is fetched by host and never without one" };
-    }
 
     fn settlesNothing(_: *anyopaque, _: fetch.Fetch) fetch.RuleAnswer {
         return .unsettled;
-    }
-
-    fn permitNoSite(
-        _: *anyopaque,
-        _: std.mem.Allocator,
-        _: fetch.MirrorSite,
-        _: fetch.Fetch,
-    ) std.mem.Allocator.Error!fetch.Verdict {
-        return .{ .refused = "a flake input names no mirror site" };
     }
 
     fn permitAllFn(

@@ -371,3 +371,47 @@ test "a start whose pipe cannot be made leaves nothing behind" {
     try testing.expectError(error.NoPipe, result);
     try testing.expect(helper.live() == null);
 }
+
+/// Read a JSON value from a bounded, newline-delimited helper channel.
+pub fn receiveJsonLine(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    io: std.Io,
+    channel: *Channel,
+    deadline: std.Io.Clock.Timestamp,
+    inbox: *std.ArrayList(u8),
+    max_inbox_bytes: usize,
+) error{ OutOfMemory, Late, Gone }!std.json.Value {
+    while (true) {
+        if (try takeLine(gpa, arena, inbox)) |line| {
+            if (line.len == 0) continue;
+            const parsed = std.json.parseFromSliceLeaky(
+                std.json.Value,
+                arena,
+                line,
+                .{},
+            ) catch continue;
+            return parsed;
+        }
+
+        var scratch: [4096]u8 = undefined;
+        const count = channel.read(io, &scratch, deadline) catch |err| return switch (err) {
+            error.Late => error.Late,
+            error.HelperGone => error.Gone,
+        };
+        if (inbox.items.len + count > max_inbox_bytes) {
+            channel.poisoned = true;
+            return error.Gone;
+        }
+        try inbox.appendSlice(gpa, scratch[0..count]);
+    }
+}
+
+fn takeLine(gpa: std.mem.Allocator, arena: std.mem.Allocator, inbox: *std.ArrayList(u8)) std.mem.Allocator.Error!?[]const u8 {
+    const end = std.mem.indexOfScalar(u8, inbox.items, '\n') orelse return null;
+    var body = inbox.items[0..end];
+    if (body.len != 0 and body[body.len - 1] == '\r') body = body[0 .. body.len - 1];
+    const line = try arena.dupe(u8, body);
+    inbox.replaceRange(gpa, 0, end + 1, &.{}) catch unreachable;
+    return line;
+}

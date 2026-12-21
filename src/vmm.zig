@@ -1,6 +1,7 @@
 //! One microVM guest, in a forked process of its own.
 
 const std = @import("std");
+const types = @import("vmm_types.zig");
 const builtin = @import("builtin");
 
 const sys = @import("vmm_sys.zig");
@@ -75,22 +76,7 @@ const sev_possible = builtin.os.tag == .linux and builtin.cpu.arch == .x86_64;
 
 const sev_policy: u32 = 0;
 
-pub const Sev = enum {
-    off,
-    sev,
-
-    pub fn text(self: Sev) []const u8 {
-        return switch (self) {
-            .off => "off",
-            .sev => "sev",
-        };
-    }
-
-    pub fn fromText(said: []const u8) Sev {
-        if (std.mem.eql(u8, said, "sev")) return .sev;
-        return .off;
-    }
-};
+pub const Sev = types.Sev;
 
 const guest_cid = 3;
 
@@ -107,35 +93,15 @@ const default_cmdline: []const u8 = if (serial_on_port)
 else
     "console=ttyAMA0 loglevel=7 init=/init";
 
-pub const Options = struct {
-    kernel: []const u8 = "",
-    initrd: ?[]const u8 = null,
-    cmdline: []const u8 = default_cmdline,
-    memory_mb: u64 = 512,
-    cpus: u32 = 1,
-    session: []const u8 = "",
-    port: u32 = 1024,
-    shares: []const Share = &.{},
-    seconds: ?u64 = null,
-    /// Resume a stopped guest instead of booting the kernel and initrd.
-    restore: ?[]const u8 = null,
-    /// Where a snapshot-stop command writes the stopped guest.
-    save: ?[]const u8 = null,
-    control: i32,
-
-    pub const Share = shares_mod.Share;
-};
+pub const Options = types.Options(shares_mod.Share, default_cmdline);
 
 pub const shareCovers = shares_mod.underneath;
 
 pub const shareNameFor = shares_mod.nameFor;
 
-pub const fork_sets_control: i32 = -1;
+pub const fork_sets_control = types.fork_sets_control;
 
-pub const Fault = struct {
-    said: []const u8,
-    detail: []const u8 = "",
-};
+pub const Fault = types.Fault;
 
 const SharesLine = struct {
     shares: []const shares_mod.Share,
@@ -191,24 +157,13 @@ fn freeShares(allocator: std.mem.Allocator, shares: []shares_mod.Share) void {
     allocator.free(shares);
 }
 
-pub const ForkError = error{
-    NoChannel,
-    NoFork,
-    NoGuest,
-};
+pub const ForkError = types.ForkError;
 
-pub const SendError = error{
-    OutOfMemory,
-    Broke,
-};
+pub const SendError = types.SendError;
 
-pub const SnapshotError = error{Broke};
+pub const SnapshotError = types.SnapshotError;
 
-pub const ReadyError = error{
-    GuestRefused,
-    GuestGone,
-    GuestSlow,
-};
+pub const ReadyError = types.ReadyError;
 
 pub const Child = struct {
     pid: std.posix.pid_t,
@@ -1604,30 +1559,17 @@ fn tickUntil(ticker: Ticker) void {
     }
 }
 
-pub const Attached = struct {
-    control: std.posix.fd_t,
-    stream: std.posix.fd_t,
-};
+pub const Attached = types.Attached;
 
-pub const AttachError = error{
-    NoGuest,
-    ShareRefused,
-    NoStream,
-};
+pub const AttachError = types.AttachError;
 
 fn waitOnStream(fd: std.posix.fd_t) void {
     _ = sys.waiting(fd, true);
 }
 
-pub const Reached = union(enum) {
-    connected: std.posix.fd_t,
-    refused,
-};
+pub const Reached = types.Reached;
 
-pub const Reaches = struct {
-    ptr: *anyopaque,
-    decide: *const fn (ptr: *anyopaque, text: []const u8, port: u16) Reached,
-};
+pub const Reaches = types.Reaches;
 
 const reaching_wait_ms: i32 = 100;
 

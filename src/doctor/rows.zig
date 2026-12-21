@@ -81,73 +81,62 @@ pub fn rowsFor(arena: std.mem.Allocator, m: Measured) std.mem.Allocator.Error![]
 
     if (m.family == .seatbelt) try appendSeatbeltRows(arena, m, &rows);
     if (m.family == .namespaces) {
-        try rows.append(arena, .{
-            .name = "user namespace",
-            .state = m.user_namespace.state(),
-            .means = if (m.user_namespace == .ok)
-                ""
-            else
-                try std.fmt.allocPrint(arena, "a tool call would keep your own user id: {s}", .{
-                    m.user_namespace.why(),
+        const NamespaceRow = struct {
+            name: []const u8,
+            probe: Probe,
+            failure: []const u8,
+            why: []const u8,
+            fix: []const u8,
+        };
+        for ([_]NamespaceRow{
+            .{
+                .name = "user namespace",
+                .probe = m.user_namespace,
+                .failure = "a tool call would keep your own user id: ",
+                .why = "this process can make one, so a tool call runs as a user id of its own",
+                .fix = "Every other layer is built on this one. Set kernel.unprivileged_userns_clone to 1, " ++
+                    "or remove the container or policy that turns it off.",
+            },
+            .{
+                .name = "mount namespace",
+                .probe = m.mount_namespace,
+                .failure = "the workspace cannot be mounted: ",
+                .why = "the workspace can appear at the project's own path and nothing else can",
+                .fix = "This is the layer Sandbox.spawn is named after. Without it there is no sandbox.",
+            },
+            .{
+                .name = "pid namespace",
+                .probe = m.pid_namespace,
+                .failure = "a tool call could signal any process you own: ",
+                .why = "a tool call sees its own processes and can signal no other",
+                .fix = "",
+            },
+            .{
+                .name = "ipc namespace",
+                .probe = m.ipc_namespace,
+                .failure = "shared memory would cross the boundary: ",
+                .why = "shared memory and message queues do not cross the boundary",
+                .fix = "",
+            },
+            .{
+                .name = "net namespace",
+                .probe = m.network_namespace,
+                .failure = "a tool call would reach the network freely: ",
+                .why = "a tool call reaches no host unless a policy brokers the connection",
+                .fix = "",
+            },
+        }) |row| {
+            try rows.append(arena, .{
+                .name = row.name,
+                .state = row.probe.state(),
+                .means = if (row.probe == .ok) "" else try std.fmt.allocPrint(arena, "{s}{s}", .{
+                    row.failure, row.probe.why(),
                 }),
-            .why = "this process can make one, so a tool call runs as a user id of its own",
-            .fix = if (m.user_namespace == .ok) "" else "Every other layer is built on this one. Set kernel.unprivileged_userns_clone to 1, " ++
-                "or remove the container or policy that turns it off.",
-            .blocks = true,
-        });
-
-        try rows.append(arena, .{
-            .name = "mount namespace",
-            .state = m.mount_namespace.state(),
-            .means = if (m.mount_namespace == .ok)
-                ""
-            else
-                try std.fmt.allocPrint(arena, "the workspace cannot be mounted: {s}", .{
-                    m.mount_namespace.why(),
-                }),
-            .why = "the workspace can appear at the project's own path and nothing else can",
-            .fix = if (m.mount_namespace == .ok) "" else "This is the layer Sandbox.spawn is named after. Without it there is no sandbox.",
-            .blocks = true,
-        });
-
-        try rows.append(arena, .{
-            .name = "pid namespace",
-            .state = m.pid_namespace.state(),
-            .means = if (m.pid_namespace == .ok)
-                ""
-            else
-                try std.fmt.allocPrint(arena, "a tool call could signal any process you own: {s}", .{
-                    m.pid_namespace.why(),
-                }),
-            .why = "a tool call sees its own processes and can signal no other",
-            .blocks = true,
-        });
-
-        try rows.append(arena, .{
-            .name = "ipc namespace",
-            .state = m.ipc_namespace.state(),
-            .means = if (m.ipc_namespace == .ok)
-                ""
-            else
-                try std.fmt.allocPrint(arena, "shared memory would cross the boundary: {s}", .{
-                    m.ipc_namespace.why(),
-                }),
-            .why = "shared memory and message queues do not cross the boundary",
-            .blocks = true,
-        });
-
-        try rows.append(arena, .{
-            .name = "net namespace",
-            .state = m.network_namespace.state(),
-            .means = if (m.network_namespace == .ok)
-                ""
-            else
-                try std.fmt.allocPrint(arena, "a tool call would reach the network freely: {s}", .{
-                    m.network_namespace.why(),
-                }),
-            .why = "a tool call reaches no host unless a policy brokers the connection",
-            .blocks = true,
-        });
+                .why = row.why,
+                .fix = if (row.probe == .ok) "" else row.fix,
+                .blocks = true,
+            });
+        }
 
         if (m.driver.contains(.network_isolated)) {
             try rows.append(arena, try routerRow(
@@ -273,7 +262,7 @@ pub fn rowsFor(arena: std.mem.Allocator, m: Measured) std.mem.Allocator.Error![]
 
     if (m.device_passthrough) try rows.append(arena, deviceRow());
 
-    try rows.append(arena, gitRow(m));
+    try rows.append(arena, gitRow());
     try rows.append(arena, nixRow(m));
     try rows.append(arena, nixBuildRow(m));
     try rows.append(arena, try devShellRow(arena, m.dev_shell));
@@ -619,26 +608,12 @@ pub fn fixFor(found: CgroupSupport) []const u8 {
     };
 }
 
-pub fn gitRow(m: Measured) Row {
-    if (m.git_program) |path| return .{
-        .name = "git",
-        .state = .on,
-        .means = path,
-        .why = "the session works in a worktree of your project, so your own tree is never edited",
-    };
-    if (m.git_probe_failure) |reason| return .{
-        .name = "git",
-        .state = .unavailable,
-        .means = reason,
-        .fix = "Chock could not check PATH for git. Fix the reported failure and run doctor again.",
-        .blocks = true,
-    };
+pub fn gitRow() Row {
     return .{
         .name = "git",
-        .state = .unavailable,
-        .means = "not on this machine's PATH, so no session can build a workspace and no session can start",
-        .fix = "Install git. Chock runs it to make the worktree a session works in and to apply the work back.",
-        .blocks = true,
+        .state = .on,
+        .means = "ziggit",
+        .why = "the session works in a worktree of your project, so your own tree is never edited",
     };
 }
 
@@ -993,15 +968,10 @@ test "failed program probes are not reported as missing installations" {
         failing.allocator(),
         testing.io,
         &env,
-        "git",
+        "nix",
         &failure,
     ) == null);
     try testing.expectEqualStrings("OutOfMemory", failure.?);
-
-    const git = gitRow(.{ .git_probe_failure = failure });
-    try testing.expect(std.mem.indexOf(u8, git.means, "OutOfMemory") != null);
-    try testing.expect(std.mem.indexOf(u8, git.fix, "Install git") == null);
-    try testing.expect(git.blocks);
 
     const nix = nixRow(.{ .nix_probe_failure = failure });
     try testing.expect(std.mem.indexOf(u8, nix.means, "OutOfMemory") != null);
@@ -1586,7 +1556,6 @@ test "the printed report says BLOCKED as many times as its own footer counts" {
         .seatbelt = .ok,
         .rlimits = .ok,
     };
-    m.git_program = "/usr/bin/git";
     m.nix_program = "/run/current-system/sw/bin/nix";
     m.toolchain = .{ .host = 4 };
     m.cache = .ok;
@@ -1779,7 +1748,6 @@ test "a seatbelt build gets darwin's own rows, and none of the eleven linux ones
     m.cache = .ok;
     m.free_bytes = 8 * 1024 * 1024 * 1024;
     m.dev_shell = .no_flake;
-    m.git_program = "/usr/bin/git";
     m.toolchain = .{ .host = 4 };
     m.tool_call_refused = "a tool call needs a path to appear somewhere else";
 
@@ -1842,7 +1810,7 @@ test "every row that stops a first run is one Sandbox.spawn or chock run really 
     const arena = arena_state.allocator();
 
     const rows = try rowsFor(arena, broken());
-    for (rows) |row| try testing.expect(row.state != .on);
+    try testing.expect(rowNamed(rows, "git").?.state == .on);
 
     const blocking = [_][]const u8{
         "user namespace",
@@ -1858,11 +1826,11 @@ test "every row that stops a first run is one Sandbox.spawn or chock run really 
         "pidfd",
         "disk cap tmpfs",
         "credential",
-        "git",
         "toolchain",
         "workspace space",
     };
     const not_blocking = [_][]const u8{
+        "git",
         "overlayfs",
         "cgroup v2",
         "nix",

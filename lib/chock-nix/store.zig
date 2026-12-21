@@ -14,6 +14,28 @@ pub const Error = proc.Error || error{
     UnsupportedStoreRemote,
 };
 
+/// Wait for the worker's filesystem socket within the startup budget.
+pub fn waitForDaemonSocket(
+    io: std.Io,
+    dir: std.Io.Dir,
+    path: []const u8,
+    done: ?*const std.atomic.Value(bool),
+) !void {
+    const clock = std.Io.Clock.awake;
+    const deadline = std.Io.Clock.Timestamp.now(io, clock).addDuration(.{ .raw = .fromSeconds(5), .clock = clock });
+    while (true) {
+        if (done) |exited| if (exited.load(.acquire)) return error.NixDaemonDidNotStart;
+        if (dir.statFile(io, path, .{ .follow_symlinks = false })) |stat| {
+            if (stat.kind == .unix_domain_socket) return;
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
+        if (std.Io.Clock.Timestamp.now(io, clock).compare(.gte, deadline)) return error.NixDaemonDidNotStart;
+        try std.Io.sleep(io, .fromMilliseconds(20), clock);
+    }
+}
+
 pub const default_prefix = store.default_prefix;
 
 pub fn prefixIn(records: []const []const u8) []const u8 {
@@ -83,13 +105,6 @@ pub const Realization = struct {
     outputs: []const []const u8,
     requisites: []const []const u8,
 };
-
-/// Run in a build phase against that phase's daemon. The caller supplies
-/// an arena for the result and live log output for the phase's capture.
-pub fn initializePhase(arena: std.mem.Allocator, io: std.Io, socket: []const u8) !void {
-    var client = try nix_daemon.Client.connect(arena, io, .daemon, .{ .default_socket = socket }, null);
-    defer client.deinit();
-}
 
 pub fn realize(
     arena: std.mem.Allocator,

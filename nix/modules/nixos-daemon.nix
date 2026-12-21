@@ -293,8 +293,6 @@ in
       description = "Chock daemon";
       wantedBy = [ "multi-user.target" ];
       after = [ "local-fs.target" ];
-      # Project cloning and workspace setup run a bare `git`.
-      path = [ pkgs.git ];
       environment = {
         HOME = "/var/lib/chock";
         XDG_STATE_HOME = "/var/lib";

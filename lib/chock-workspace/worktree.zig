@@ -644,13 +644,7 @@ pub fn absoluteDirPath(buffer: []u8, dir: std.Io.Dir) ![:0]u8 {
     return buffer[0..len :0];
 }
 
-pub fn testEnviron(allocator: std.mem.Allocator, scratch_path: []const u8) !std.process.Environ.Map {
-    var env = try std.testing.environ.createMap(allocator);
-    errdefer env.deinit();
-    const ceiling = std.fs.path.dirname(scratch_path) orelse scratch_path;
-    try env.put("GIT_CEILING_DIRECTORIES", ceiling);
-    return env;
-}
+pub const testEnviron = git.testEnviron;
 
 pub fn makeDir(path: [:0]const u8) !void {
     std.Io.Dir.createDirAbsolute(std.testing.io, path, .default_dir) catch return error.MkdirFailed;

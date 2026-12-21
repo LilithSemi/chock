@@ -108,8 +108,7 @@ pub fn buildNamedPackages(
                 return error.Reported;
             },
         };
-        var host = chock_nix.provision.Host{ .env = env };
-        const answer = chock_nix.provision.realizePackage(arena, io, host.runner(), env, request, target, parsed) catch |err| {
+        const answer = chock_nix.provision.realizePackage(arena, io, env, request, target, parsed) catch |err| {
             tty.print(
                 .err,
                 "chock run: {s} could not be built ({t}), so this session stops.\n",
@@ -499,13 +498,6 @@ pub const ProvisionToolRunner = struct {
         defer threaded.deinit();
         const io = threaded.io();
 
-        var run_diag: ?chock_nix.Diagnostic = null;
-        defer if (run_diag) |*d| d.deinit(self.arena);
-        var host = chock_nix.provision.Host{
-            .nix_program = settings.nix_program,
-            .env = self.host_env,
-            .diag = &run_diag,
-        };
         const request: chock_nix.provision.Request = .{
             .program = program,
             .registry = settings.registry,
@@ -535,7 +527,7 @@ pub const ProvisionToolRunner = struct {
             else => return error.RunnerFailed,
         } orelse return .{ .refused = "This package has no selected store outputs." };
         const cached = recipe.cached orelse return .{ .unrealized = .{ .installable = installable, .recipe = recipe } };
-        return switch (try chock_nix.provision.providedFromOutputs(self.arena, io, host.runner(), request, installable, cached)) {
+        return switch (try chock_nix.provision.providedFromOutputs(self.arena, io, self.host_env, request, installable, cached)) {
             .refused => |said| .{ .refused = said },
             .provided => |provided| result: {
                 self.rootProvided(io, settings, program, provided);
@@ -855,16 +847,7 @@ pub const StoreDaemon = struct {
         self.driver = driver;
         self.thread = try std.Thread.spawn(.{}, serve, .{self});
 
-        const clock = std.Io.Clock.awake;
-        const deadline = std.Io.Clock.Timestamp.now(io, clock).addDuration(.{ .raw = .fromSeconds(5), .clock = clock });
-        while (!self.done.load(.acquire)) {
-            if (self.socket_dir.?.statFile(io, socket_name, .{ .follow_symlinks = false })) |stat| {
-                if (stat.kind == .unix_domain_socket) return;
-            } else |_| {}
-            if (std.Io.Clock.Timestamp.now(io, clock).compare(.gte, deadline)) return error.NixDaemonDidNotStart;
-            try std.Io.sleep(io, .fromMilliseconds(20), clock);
-        }
-        return error.NixDaemonDidNotStart;
+        try chock_nix.store.waitForDaemonSocket(io, self.socket_dir.?, socket_name, &self.done);
     }
 
     fn serve(self: *StoreDaemon) void {
@@ -904,9 +887,6 @@ pub const NixBuildToolRunner = struct {
     build_network: ?chock_core.tools.NetSeam = null,
     asker: ?chock_core.arbiter.Asker = null,
     rule: ?NixFetchGate.Rule = null,
-    /// The host's own nix, as the registration of the closure reaches it. A
-    /// test gives its own here.
-    host_runner: ?chock_nix.provision.Runner = null,
     /// What runs one phase. A test gives its own here, with the state it
     /// records into under `run_phase_ptr`.
     run_phase: RunPhase = spawnPhase,
@@ -1010,15 +990,6 @@ pub const NixBuildToolRunner = struct {
         defer threaded.deinit();
         const host_io = threaded.io();
 
-        var host_diag: ?chock_nix.Diagnostic = null;
-        defer if (host_diag) |*one| one.deinit(self.arena);
-        var host = chock_nix.provision.Host{
-            .nix_program = settings.nix_program,
-            .env = self.host_env,
-            .diag = &host_diag,
-        };
-        const host_nix = self.host_runner orelse host.runner();
-
         // The evaluation runs in a phase of its own and writes the derivation
         // into the session's store at the path it computed, so Chock's own
         // program has to be inside that phase to run.
@@ -1040,8 +1011,7 @@ pub const NixBuildToolRunner = struct {
         // Stage the host closure alongside the evaluator's records so the
         // worker can register the references together.
         var closure = try self.closureFor(host_io, settings, own_exe);
-        self.transferRegistration(host_io, host_nix, settings.layout, closure) catch |err| {
-            if (host_diag) |*fault| tty.print(.warn, "chock: {f}\n", .{fault});
+        self.transferRegistration(host_io, settings.layout, closure) catch |err| {
             return .{ .text = try registrationRefusal(gpa, installable, err), .refused = true };
         };
 
@@ -1073,8 +1043,7 @@ pub const NixBuildToolRunner = struct {
                 // The fetched inputs are closure paths of their own now, so
                 // the session's database takes them before the second try.
                 closure = try self.closureFor(host_io, settings, own_exe);
-                self.transferRegistration(host_io, host_nix, settings.layout, closure) catch |err| {
-                    if (host_diag) |*fault| tty.print(.warn, "chock: {f}\n", .{fault});
+                self.transferRegistration(host_io, settings.layout, closure) catch |err| {
                     return .{
                         .text = try registrationRefusal(gpa, installable, err),
                         .refused = true,
@@ -1118,7 +1087,6 @@ pub const NixBuildToolRunner = struct {
             .{},
         ) catch |err| outputs: {
             if (err == error.OutOfMemory) return error.OutOfMemory;
-            if (host_diag) |*fault| tty.print(.warn, "chock: {f}\n", .{fault});
             tty.print(
                 .warn,
                 "chock: what {s} produced could not be read out of this session's own store " ++
@@ -1193,9 +1161,6 @@ pub const NixBuildToolRunner = struct {
 
             // Bootstrap takes what a substituter already holds. What it cannot
             // take is the ordinary case, because the build phase is what builds,
-            // so a refusal here is noted and the phases go on.
-            // Bootstrap takes what a substituter already holds. What it cannot
-            // take is the ordinary case, because the build phase is what builds,
             // so a refusal there is noted and the phases go on. The store it
             // filled is still bounded below, however the phase ended.
             if (ran.status != 0) {
@@ -1248,8 +1213,7 @@ pub const NixBuildToolRunner = struct {
             try keepPath(self.arena, &seen, &closure, path);
         for (recipe_paths) |path| try keepPath(self.arena, &seen, &closure, path);
 
-        var host = chock_nix.provision.Host{ .nix_program = settings.nix_program, .env = self.host_env };
-        self.transferRegistration(host_io, self.host_runner orelse host.runner(), settings.layout, closure.items) catch |err|
+        self.transferRegistration(host_io, settings.layout, closure.items) catch |err|
             return .{ .text = try registrationRefusal(gpa, installable, err), .refused = true };
 
         const realized = try self.realizeInPhases(gpa, io, call, settings, installable, pending.recipe.derivation, pending.recipe.outputs, closure.items, false);
@@ -1270,14 +1234,9 @@ pub const NixBuildToolRunner = struct {
     fn transferRegistration(
         self: *NixBuildToolRunner,
         io: std.Io,
-        host_nix: chock_nix.provision.Runner,
         layout: chock_nix.ephemeral.Layout,
         paths: []const []const u8,
     ) !void {
-        // Injected runners exercise the old registration stream in tests.
-        if (builtin.is_test and self.host_runner != null)
-            return chock_nix.ephemeral.transferRegistration(self.arena, io, host_nix, layout, paths);
-
         const registration = try chock_nix.store.hostRegistration(self.arena, io, self.host_env, paths);
         const host_path = try std.fs.path.join(self.arena, &.{ layout.root, std.fs.path.basename(chock_nix.registration.host_inside) });
         const eval_path = try std.fs.path.join(self.arena, &.{ layout.root, std.fs.path.basename(chock_nix.registration.eval_inside) });
@@ -1821,7 +1780,7 @@ fn keepPath(
 /// `NAME=value` for each variable, which is the shape a sandbox config takes.
 fn renderedEnv(
     arena: std.mem.Allocator,
-    vars: []const chock_nix.provision.Variable,
+    vars: []const chock_nix.ephemeral.Variable,
 ) std.mem.Allocator.Error![]const []const u8 {
     const entries = try arena.alloc([]const u8, vars.len);
     for (vars, entries) |one, *slot| {
@@ -2573,12 +2532,10 @@ const probe_lock =
 ;
 
 /// A runner whose phases go to `seen`, over a real session directory and a real
-/// workspace, because the evaluation reads one and the store is made in the
-/// other. Only the sandbox and the host's own nix are faked.
+/// workspace. The worker phases are recorded and the host closure is empty.
 fn buildRunnerOverFake(
     arena: std.mem.Allocator,
     seen: *PhaseLog,
-    nix: *AlwaysRuns,
 ) !NixBuildToolRunner {
     var dir = std.testing.tmpDir(.{});
     seen.dir = dir;
@@ -2648,7 +2605,6 @@ fn buildRunnerOverFake(
             .mounts = mount,
             .rules = rule,
         } },
-        .host_runner = nix.runner(),
         .run_phase = PhaseLog.run,
         .run_phase_ptr = seen,
     };
@@ -2657,10 +2613,9 @@ fn buildRunnerOverFake(
 test "a configured Nix proxy gives the build phase a router without opening eval" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    var nix: AlwaysRuns = .{};
     var seen: PhaseLog = .{};
     defer seen.cleanup();
-    var subject = try buildRunnerOverFake(arena_state.allocator(), &seen, &nix);
+    var subject = try buildRunnerOverFake(arena_state.allocator(), &seen);
     subject.build_network = subject.mounts.context.net;
 
     const evaluated = try subject.phaseBase(.eval, secret_free_call, true);
@@ -2689,10 +2644,9 @@ test "both Nix workers retain their phase broker routes" {
     const gpa = std.testing.allocator;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
-    var nix: AlwaysRuns = .{};
     var seen: PhaseLog = .{};
     defer seen.cleanup();
-    var subject = try buildRunnerOverFake(arena_state.allocator(), &seen, &nix);
+    var subject = try buildRunnerOverFake(arena_state.allocator(), &seen);
     subject.build_network = subject.mounts.context.net;
 
     const answer = try subject.build(gpa, std.testing.io, secret_free_call);
@@ -2705,53 +2659,21 @@ test "both Nix workers retain their phase broker routes" {
     }
 }
 
-/// Answers every nix the host would run with success, however many the
-/// evaluation writes. What the writer sends is a test of its own in chock-nix.
-const AlwaysRuns = struct {
-    calls: usize = 0,
-    queries: usize = 0,
-    /// What a query of a store answers with, so a build has an output to take
-    /// in. The path is not on this machine, so nothing of it is bound.
-    answers: []const u8 = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-built\n",
-
-    fn runner(self: *AlwaysRuns) chock_nix.provision.Runner {
-        return .{ .ptr = self, .vtable = &vtable };
-    }
-
-    const vtable = chock_nix.provision.Runner.VTable{ .run = runFn };
-
-    fn runFn(
-        ptr: *anyopaque,
-        allocator: std.mem.Allocator,
-        _: std.Io,
-        call: chock_nix.provision.Invocation,
-    ) chock_nix.provision.Error!chock_nix.proc.Output {
-        const self: *AlwaysRuns = @ptrCast(@alignCast(ptr));
-        self.calls += 1;
-
-        var queried = false;
-        for (call.args) |one| if (std.mem.eql(u8, one, "--query")) {
-            queried = true;
-        };
-        if (queried) self.queries += 1;
-
-        return .{
-            .term = .{ .exited = 0 },
-            .stdout = try allocator.dupe(u8, if (queried) self.answers else ""),
-            .stderr = try allocator.dupe(u8, ""),
-        };
-    }
-};
-
 test "a build evaluates first, then bootstrap, then build, and never reaches a host daemon" {
     const gpa = testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
 
-    var nix: AlwaysRuns = .{};
     var seen: PhaseLog = .{};
     defer seen.cleanup();
-    var subject = try buildRunnerOverFake(arena_state.allocator(), &seen, &nix);
+    var subject = try buildRunnerOverFake(arena_state.allocator(), &seen);
+    const layout = subject.settings.?.layout;
+    try layout.create(testing.io);
+    const eval_registration = try std.fs.path.join(subject.arena, &.{
+        layout.root, std.fs.path.basename(chock_nix.registration.eval_inside),
+    });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = eval_registration, .data = "stale" });
+
     const answer = try subject.build(gpa, testing.io, secret_free_call);
     defer gpa.free(answer.text);
 
@@ -2771,8 +2693,14 @@ test "a build evaluates first, then bootstrap, then build, and never reaches a h
     try testing.expect(!seen.phases[2].has_broker);
     try testing.expect(seen.phases[2].has_workspace);
 
+    const host_registration = try std.fs.path.join(subject.arena, &.{
+        layout.root, std.fs.path.basename(chock_nix.registration.host_inside),
+    });
+    const staged = try std.Io.Dir.cwd().statFile(testing.io, host_registration, .{});
+    try testing.expectEqual(@as(u64, 0), staged.size);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, eval_registration, .{}));
+
     // The worker receipt carries the outputs independently of the build log.
-    try testing.expectEqual(@as(usize, 0), nix.queries);
     try testing.expect(std.mem.indexOf(
         u8,
         answer.text,
@@ -2785,10 +2713,9 @@ test "a build that cannot make its inner sandbox is refused and never run flat" 
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
 
-    var nix: AlwaysRuns = .{};
     var seen: PhaseLog = .{ .fail_inner_with = error.OperationNotPermitted };
     defer seen.cleanup();
-    var subject = try buildRunnerOverFake(arena_state.allocator(), &seen, &nix);
+    var subject = try buildRunnerOverFake(arena_state.allocator(), &seen);
     const answer = try subject.build(gpa, testing.io, secret_free_call);
     defer gpa.free(answer.text);
 
@@ -2806,10 +2733,9 @@ test "every phase builds the derivation Chock evaluated, and never an installabl
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
 
-    var nix: AlwaysRuns = .{};
     var seen: PhaseLog = .{};
     defer seen.cleanup();
-    var subject = try buildRunnerOverFake(arena_state.allocator(), &seen, &nix);
+    var subject = try buildRunnerOverFake(arena_state.allocator(), &seen);
     const answer = try subject.build(gpa, testing.io, secret_free_call);
     defer gpa.free(answer.text);
 
@@ -2835,10 +2761,9 @@ test "a store that grew past its bound refuses the call, and the phase after it 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var nix: AlwaysRuns = .{};
     var seen: PhaseLog = .{};
     defer seen.cleanup();
-    var subject = try buildRunnerOverFake(arena, &seen, &nix);
+    var subject = try buildRunnerOverFake(arena, &seen);
     subject.settings.?.caps.max_store_bytes = 1;
 
     // The eval phase of this runner is faked, so nothing of it reaches the
@@ -2877,10 +2802,9 @@ test "no phase is given an environment that turns the inner sandbox off" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
 
-    var nix: AlwaysRuns = .{};
     var seen: PhaseLog = .{};
     defer seen.cleanup();
-    var subject = try buildRunnerOverFake(arena_state.allocator(), &seen, &nix);
+    var subject = try buildRunnerOverFake(arena_state.allocator(), &seen);
     const answer = try subject.build(gpa, testing.io, secret_free_call);
     defer gpa.free(answer.text);
 

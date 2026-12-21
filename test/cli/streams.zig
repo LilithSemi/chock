@@ -5,8 +5,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const fake_provider = @import("fake_provider");
 const chock_path = @import("chock_path").chock_path;
-/// Found by `build.zig`. Empty when there is none, and the one test that needs it then skips.
-const git_path = @import("chock_path").git_path;
+const fixture_git = @import("chock-workspace").git;
 /// The one thing read from the program's own source, so this compares the binary against the manifest.
 const version_line = @import("chock_main").version_line;
 
@@ -707,9 +706,6 @@ const Project = struct {
     }
 
     fn makeWithProvider(gpa: std.mem.Allocator, io: std.Io, box: *Sandbox, provider_url: []const u8) !Project {
-        // `Sandbox` builds its environment from nothing, so the workspace builder would find no `git`.
-        try box.env.put("PATH", std.fs.path.dirname(git_path) orelse "/usr/bin");
-
         // Readable by nobody else, which `chock-auth` insists on for a token.
         const config = try std.fmt.allocPrint(gpa,
             \\.{{
@@ -734,55 +730,17 @@ const Project = struct {
             .data = "a project with one commit\n",
         });
 
-        // The identity is on the command line, so no git configuration is read.
-        try git(gpa, io, git_path, &box.env, path, &.{ "init", "--quiet", "." });
-        try git(gpa, io, git_path, &box.env, path, &.{ "add", "-A" });
-        try git(gpa, io, git_path, &box.env, path, &.{
-            "-c",     "user.email=test@example.invalid",
-            "-c",     "user.name=test",
-            "commit", "--quiet",
-            "-m",     "one",
-        });
+        try fixture_git.initTestRepo(gpa, path, "master");
+        gpa.free(try fixture_git.commitTestFiles(gpa, path, "one"));
         return .{ .path = path };
     }
 
     fn deinit(self: *Project, gpa: std.mem.Allocator) void {
         gpa.free(self.path);
     }
-
-    fn git(
-        gpa: std.mem.Allocator,
-        io: std.Io,
-        program: []const u8,
-        env: *const std.process.Environ.Map,
-        cwd: []const u8,
-        args: []const []const u8,
-    ) !void {
-        var argv: std.ArrayList([]const u8) = .empty;
-        defer argv.deinit(gpa);
-        try argv.append(gpa, program);
-        try argv.appendSlice(gpa, args);
-        const result = std.process.run(gpa, io, .{
-            .argv = argv.items,
-            .environ_map = env,
-            .cwd = .{ .path = cwd },
-        }) catch |err| {
-            try testing.expectEqualStrings(args[0], @errorName(err));
-            return err;
-        };
-        defer gpa.free(result.stdout);
-        defer gpa.free(result.stderr);
-        if (codeOf(result.term) != 0) {
-            try testing.expectEqualStrings("a git subcommand that exits zero", args[0]);
-            return error.GitFailed;
-        }
-    }
 };
 
 test "chock run never takes the alternate screen, whatever the colour flags say" {
-    // The session builds a git worktree, so a machine with no `git` skips rather than reports success.
-    if (git_path.len == 0) return error.SkipZigTest;
-
     const gpa = testing.allocator;
     const io = testing.io;
 
@@ -808,8 +766,6 @@ test "chock run never takes the alternate screen, whatever the colour flags say"
 }
 
 test "chock run JSON mode writes one result object and keeps diagnostics on standard error" {
-    if (git_path.len == 0) return error.SkipZigTest;
-
     const gpa = testing.allocator;
     const io = testing.io;
 
@@ -868,8 +824,6 @@ test "chock run JSON mode writes one result object and keeps diagnostics on stan
 }
 
 test "eval records once and replays after its provider is gone" {
-    if (git_path.len == 0) return error.SkipZigTest;
-
     const gpa = testing.allocator;
     const io = testing.io;
 
@@ -1017,8 +971,6 @@ fn runChockOnStdin(
 }
 
 test "a message on standard input runs a session with no display and no escape byte" {
-    if (git_path.len == 0) return error.SkipZigTest;
-
     const gpa = testing.allocator;
     const io = testing.io;
 
@@ -1399,7 +1351,7 @@ test "nix_eval reads the workspace through a sandboxed evaluator process" {
         .arguments = "{\"expression\":\"builtins.readFile ./note\"}",
     });
     defer gpa.free(answer.text);
-    if (answer.refused) std.debug.print("nix_eval refused: {s}\n", .{answer.text});
+    if (answer.refused) std.log.warn("nix_eval refused: {s}\n", .{answer.text});
     try testing.expect(!answer.refused);
     try testing.expectEqualStrings("\"from the evaluator workspace\"", answer.text);
 

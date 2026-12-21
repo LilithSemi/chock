@@ -164,6 +164,21 @@ fn realizePhase(init: std.process.Init, args: []const []const u8) !u8 {
     defer env.deinit();
     try env.put("NIX_DAEMON_SOCKET_PATH", socket);
     try env.put("NIX_REMOTE", "local");
+    var buffer: [4096]u8 = undefined;
+    var log = std.Io.File.stderr().writer(io, &buffer);
+    chock_nix.registration.applyPending(
+        arena,
+        io,
+        args[0],
+        &env,
+        &.{ chock_nix.registration.host_inside, chock_nix.registration.eval_inside },
+        &log.interface,
+    ) catch |err| {
+        log.interface.flush() catch {};
+        tty.print(.err, "error: Session store registration failed ({t}).\n", .{err});
+        return Exit.faulted.code();
+    };
+
     var worker = try std.process.spawn(io, .{
         .argv = &.{ args[0], "daemon" },
         .environ_map = &env,
@@ -173,32 +188,9 @@ fn realizePhase(init: std.process.Init, args: []const []const u8) !u8 {
     defer std.Io.Dir.deleteFileAbsolute(io, socket) catch {};
     defer worker.kill(io);
 
-    const clock = std.Io.Clock.awake;
-    const deadline = std.Io.Clock.Timestamp.now(io, clock).addDuration(.{ .raw = .fromSeconds(5), .clock = clock });
-    while (true) {
-        if (cwd.statFile(io, socket, .{ .follow_symlinks = false })) |stat| {
-            if (stat.kind == .unix_domain_socket) break;
-        } else |err| switch (err) {
-            error.FileNotFound => {},
-            else => return err,
-        }
-        if (std.Io.Clock.Timestamp.now(io, clock).compare(.gte, deadline))
-            return error.NixDaemonDidNotStart;
-        try std.Io.sleep(io, .fromMilliseconds(20), clock);
-    }
-
-    var buffer: [4096]u8 = undefined;
-    var log = std.Io.File.stderr().writer(io, &buffer);
+    try chock_nix.store.waitForDaemonSocket(io, cwd, socket, null);
     var diag: ?chock_nix.store.DaemonDiagnostic = null;
     defer if (diag) |*fault| fault.deinit(arena);
-    chock_nix.store.initializePhase(arena, io, socket) catch |err| {
-        tty.print(.err, "error: Could not open the phase store ({t}).\n", .{err});
-        return Exit.faulted.code();
-    };
-    chock_nix.registration.applyPending(arena, io) catch |err| {
-        tty.print(.err, "error: Session store registration failed ({t}).\n", .{err});
-        return Exit.faulted.code();
-    };
     const realized = chock_nix.store.realize(arena, io, socket, args[1], args[2..], &log.interface, &diag) catch |err| {
         log.interface.flush() catch {};
         tty.print(.err, "error: {s}\n", .{if (diag) |fault| fault.message else @errorName(err)});

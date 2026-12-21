@@ -135,17 +135,7 @@ pub fn build(b: *std.Build) void {
         },
     });
 
-    const net_tests = b.addTest(.{ .root_module = chock_net });
-    const run_net_tests = b.addRunArtifact(net_tests);
-    // Building a test binary for a foreign target already analyses every
-    // declaration `std.testing.refAllDecls` reaches, which is how this
-    // project checks a Darwin build: `zig build test -Dtarget=aarch64-macos`
-    // compiles every module below for that target and skips only the run,
-    // because a foreign binary cannot execute on this host. Without this
-    // flag the same command would fail the whole build on the first module,
-    // rather than compiling every one of them and reporting every error.
-    // See `std.Build.Step.Run.skip_foreign_checks`'s own doc comment.
-    run_net_tests.skip_foreign_checks = true;
+    const run_net_tests = runTestArtifact(b, b.addTest(.{ .root_module = chock_net }));
     test_step.dependOn(&run_net_tests.step);
     // Kept as a local, and not folded into `module_test_steps.add`, because
     // `test/sandbox/confine.zig` further down adds to this same step: a
@@ -163,12 +153,10 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
-    const io_tests = b.addTest(.{ .root_module = chock_io });
-    const run_io_tests = b.addRunArtifact(io_tests);
+    const run_io_tests = runTestArtifact(b, b.addTest(.{ .root_module = chock_io }));
     // Same reasoning as run_net_tests above: a Darwin cross build compiles
     // chock-io/darwin/driver.zig for real, including its std.c calls, and only
     // skips running the resulting binary, which this host cannot execute.
-    run_io_tests.skip_foreign_checks = true;
     test_step.dependOn(&run_io_tests.step);
 
     // The event types and the session log. It imports chock-io, for the one pipe
@@ -181,9 +169,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "chock-io", .module = chock_io }},
     });
 
-    const proto_tests = b.addTest(.{ .root_module = chock_proto });
-    const run_proto_tests = b.addRunArtifact(proto_tests);
-    run_proto_tests.skip_foreign_checks = true;
+    const run_proto_tests = runTestArtifact(b, b.addTest(.{ .root_module = chock_proto }));
     test_step.dependOn(&run_proto_tests.step);
     module_test_steps.add(b, "test-proto", "Run the event, log and shipping library tests only", &run_proto_tests.step);
 
@@ -217,8 +203,7 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
-    const run_lock_tests = b.addRunArtifact(lock_tests);
-    run_lock_tests.skip_foreign_checks = true;
+    const run_lock_tests = runTestArtifact(b, lock_tests);
     // Run every time, for the reason the docs suite does: one of these tests
     // reads every source file in the tree when it runs, so a file this binary
     // does not import keeps the last answer it was given. A line that names
@@ -244,8 +229,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "chock-proto", .module = chock_proto }},
         }),
     });
-    const run_control_tests = b.addRunArtifact(control_tests);
-    run_control_tests.skip_foreign_checks = true;
+    const run_control_tests = runTestArtifact(b, control_tests);
     test_step.dependOn(&run_control_tests.step);
     module_test_steps.add(b, "test-control", "Run control protocol tests only", &run_control_tests.step);
 
@@ -332,8 +316,7 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
-    const run_workspace_tests = b.addRunArtifact(workspace_tests);
-    run_workspace_tests.skip_foreign_checks = true;
+    const run_workspace_tests = runTestArtifact(b, workspace_tests);
     // Each git.zig test that makes a scratch repository sets its own
     // GIT_CEILING_DIRECTORIES for the git calls it makes, so this test run needs
     // nothing extra here: it behaves the same whether started from this build step
@@ -392,8 +375,7 @@ pub fn build(b: *std.Build) void {
                 },
             }),
         });
-        const run_workspace_escape_tests = b.addRunArtifact(workspace_escape_tests);
-        run_workspace_escape_tests.skip_foreign_checks = true;
+        const run_workspace_escape_tests = runTestArtifact(b, workspace_escape_tests);
         // Same reasoning as run_workspace_tests above: each test sets its own
         // GIT_CEILING_DIRECTORIES.
         test_step.dependOn(&run_workspace_escape_tests.step);
@@ -418,10 +400,7 @@ pub fn build(b: *std.Build) void {
         },
     });
 
-    const cost_tests = b.addTest(.{ .root_module = chock_cost });
-    const run_cost_tests = b.addRunArtifact(cost_tests);
-    // Same reasoning as run_net_tests above.
-    run_cost_tests.skip_foreign_checks = true;
+    const run_cost_tests = runTestArtifact(b, b.addTest(.{ .root_module = chock_cost }));
     test_step.dependOn(&run_cost_tests.step);
 
     // The provider package owns model wire formats, streaming, and its neutral
@@ -439,9 +418,7 @@ pub fn build(b: *std.Build) void {
         },
     });
 
-    const provider_tests = b.addTest(.{ .root_module = chock_provider });
-    const run_provider_tests = b.addRunArtifact(provider_tests);
-    run_provider_tests.skip_foreign_checks = true;
+    const run_provider_tests = runTestArtifact(b, b.addTest(.{ .root_module = chock_provider }));
     test_step.dependOn(&run_provider_tests.step);
 
     // A consumer-boundary test drives the package's real HTTP client against
@@ -454,9 +431,9 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "chock-provider", .module = chock_provider }},
         }),
     });
-    const run_client_tests = b.addRunArtifact(client_tests);
-    run_client_tests.skip_foreign_checks = true;
+    const run_client_tests = runTestArtifact(b, client_tests);
     test_step.dependOn(&run_client_tests.step);
+    module_test_steps.add(b, "test-client", "Run the HTTP client tests only", &run_client_tests.step);
 
     // The seal over a session log's chain head, and the smart card that can hold
     // the key. pcsc.zig owns its protocol, transport, crypto, and hardware-facing
@@ -464,10 +441,7 @@ pub fn build(b: *std.Build) void {
     const pcsc_dependency = b.dependency("pcsc", .{ .target = target, .optimize = optimize });
     const pcsc = pcsc_dependency.module("pcsc");
 
-    const policy_tests = b.addTest(.{ .root_module = chock_policy });
-    const run_policy_tests = b.addRunArtifact(policy_tests);
-    // Same reasoning as run_net_tests above.
-    run_policy_tests.skip_foreign_checks = true;
+    const run_policy_tests = runTestArtifact(b, b.addTest(.{ .root_module = chock_policy }));
     test_step.dependOn(&run_policy_tests.step);
     module_test_steps.add(b, "test-policy", "Run the policy table and org bundle tests only", &run_policy_tests.step);
 
@@ -505,9 +479,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "udev", .module = udev.module("udev") }},
         }),
     });
-    const run_udev_tests = b.addRunArtifact(udev_tests);
-    // Same reasoning as run_net_tests above.
-    run_udev_tests.skip_foreign_checks = true;
+    const run_udev_tests = runTestArtifact(b, udev_tests);
     test_step.dependOn(&run_udev_tests.step);
 
     // The broker: the actor that asks the user and then does the privileged
@@ -547,10 +519,7 @@ pub fn build(b: *std.Build) void {
         },
     });
 
-    const broker_tests = b.addTest(.{ .root_module = chock_broker });
-    const run_broker_tests = b.addRunArtifact(broker_tests);
-    // Same reasoning as run_net_tests above.
-    run_broker_tests.skip_foreign_checks = true;
+    const run_broker_tests = runTestArtifact(b, b.addTest(.{ .root_module = chock_broker }));
     module_test_steps.add(b, "test-broker", "Run the arbitration library tests only", &run_broker_tests.step);
     test_step.dependOn(&run_broker_tests.step);
 
@@ -644,9 +613,8 @@ pub fn build(b: *std.Build) void {
                 },
             }),
         });
-        const run_escape_tests = b.addRunArtifact(escape_tests);
+        const run_escape_tests = runTestArtifact(b, escape_tests);
         module_test_steps.add(b, "test-sandbox", "Run the sandbox escape probe tests only", &run_escape_tests.step);
-        run_escape_tests.skip_foreign_checks = true;
         test_step.dependOn(&run_escape_tests.step);
     }
 
@@ -810,8 +778,7 @@ pub fn build(b: *std.Build) void {
                 },
             }),
         });
-        const run_broker_action_tests = b.addRunArtifact(broker_action_tests);
-        run_broker_action_tests.skip_foreign_checks = true;
+        const run_broker_action_tests = runTestArtifact(b, broker_action_tests);
         // Same reasoning as run_workspace_tests above: each git test sets its
         // own GIT_CEILING_DIRECTORIES.
         test_step.dependOn(&run_broker_action_tests.step);
@@ -836,8 +803,7 @@ pub fn build(b: *std.Build) void {
                 },
             }),
         });
-        const run_broker_shim_tests = b.addRunArtifact(broker_shim_tests);
-        run_broker_shim_tests.skip_foreign_checks = true;
+        const run_broker_shim_tests = runTestArtifact(b, broker_shim_tests);
         test_step.dependOn(&run_broker_shim_tests.step);
 
         // test/broker/fetch.zig drives the fetch tool against real HTTP
@@ -861,8 +827,7 @@ pub fn build(b: *std.Build) void {
                 },
             }),
         });
-        const run_broker_fetch_tests = b.addRunArtifact(broker_fetch_tests);
-        run_broker_fetch_tests.skip_foreign_checks = true;
+        const run_broker_fetch_tests = runTestArtifact(b, broker_fetch_tests);
         test_step.dependOn(&run_broker_fetch_tests.step);
     }
 
@@ -916,10 +881,7 @@ pub fn build(b: *std.Build) void {
         chock_auth.addImport("dbus", dbus.module("dbus"));
     }
 
-    const auth_tests = b.addTest(.{ .root_module = chock_auth });
-    const run_auth_tests = b.addRunArtifact(auth_tests);
-    // Same reasoning as run_net_tests above.
-    run_auth_tests.skip_foreign_checks = true;
+    const run_auth_tests = runTestArtifact(b, b.addTest(.{ .root_module = chock_auth }));
     test_step.dependOn(&run_auth_tests.step);
     module_test_steps.add(b, "test-auth", "Run configuration and credential library tests only", &run_auth_tests.step);
 
@@ -936,8 +898,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "chock-auth", .module = chock_auth }},
         }),
     });
-    const run_auth_check_tests = b.addRunArtifact(auth_check_tests);
-    run_auth_check_tests.skip_foreign_checks = true;
+    const run_auth_check_tests = runTestArtifact(b, auth_check_tests);
     test_step.dependOn(&run_auth_check_tests.step);
 
     // Two terminals running chock login at once, which is the ordinary case. The
@@ -976,8 +937,7 @@ pub fn build(b: *std.Build) void {
                 },
             }),
         });
-        const run_auth_concurrent_tests = b.addRunArtifact(auth_concurrent_tests);
-        run_auth_concurrent_tests.skip_foreign_checks = true;
+        const run_auth_concurrent_tests = runTestArtifact(b, auth_concurrent_tests);
         test_step.dependOn(&run_auth_concurrent_tests.step);
     }
 
@@ -1005,11 +965,6 @@ pub fn build(b: *std.Build) void {
         },
     });
 
-    if (target.result.os.tag == .linux and target.result.abi != .android) {
-        chock_nix.link_libc = true;
-        chock_nix.linkSystemLibrary("sqlite3", .{});
-    }
-
     // fix's evaluator dispatches one opcode to the next with
     // `@call(.always_tail)`, and the self-hosted x86_64 backend cannot emit a
     // tail call, so every artifact holding the evaluator asks for LLVM on that
@@ -1018,10 +973,7 @@ pub fn build(b: *std.Build) void {
     // path. Null means "whatever this target's default is".
     const evaluator_llvm: ?bool = if (target.result.cpu.arch == .x86_64) true else null;
 
-    const nix_tests = b.addTest(.{ .root_module = chock_nix, .use_llvm = evaluator_llvm });
-    const run_nix_tests = b.addRunArtifact(nix_tests);
-    // Same reasoning as run_net_tests above.
-    run_nix_tests.skip_foreign_checks = true;
+    const run_nix_tests = runTestArtifact(b, b.addTest(.{ .root_module = chock_nix, .use_llvm = evaluator_llvm }));
     test_step.dependOn(&run_nix_tests.step);
     // Kept as a local, and not folded into `module_test_steps.add`, because the
     // real `nix` suite below adds to this same step: a top-level step can only
@@ -1057,10 +1009,9 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
-    const run_nix_real_tests = b.addRunArtifact(nix_real_tests);
+    const run_nix_real_tests = runTestArtifact(b, nix_real_tests);
     // These spawn a program of this machine's own, so a build for another
     // machine has nothing it can run.
-    run_nix_real_tests.skip_foreign_checks = true;
     test_step.dependOn(&run_nix_real_tests.step);
     test_nix_step.dependOn(&run_nix_real_tests.step);
 
@@ -1082,10 +1033,7 @@ pub fn build(b: *std.Build) void {
         },
     });
 
-    const container_tests = b.addTest(.{ .root_module = chock_container });
-    const run_container_tests = b.addRunArtifact(container_tests);
-    // Same reasoning as run_net_tests above.
-    run_container_tests.skip_foreign_checks = true;
+    const run_container_tests = runTestArtifact(b, b.addTest(.{ .root_module = chock_container }));
     test_step.dependOn(&run_container_tests.step);
 
     // The acceptance test, against a real container runtime and a real image.
@@ -1110,8 +1058,7 @@ pub fn build(b: *std.Build) void {
                 .imports = &.{.{ .name = "chock-container", .module = chock_container }},
             }),
         });
-        const run_container_real_tests = b.addRunArtifact(container_real_tests);
-        run_container_real_tests.skip_foreign_checks = true;
+        const run_container_real_tests = runTestArtifact(b, container_real_tests);
         test_step.dependOn(&run_container_real_tests.step);
 
         // The acceptance test for the central design decision: Chock's own
@@ -1157,8 +1104,7 @@ pub fn build(b: *std.Build) void {
                 },
             }),
         });
-        const run_container_sandbox_tests = b.addRunArtifact(container_sandbox_tests);
-        run_container_sandbox_tests.skip_foreign_checks = true;
+        const run_container_sandbox_tests = runTestArtifact(b, container_sandbox_tests);
         test_step.dependOn(&run_container_sandbox_tests.step);
 
         // Two terminals on one project, which is the ordinary case. An image
@@ -1190,8 +1136,7 @@ pub fn build(b: *std.Build) void {
                 },
             }),
         });
-        const run_container_concurrent_tests = b.addRunArtifact(container_concurrent_tests);
-        run_container_concurrent_tests.skip_foreign_checks = true;
+        const run_container_concurrent_tests = runTestArtifact(b, container_concurrent_tests);
         test_step.dependOn(&run_container_concurrent_tests.step);
     }
 
@@ -1214,10 +1159,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
-    const plugin_core_tests = b.addTest(.{ .root_module = chock_plugin_core });
-    const run_plugin_core_tests = b.addRunArtifact(plugin_core_tests);
-    // Same reasoning as run_net_tests above.
-    run_plugin_core_tests.skip_foreign_checks = true;
+    const run_plugin_core_tests = runTestArtifact(b, b.addTest(.{ .root_module = chock_plugin_core }));
     test_step.dependOn(&run_plugin_core_tests.step);
 
     // The tool definitions, the dispatch, and the two tools. See the design
@@ -1275,9 +1217,7 @@ pub fn build(b: *std.Build) void {
     // test binary: dispatch checks a tool call's own name before it ever
     // builds a Sandbox.Config, so those two tests never call Sandbox.spawn.
     // Every test that names a real tool needs tools_probe below instead.
-    const core_tests = b.addTest(.{ .root_module = chock_core });
-    const run_core_tests = b.addRunArtifact(core_tests);
-    run_core_tests.skip_foreign_checks = true;
+    const run_core_tests = runTestArtifact(b, b.addTest(.{ .root_module = chock_core }));
     module_test_steps.add(b, "test-core", "Run the agent loop and tool library tests only", &run_core_tests.step);
     test_step.dependOn(&run_core_tests.step);
 
@@ -1301,8 +1241,7 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
-    const run_core_devices_tests = b.addRunArtifact(core_devices_tests);
-    run_core_devices_tests.skip_foreign_checks = true;
+    const run_core_devices_tests = runTestArtifact(b, core_devices_tests);
     test_step.dependOn(&run_core_devices_tests.step);
 
     // Linux only, by `linux_only` above. Every one of the thirteen tests in
@@ -1363,9 +1302,8 @@ pub fn build(b: *std.Build) void {
                 },
             }),
         });
-        const run_tools_tests = b.addRunArtifact(tools_tests);
+        const run_tools_tests = runTestArtifact(b, tools_tests);
         module_test_steps.add(b, "test-core-tools", "Run the real tool call tests only", &run_tools_tests.step);
-        run_tools_tests.skip_foreign_checks = true;
         // Same reasoning as run_workspace_tests above: each git test sets its
         // own GIT_CEILING_DIRECTORIES.
         test_step.dependOn(&run_tools_tests.step);
@@ -1438,8 +1376,7 @@ pub fn build(b: *std.Build) void {
                 },
             }),
         });
-        const run_lsp_tests = b.addRunArtifact(lsp_tests);
-        run_lsp_tests.skip_foreign_checks = true;
+        const run_lsp_tests = runTestArtifact(b, lsp_tests);
         test_step.dependOn(&run_lsp_tests.step);
     }
 
@@ -1479,8 +1416,7 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
-    const run_mcp_real_tests = b.addRunArtifact(mcp_real_tests);
-    run_mcp_real_tests.skip_foreign_checks = true;
+    const run_mcp_real_tests = runTestArtifact(b, mcp_real_tests);
     test_step.dependOn(&run_mcp_real_tests.step);
 
     // The **real streamable HTTP transport** against a real server. See
@@ -1512,8 +1448,7 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
-    const run_mcp_remote_tests = b.addRunArtifact(mcp_remote_tests);
-    run_mcp_remote_tests.skip_foreign_checks = true;
+    const run_mcp_remote_tests = runTestArtifact(b, mcp_remote_tests);
     test_step.dependOn(&run_mcp_remote_tests.step);
 
     // The **real tree-sitter command** against a real grammar, driven by the
@@ -1547,8 +1482,7 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
-    const run_ast_real_tests = b.addRunArtifact(ast_real_tests);
-    run_ast_real_tests.skip_foreign_checks = true;
+    const run_ast_real_tests = runTestArtifact(b, ast_real_tests);
     test_step.dependOn(&run_ast_real_tests.step);
 
     // One subagent, as a real second process with a log of its own. A
@@ -1593,8 +1527,7 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
-    const run_subagent_tests = b.addRunArtifact(subagent_tests);
-    run_subagent_tests.skip_foreign_checks = true;
+    const run_subagent_tests = runTestArtifact(b, subagent_tests);
     test_step.dependOn(&run_subagent_tests.step);
 
     // The one Loop.run test that needs a real HTTP round trip, so it needs
@@ -1615,8 +1548,7 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
-    const run_loop_tests = b.addRunArtifact(loop_tests);
-    run_loop_tests.skip_foreign_checks = true;
+    const run_loop_tests = runTestArtifact(b, loop_tests);
     test_step.dependOn(&run_loop_tests.step);
 
     // A tree of real agents, each one a process that is a child of the level
@@ -1667,8 +1599,7 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
-    const run_tree_tests = b.addRunArtifact(tree_tests);
-    run_tree_tests.skip_foreign_checks = true;
+    const run_tree_tests = runTestArtifact(b, tree_tests);
     test_step.dependOn(&run_tree_tests.step);
 
     const phantom = b.dependency("phantom", .{
@@ -1934,9 +1865,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quarry", .module = quarry.module("quarry") },
         },
     });
-    const daemon_tests = b.addTest(.{ .root_module = chock_daemon });
-    const run_daemon_tests = b.addRunArtifact(daemon_tests);
-    run_daemon_tests.skip_foreign_checks = true;
+    const run_daemon_tests = runTestArtifact(b, b.addTest(.{ .root_module = chock_daemon }));
     // A PostgreSQL integration test runs when native server tools are on PATH;
     // do not reuse a cached skip when the caller's tool environment changes.
     run_daemon_tests.has_side_effects = true;
@@ -2048,8 +1977,7 @@ pub fn build(b: *std.Build) void {
                 },
             }),
         });
-        const run_ast_agree_tests = b.addRunArtifact(ast_agree_tests);
-        run_ast_agree_tests.skip_foreign_checks = true;
+        const run_ast_agree_tests = runTestArtifact(b, ast_agree_tests);
         test_step.dependOn(&run_ast_agree_tests.step);
     }
 
@@ -2057,9 +1985,7 @@ pub fn build(b: *std.Build) void {
     // declaration this file's copy of the setup reaches, so an upgrade that moves
     // one fails a build instead of leaving two versions of the same loop.
     if (can_run_a_guest) {
-        const vmm_tests = b.addTest(.{ .root_module = vmm_module });
-        const run_vmm_tests = b.addRunArtifact(vmm_tests);
-        run_vmm_tests.skip_foreign_checks = true;
+        const run_vmm_tests = runTestArtifact(b, b.addTest(.{ .root_module = vmm_module }));
         test_step.dependOn(&run_vmm_tests.step);
         // The same drift guard, for the one Mirage declaration whose **body** the
         // VMM's syscall allow list depends on. `test/sandbox/vmm_allowlist.zig`
@@ -2085,8 +2011,7 @@ pub fn build(b: *std.Build) void {
         fs_export.root_module.addAnonymousImport("mirage-fs-export", .{
             .root_source_file = mirage.?.path("lib/mirage-fs/Export.zig"),
         });
-        const run_fs_export = b.addRunArtifact(fs_export);
-        run_fs_export.skip_foreign_checks = true;
+        const run_fs_export = runTestArtifact(b, fs_export);
         test_step.dependOn(&run_fs_export.step);
         test_net_step.dependOn(&run_fs_export.step);
 
@@ -2188,8 +2113,7 @@ pub fn build(b: *std.Build) void {
             .root_module = redteam_module,
             .use_llvm = evaluator_llvm,
         });
-        const run_redteam_tests = b.addRunArtifact(redteam_tests);
-        run_redteam_tests.skip_foreign_checks = true;
+        const run_redteam_tests = runTestArtifact(b, redteam_tests);
         test_step.dependOn(&run_redteam_tests.step);
     }
 
@@ -2220,9 +2144,7 @@ pub fn build(b: *std.Build) void {
         .root_module = chock_exe_test_module,
         .use_llvm = evaluator_llvm,
     });
-    const run_exe_tests = b.addRunArtifact(exe_tests);
-    // Same reasoning as run_net_tests above.
-    run_exe_tests.skip_foreign_checks = true;
+    const run_exe_tests = runTestArtifact(b, exe_tests);
     test_step.dependOn(&run_exe_tests.step);
     module_test_steps.add(b, "test-exe", "Run the src/ program tests only", &run_exe_tests.step);
 
@@ -2236,8 +2158,7 @@ pub fn build(b: *std.Build) void {
     // constant, since Zig 0.16's test runner cannot take it as an argument.
     const chock_path_options = b.addOptions();
     chock_path_options.addOptionPath("chock_path", exe.getEmittedBin());
-    // **Where `git` is, found here and not in the test.** One of those tests
-    // starts a real session, which builds a workspace, which spawns `git`. A
+    // Git interoperability fixtures need the reference executable. A
     // test binary has no environment of its own to search: `std.Io.Threaded`
     // resolves a bare `argv[0]` against the `environ` it was built with, which
     // is nothing in a test, and it then falls back to a compiled in
@@ -2264,16 +2185,16 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .imports = &.{
+                .{ .name = "chock-workspace", .module = chock_workspace },
                 .{ .name = "chock_path", .module = chock_path_options.createModule() },
                 .{ .name = "chock_main", .module = chock_exe_module },
                 .{ .name = "fake_provider", .module = cli_fake_provider },
             },
         }),
     });
-    const run_cli_tests = b.addRunArtifact(cli_tests);
+    const run_cli_tests = runTestArtifact(b, cli_tests);
     // These spawn the binary that was just built, so a build for another
     // machine has nothing it can run.
-    run_cli_tests.skip_foreign_checks = true;
     test_step.dependOn(&run_cli_tests.step);
     module_test_steps.add(
         b,
@@ -2304,14 +2225,7 @@ pub fn build(b: *std.Build) void {
     // reads as a reason to skip.
     const guest_gate_options = b.addOptions();
     guest_gate_options.addOptionPath("chock_path", exe.getEmittedBin());
-    guest_gate_options.addOption(
-        []const u8,
-        "git_path",
-        b.findProgram(.{ .names = &.{"git"} }) orelse "",
-    );
-    // The program the one tool call runs. Named here for the reason `git_path`
-    // is: a test binary resolves a bare `argv[0]` against an `environ` it has
-    // not got, and a Nix machine has no `wc` where the fallback looks.
+    // A test binary cannot look up the host tool's directory on its own PATH.
     guest_gate_options.addOption(
         []const u8,
         "wc_path",
@@ -2335,15 +2249,15 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .imports = &.{
+                .{ .name = "chock-workspace", .module = chock_workspace },
                 .{ .name = "chock-proto", .module = chock_proto },
                 .{ .name = "guest_gate", .module = guest_gate_options.createModule() },
             },
         }),
     });
-    const run_guest_gate_tests = b.addRunArtifact(guest_gate_tests);
+    const run_guest_gate_tests = runTestArtifact(b, guest_gate_tests);
     // It spawns the binary that was just built, so a build for another machine
     // has nothing it can run.
-    run_guest_gate_tests.skip_foreign_checks = true;
     test_step.dependOn(&run_guest_gate_tests.step);
     module_test_steps.add(
         b,
@@ -2404,10 +2318,9 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
-    const run_docs_tests = b.addRunArtifact(docs_tests);
+    const run_docs_tests = runTestArtifact(b, docs_tests);
     // They read this machine's own checkout, so a build for another machine
     // has nothing to read.
-    run_docs_tests.skip_foreign_checks = true;
     // **Run every time, because the pages are not inputs the build can see.**
     // They are read when this runs and not when it is built, so a doc edit
     // leaves this binary alone: without this, the build has nothing to
@@ -2447,10 +2360,9 @@ pub fn build(b: *std.Build) void {
                 },
             }),
         });
-        const run_broker_askpass_tests = b.addRunArtifact(broker_askpass_tests);
+        const run_broker_askpass_tests = runTestArtifact(b, broker_askpass_tests);
         // These spawn the binary that was just built, so a build for another
         // machine has nothing it can run.
-        run_broker_askpass_tests.skip_foreign_checks = true;
         test_step.dependOn(&run_broker_askpass_tests.step);
 
         // test/broker/git_push.zig drives a real `git push` against a server of
@@ -2474,8 +2386,7 @@ pub fn build(b: *std.Build) void {
                 },
             }),
         });
-        const run_broker_push_tests = b.addRunArtifact(broker_push_tests);
-        run_broker_push_tests.skip_foreign_checks = true;
+        const run_broker_push_tests = runTestArtifact(b, broker_push_tests);
         test_step.dependOn(&run_broker_push_tests.step);
         module_test_steps.add(
             b,
@@ -2517,10 +2428,9 @@ pub fn build(b: *std.Build) void {
                 },
             }),
         });
-        const run_nix_ephemeral_tests = b.addRunArtifact(nix_ephemeral_tests);
+        const run_nix_ephemeral_tests = runTestArtifact(b, nix_ephemeral_tests);
         // These spawn this machine's own nix and the binary that was just
         // built, so a build for another machine has nothing it can run.
-        run_nix_ephemeral_tests.skip_foreign_checks = true;
         test_step.dependOn(&run_nix_ephemeral_tests.step);
         test_nix_step.dependOn(&run_nix_ephemeral_tests.step);
     }
@@ -2541,9 +2451,7 @@ pub fn build(b: *std.Build) void {
     // `@import("root")` is this test binary itself, and this binary's root
     // declares no plugin, so the export block emits nothing here. The plugin
     // it does emit for is `test/plugin/guest.zig` below.
-    const plugin_sdk_tests = b.addTest(.{ .root_module = chock_plugin_sdk });
-    const run_plugin_sdk_tests = b.addRunArtifact(plugin_sdk_tests);
-    run_plugin_sdk_tests.skip_foreign_checks = true;
+    const run_plugin_sdk_tests = runTestArtifact(b, b.addTest(.{ .root_module = chock_plugin_sdk }));
     test_step.dependOn(&run_plugin_sdk_tests.step);
 
     // The plugin the project ships, as a module an author would get. Two test
@@ -2572,8 +2480,7 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
-    const run_plugin_guest_tests = b.addRunArtifact(plugin_guest_tests);
-    run_plugin_guest_tests.skip_foreign_checks = true;
+    const run_plugin_guest_tests = runTestArtifact(b, plugin_guest_tests);
     test_step.dependOn(&run_plugin_guest_tests.step);
 
     // The same plugin for the target it will really run on. **Not gated on
@@ -2670,8 +2577,7 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
-    const run_plugin_wasm_tests = b.addRunArtifact(plugin_wasm_tests);
-    run_plugin_wasm_tests.skip_foreign_checks = true;
+    const run_plugin_wasm_tests = runTestArtifact(b, plugin_wasm_tests);
     test_step.dependOn(&run_plugin_wasm_tests.step);
 
     // The acceptance test, and the only one in this project that runs guest
@@ -2743,8 +2649,7 @@ pub fn build(b: *std.Build) void {
     // does not itself order the steps.
     plugin_engine_tests.step.dependOn(&plugin_engine_host.step);
     plugin_engine_tests.step.dependOn(&hello_wasm.step);
-    const run_plugin_engine_tests = b.addRunArtifact(plugin_engine_tests);
-    run_plugin_engine_tests.skip_foreign_checks = true;
+    const run_plugin_engine_tests = runTestArtifact(b, plugin_engine_tests);
     test_step.dependOn(&run_plugin_engine_tests.step);
     module_test_steps.add(
         b,
@@ -2787,7 +2692,14 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
-    const run_one_binary_tests = b.addRunArtifact(one_binary_tests);
-    run_one_binary_tests.skip_foreign_checks = true;
+    const run_one_binary_tests = runTestArtifact(b, one_binary_tests);
     test_step.dependOn(&run_one_binary_tests.step);
+}
+
+// Compile tests for foreign targets and skip executing binaries the host
+// cannot run. Callers can still configure the returned runner.
+fn runTestArtifact(b: *std.Build, artifact: *std.Build.Step.Compile) *std.Build.Step.Run {
+    const run = b.addRunArtifact(artifact);
+    run.skip_foreign_checks = true;
+    return run;
 }

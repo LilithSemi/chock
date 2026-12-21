@@ -163,13 +163,12 @@ pub fn readCommandDir(
 }
 
 const known_actions = [_][]const u8{
-    "device.*",            "exec.devshell.*",  "exec.nix.store.*", "exec.path.*",
-    "exec.unparsed",       "exec.workspace.*", "file.write",       "git.branch.delete",
-    "git.commit",          "git.push",         "lsp.*",            "mcp.*",
-    "model.select",        "net.connect.*",    "net.fetch",        "net.fetch.*",
-    "nix.build",           "nix.build.*",      "nix.net.*",        "nix.net.build.opaque",
-    "plugin.*",            "policy.widen",     "sandbox.jit",      "workspace.apply",
-    "workspace.integrate",
+    "device.*",      "exec.devshell.*",  "exec.nix.store.*", "exec.path.*",
+    "exec.unparsed", "exec.workspace.*", "file.write",       "git.branch.delete",
+    "git.commit",    "git.push",         "lsp.*",            "mcp.*",
+    "model.select",  "net.connect.*",    "net.fetch",        "net.fetch.*",
+    "nix.build",     "nix.build.*",      "nix.net.*",        "plugin.*",
+    "policy.widen",  "sandbox.jit",      "workspace.apply",  "workspace.integrate",
 };
 
 pub fn isKnownAction(action: []const u8) bool {

@@ -122,38 +122,7 @@ pub const Protocol = struct {
         channel: *helper.Channel,
         deadline: std.Io.Clock.Timestamp,
     ) plugin.Error!std.json.Value {
-        while (true) {
-            if (try self.takeLine(arena)) |line| {
-                if (line.len == 0) continue;
-                const parsed = std.json.parseFromSliceLeaky(
-                    std.json.Value,
-                    arena,
-                    line,
-                    .{},
-                ) catch continue;
-                return parsed;
-            }
-
-            var scratch: [read_chunk_bytes]u8 = undefined;
-            const count = channel.read(io, &scratch, deadline) catch |err| return switch (err) {
-                error.Late => error.Late,
-                error.HelperGone => error.Gone,
-            };
-            if (self.inbox.items.len + count > max_inbox_bytes) {
-                channel.poisoned = true;
-                return error.Gone;
-            }
-            try self.inbox.appendSlice(self.gpa, scratch[0..count]);
-        }
-    }
-
-    fn takeLine(self: *Protocol, arena: std.mem.Allocator) plugin.Error!?[]const u8 {
-        const end = std.mem.indexOfScalar(u8, self.inbox.items, '\n') orelse return null;
-        var body = self.inbox.items[0..end];
-        if (body.len != 0 and body[body.len - 1] == '\r') body = body[0 .. body.len - 1];
-        const line = try arena.dupe(u8, body);
-        self.inbox.replaceRange(self.gpa, 0, end + 1, &.{}) catch unreachable;
-        return line;
+        return helper.receiveJsonLine(self.gpa, arena, io, channel, deadline, &self.inbox, max_inbox_bytes);
     }
 };
 

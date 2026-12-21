@@ -1197,6 +1197,9 @@ pub fn parseFailure(
     ));
 }
 
+const git_cli_refusal = "run_command does not run Git executables. Use git_commit to record work " ++
+    "or request_action for a brokered Git operation.";
+
 fn runCommand(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -1212,6 +1215,11 @@ fn runCommand(
 
     if (parsed.value.argv.len == 0) {
         return toolErrorResult(allocator, call, try allocator.dupe(u8, "run_command's argv must not be empty"));
+    }
+
+    const program = std.fs.path.basename(parsed.value.argv[0]);
+    if (std.mem.eql(u8, program, "git") or std.mem.startsWith(u8, program, "git-")) {
+        return toolErrorResult(allocator, call, try allocator.dupe(u8, git_cli_refusal));
     }
 
     const in_background = parsed.value.background orelse false;
@@ -1741,6 +1749,35 @@ fn withScratchpadNotice(
     return updated;
 }
 
+test "run_command refuses Git executables before spawning" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    const config: chock_net.Call = .{ .config = .{
+        .root = "/",
+        .cwd = "/",
+        .env = &.{},
+        .mounts = &.{},
+        .rules = &.{},
+    } };
+    for ([_][]const u8{
+        "{\"argv\":[\"git\",\"status\"]}",
+        "{\"argv\":[\"/usr/bin/git\",\"push\"]}",
+        "{\"argv\":[\"git-upload-pack\",\"/repo\"]}",
+    }) |arguments| {
+        const result = try runCommand(gpa, io, &env, config, .{
+            .call_id = "git",
+            .tool = "run_command",
+            .arguments = arguments,
+        }, .{});
+        defer gpa.free(result.call_id);
+        defer gpa.free(result.output);
+        try std.testing.expect(result.is_error);
+        try std.testing.expectEqualStrings(git_cli_refusal, result.output);
+    }
+}
+
 pub const read_header_format = "[chock: {d} bytes, file_hash {s}]\n";
 
 pub const read_header_hash_marker = ", file_hash ";
@@ -1969,8 +2006,8 @@ const no_shell_message =
     "there is no shell in the sandbox, so this program cannot run here. A call binds only the " ++
     "one program it names, and a shell exists to start other programs, so a shell finds nothing " ++
     "to start. run_command takes an argv array: name the program itself. Send " ++
-    "{\"argv\":[\"git\",\"status\",\"--short\"]} rather than " ++
-    "{\"argv\":[\"bash\",\"-c\",\"git status --short\"]}. There is no pipe, no redirect and no " ++
+    "{\"argv\":[\"ls\",\"-l\"]} rather than " ++
+    "{\"argv\":[\"bash\",\"-c\",\"ls -l\"]}. There is no pipe, no redirect and no " ++
     "expansion either, so run one program per call and read its output. To search the project, " ++
     "use the glob and grep tools.";
 test "a tool that does not exist is a tool error and not a crash" {

@@ -365,8 +365,6 @@ test "a program that reads none of its input is a fault, not a success" {
     defer allocator.free(fed);
     @memset(fed, 'x');
 
-    // Fail closed. The one caller feeds a database dump, and nix-store reads
-    // every byte of one, so a reader that takes none of it did not get a dump.
     try std.testing.expectError(error.Unexpected, run(allocator, std.testing.io, .{
         .argv = &.{program},
         .stdin = fed,

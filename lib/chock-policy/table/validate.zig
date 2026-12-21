@@ -71,25 +71,6 @@ pub fn parseGivenRule(text: []const u8) GivenRuleError!Rule {
     return error.DecisionUnknown;
 }
 
-pub fn findPolicyNode(zoir: std.zig.Zoir, diag: ?*?Diagnostic) ParseError!?std.zig.Zoir.Node.Index {
-    const root: std.zig.Zoir.Node.Index = .root;
-    switch (root.get(&zoir)) {
-        .struct_literal => |fields| {
-            for (fields.names, 0..) |name, index| {
-                if (std.mem.eql(u8, name.get(&zoir), "policy")) {
-                    return fields.vals.at(@intCast(index));
-                }
-            }
-            return null;
-        },
-        .empty_literal => return null,
-        else => {
-            _ = note(diag, .not_a_struct_literal);
-            return error.InvalidPolicy;
-        },
-    }
-}
-
 pub fn validate(gpa: std.mem.Allocator, policy: Policy, diag: ?*?Diagnostic) ParseError!void {
     if (policy.rules.len > max_rules) {
         _ = note(diag, .{ .too_many_rules = policy.rules.len });

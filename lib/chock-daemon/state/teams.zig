@@ -49,47 +49,34 @@ pub fn createTeam(
 
     var created_buffer: [24]u8 = undefined;
     const created_text = std.fmt.bufPrint(&created_buffer, "{d}", .{created_ms}) catch unreachable;
-    const team_types = [_]quarry.TypeId{ self.text_type, self.text_type, self.text_type, self.int_type };
-    const team_statement = try connection.prepare(
-        "INSERT INTO teams (id, name, created_by_identity_id, created_ms) " ++
-            "SELECT $1, $2, $3, $4 WHERE EXISTS (SELECT 1 FROM identities WHERE id = $3)",
-        &team_types,
-        null,
-    );
     const team_params = [_]quarry.Param{
         textParam(self.text_type, &id),
         textParam(self.text_type, name),
         textParam(self.text_type, owner_identity_id),
         .{ .type_id = self.int_type, .format = .text, .bytes = created_text },
     };
-    var team_cursor = try connection.execute(team_statement, &team_params, null);
+    var team_cursor = try sql.execute(
+        connection,
+        "INSERT INTO teams (id, name, created_by_identity_id, created_ms) " ++
+            "SELECT $1, $2, $3, $4 WHERE EXISTS (SELECT 1 FROM identities WHERE id = $3)",
+        &team_params,
+    );
     try team_cursor.finish();
     if ((team_cursor.rowsAffected() orelse return error.UnexpectedResult) != 1)
         return error.InvalidTeam;
 
-    const member_types = [_]quarry.TypeId{ self.text_type, self.text_type, self.int_type };
-    const member_statement = try connection.prepare(
-        "INSERT INTO team_members (team_id, identity_id, role, added_ms) VALUES ($1, $2, 'owner', $3)",
-        &member_types,
-        null,
-    );
     const member_params = [_]quarry.Param{
         textParam(self.text_type, &id),
         textParam(self.text_type, owner_identity_id),
         .{ .type_id = self.int_type, .format = .text, .bytes = created_text },
     };
-    var member_cursor = try connection.execute(member_statement, &member_params, null);
+    var member_cursor = try sql.execute(
+        connection,
+        "INSERT INTO team_members (team_id, identity_id, role, added_ms) VALUES ($1, $2, 'owner', $3)",
+        &member_params,
+    );
     try member_cursor.finish();
 
-    const acl_types = [_]quarry.TypeId{
-        self.text_type, self.text_type, self.text_type, self.text_type, self.int_type,
-    };
-    const acl_statement = try connection.prepare(
-        "INSERT INTO acl_rules (id, resource_kind, resource_id, principal_kind, principal_id, capability, effect, created_by_identity_id, created_ms) " ++
-            "VALUES ($1, 'team', $2, 'identity', $3, 'team_manage', 'allow', $4, $5)",
-        &acl_types,
-        null,
-    );
     const acl_params = [_]quarry.Param{
         textParam(self.text_type, &acl_id),
         textParam(self.text_type, &id),
@@ -97,7 +84,12 @@ pub fn createTeam(
         textParam(self.text_type, owner_identity_id),
         .{ .type_id = self.int_type, .format = .text, .bytes = created_text },
     };
-    var acl_cursor = try connection.execute(acl_statement, &acl_params, null);
+    var acl_cursor = try sql.execute(
+        connection,
+        "INSERT INTO acl_rules (id, resource_kind, resource_id, principal_kind, principal_id, capability, effect, created_by_identity_id, created_ms) " ++
+            "VALUES ($1, 'team', $2, 'identity', $3, 'team_manage', 'allow', $4, $5)",
+        &acl_params,
+    );
     try acl_cursor.finish();
     try connection.commit();
     return id;

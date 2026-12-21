@@ -1464,20 +1464,15 @@ pub fn routerExchange(fd: i32, request: *const chock_net.net_router.Request) ?Ro
     if (linux.errno(sent) != .SUCCESS) return null;
 
     var reply: chock_net.net_router.Reply = undefined;
-    var iov = [1]std.posix.iovec{.{ .base = @ptrCast(&reply), .len = @sizeOf(chock_net.net_router.Reply) }};
-    var control: [64]u8 align(@alignOf(linux.cmsghdr)) = undefined;
-    var message = linux.msghdr{
-        .name = null,
-        .namelen = 0,
-        .iov = &iov,
-        .iovlen = 1,
-        .control = &control,
-        .controllen = control.len,
-        .flags = 0,
+    const received = switch (chock_net.unix_packet.receive(fd, std.mem.asBytes(&reply), true)) {
+        .packet => |packet| packet,
+        else => return null,
     };
-    const rc = linux.recvmsg(fd, &message, linux.MSG.CMSG_CLOEXEC);
-    if (linux.errno(rc) != .SUCCESS or rc != @sizeOf(chock_net.net_router.Reply)) return null;
-    return .{ .reply = reply, .handle = chock_net.net_broker.firstReceivedFd(&message, &control) };
+    if (received.len != @sizeOf(chock_net.net_router.Reply)) {
+        if (received.handle) |handle| _ = linux.close(handle);
+        return null;
+    }
+    return .{ .reply = reply, .handle = received.handle };
 }
 
 pub fn openDescriptorCount() usize {

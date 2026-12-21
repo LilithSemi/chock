@@ -28,21 +28,16 @@ test "a routed tool call gives the program a resolver it can read" {
     const allocator = std.testing.allocator;
     if (!palisade.Sandbox.expresses.moved_paths) return error.SkipZigTest;
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     var root_tmp = std.testing.tmpDir(.{});
     defer root_tmp.cleanup();
 
     var outcome = try runToolCallWith(
         allocator,
-        &workspace,
+        workspace,
         root_tmp,
         "run_command",
         "{\"argv\":[\"cat\",\"/etc/resolv.conf\"]}",
@@ -57,14 +52,9 @@ test "a routed tool call gives the program a resolver it can read" {
 
 test "a tool call reaches the toolchain the session named and nothing beside it" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     var host_tmp = std.testing.tmpDir(.{});
     defer host_tmp.cleanup();
@@ -93,7 +83,7 @@ test "a tool call reaches the toolchain the session named and nothing beside it"
     const named_call = try std.fmt.allocPrint(allocator, "{{\"argv\":[\"cat\",\"{s}\"]}}", .{named_file});
     defer allocator.free(named_call);
 
-    var named_outcome = try runToolCallWith(allocator, &workspace, root_tmp, "run_command", named_call, .{
+    var named_outcome = try runToolCallWith(allocator, workspace, root_tmp, "run_command", named_call, .{
         .store_paths = &store_paths,
     });
     defer named_outcome.deinit(allocator);
@@ -108,7 +98,7 @@ test "a tool call reaches the toolchain the session named and nothing beside it"
     const unnamed_call = try std.fmt.allocPrint(allocator, "{{\"argv\":[\"cat\",\"{s}\"]}}", .{unnamed_file});
     defer allocator.free(unnamed_call);
 
-    var unnamed_outcome = try runToolCallWith(allocator, &workspace, root_tmp_second, "run_command", unnamed_call, .{
+    var unnamed_outcome = try runToolCallWith(allocator, workspace, root_tmp_second, "run_command", unnamed_call, .{
         .store_paths = &store_paths,
     });
     defer unnamed_outcome.deinit(allocator);
@@ -124,14 +114,9 @@ test "a tool call reaches the toolchain the session named and nothing beside it"
 test "a toolchain path that is one file is bound like any other" {
     // `landlock_add_rule` answers EINVAL for a directory right over a regular file, which a dev shell closure always holds.
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     var host_tmp = std.testing.tmpDir(.{});
     defer host_tmp.cleanup();
@@ -150,7 +135,7 @@ test "a toolchain path that is one file is bound like any other" {
     const arguments = try std.fmt.allocPrint(allocator, "{{\"argv\":[\"cat\",\"{s}\"]}}", .{hook});
     defer allocator.free(arguments);
 
-    var outcome = try runToolCallWith(allocator, &workspace, root_tmp, "run_command", arguments, .{
+    var outcome = try runToolCallWith(allocator, workspace, root_tmp, "run_command", arguments, .{
         .store_paths = &store_paths,
     });
     defer outcome.deinit(allocator);
@@ -162,14 +147,9 @@ test "a toolchain path that is one file is bound like any other" {
 
 test "regression: a tool call that fails in setup leaves the session root fit for the next call" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     const ov = workspace.kind.overlay;
     const hello_path = try std.fs.path.join(allocator, &.{ ov.project, "hello.txt" });
@@ -191,7 +171,7 @@ test "regression: a tool call that fails in setup leaves the session root fit fo
     {
         var first = try runToolCallWith(
             allocator,
-            &workspace,
+            workspace,
             root_tmp,
             "run_command",
             "{\"argv\":[\"cat\",\"hello.txt\"]}",
@@ -209,7 +189,7 @@ test "regression: a tool call that fails in setup leaves the session root fit fo
 
     try std.testing.expectEqual(@as(?usize, 0), rootEntryCount(root_path));
 
-    var second = try runToolCall(allocator, &workspace, root_tmp, "run_command", "{\"argv\":[\"cat\",\"hello.txt\"]}");
+    var second = try runToolCall(allocator, workspace, root_tmp, "run_command", "{\"argv\":[\"cat\",\"hello.txt\"]}");
     defer second.deinit(allocator);
 
     try std.testing.expectEqual(@as(?u8, null), second.fault);
@@ -220,14 +200,9 @@ test "regression: a tool call that fails in setup leaves the session root fit fo
 
 test "a toolchain path that is not there is left out, and the call still runs" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     const ov = workspace.kind.overlay;
     const hello_path = try std.fs.path.join(allocator, &.{ ov.project, "hello.txt" });
@@ -242,7 +217,7 @@ test "a toolchain path that is not there is left out, and the call still runs" {
 
     var ran = try runToolCallWith(
         allocator,
-        &workspace,
+        workspace,
         root_tmp,
         "run_command",
         "{\"argv\":[\"cat\",\"hello.txt\"]}",
@@ -258,14 +233,9 @@ test "a toolchain path that is not there is left out, and the call still runs" {
 test "an ordinary tool failure leaves the session root fit for the next call too" {
     // `namespace.makePath` treats an existing mount target as already made, so the next call builds on it.
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     const ov = workspace.kind.overlay;
     const hello_path = try std.fs.path.join(allocator, &.{ ov.project, "hello.txt" });
@@ -280,7 +250,7 @@ test "an ordinary tool failure leaves the session root fit for the next call too
     {
         var exited_one = try runToolCall(
             allocator,
-            &workspace,
+            workspace,
             root_tmp,
             "run_command",
             "{\"argv\":[\"cat\",\"does-not-exist.txt\"]}",
@@ -298,7 +268,7 @@ test "an ordinary tool failure leaves the session root fit for the next call too
     {
         var stopped = try runToolCallWith(
             allocator,
-            &workspace,
+            workspace,
             root_tmp,
             "run_command",
             "{\"argv\":[\"sleep\",\"5\"]}",
@@ -310,7 +280,7 @@ test "an ordinary tool failure leaves the session root fit for the next call too
         try std.testing.expect(std.mem.indexOf(u8, stopped.output, "was stopped") != null);
     }
 
-    var third = try runToolCall(allocator, &workspace, root_tmp, "run_command", "{\"argv\":[\"cat\",\"hello.txt\"]}");
+    var third = try runToolCall(allocator, workspace, root_tmp, "run_command", "{\"argv\":[\"cat\",\"hello.txt\"]}");
     defer third.deinit(allocator);
 
     try std.testing.expectEqual(@as(?u8, null), third.fault);
@@ -403,18 +373,13 @@ test "the procfs a tool call sees is the sandbox's own, and holds no host proces
     // mounted it, which is why the mount is made by the process inside the
     // sandbox's own pid namespace.
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     var root_tmp = std.testing.tmpDir(.{});
     defer root_tmp.cleanup();
-    var listed = try runToolCall(allocator, &workspace, root_tmp, "run_command", "{\"argv\":[\"ls\",\"/proc\"]}");
+    var listed = try runToolCall(allocator, workspace, root_tmp, "run_command", "{\"argv\":[\"ls\",\"/proc\"]}");
     defer listed.deinit(allocator);
 
     try std.testing.expectEqual(@as(?u8, null), listed.fault);
@@ -431,20 +396,15 @@ test "the procfs a tool call sees is the sandbox's own, and holds no host proces
 
 test "a program that is nowhere at all is refused without a path to try" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     var root_tmp = std.testing.tmpDir(.{});
     defer root_tmp.cleanup();
     var outcome = try runToolCall(
         allocator,
-        &workspace,
+        workspace,
         root_tmp,
         "run_command",
         "{\"argv\":[\"chock-no-such-program-anywhere\"]}",
@@ -628,14 +588,9 @@ test "a secret bound as a file is in the sandbox, and the variable names its pat
     const allocator = std.testing.allocator;
     if (!palisade.Sandbox.expresses.moved_paths) return error.SkipZigTest;
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     const variable = "GOOGLE_APPLICATION_CREDENTIALS";
     const value = "not-a-real-key-0123456789";
@@ -654,7 +609,7 @@ test "a secret bound as a file is in the sandbox, and the variable names its pat
         const arguments = try std.fmt.allocPrint(allocator, "{{\"argv\":[\"cat\",\"{s}\"]}}", .{inside});
         defer allocator.free(arguments);
 
-        var outcome = try runToolCallWith(allocator, &workspace, root_tmp, "run_command", arguments, .{
+        var outcome = try runToolCallWith(allocator, workspace, root_tmp, "run_command", arguments, .{
             .secret = .{ .bind = "file", .variable = variable, .value = value },
         });
         defer outcome.deinit(allocator);
@@ -677,7 +632,7 @@ test "a secret bound as a file is in the sandbox, and the variable names its pat
         );
         defer allocator.free(printing);
 
-        var outcome = try runToolCallWith(allocator, &workspace, root_tmp, "run_command", printing, .{
+        var outcome = try runToolCallWith(allocator, workspace, root_tmp, "run_command", printing, .{
             .secret = .{ .bind = "file", .variable = variable, .value = value },
         });
         defer outcome.deinit(allocator);
@@ -695,14 +650,9 @@ test "a secret bound as env reaches the program under the name it was given" {
     const allocator = std.testing.allocator;
     if (!palisade.Sandbox.expresses.moved_paths) return error.SkipZigTest;
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     var root_tmp = std.testing.tmpDir(.{});
     defer root_tmp.cleanup();
@@ -710,7 +660,7 @@ test "a secret bound as env reaches the program under the name it was given" {
     // `printenv` and not `env`, which is on the launcher denylist.
     var outcome = try runToolCallWith(
         allocator,
-        &workspace,
+        workspace,
         root_tmp,
         "run_command",
         "{\"argv\":[\"printenv\",\"GITHUB_TOKEN\"]}",
@@ -731,14 +681,9 @@ test "the secret file belongs to one call, and the next call cannot read it" {
     const allocator = std.testing.allocator;
     if (!palisade.Sandbox.expresses.moved_paths) return error.SkipZigTest;
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project = try PlainProject.init(allocator, tmp);
-    defer project.deinit();
-    defer allowScratchCleanup(allocator, project.scratch_path);
-
-    var workspace = try Workspace.open(allocator, std.testing.io, &project.env, project.root_path, project.scratch_path, "sess1", null);
-    defer workspace.close(allocator, std.testing.io, &project.env, null) catch unreachable;
+    var fixture = try harness.WorkspaceFixture(PlainProject).init(allocator);
+    defer fixture.deinit();
+    const workspace = &fixture.workspace;
 
     const variable = "A_SECRET_FILE";
     const value = "not-a-real-one-0123456789";
@@ -756,7 +701,7 @@ test "the secret file belongs to one call, and the next call cannot read it" {
         var root_tmp = std.testing.tmpDir(.{});
         defer root_tmp.cleanup();
 
-        var granted = try runToolCallWith(allocator, &workspace, root_tmp, "run_command", arguments, .{
+        var granted = try runToolCallWith(allocator, workspace, root_tmp, "run_command", arguments, .{
             .secret = .{ .bind = "file", .variable = variable, .value = value },
         });
         defer granted.deinit(allocator);
@@ -770,7 +715,7 @@ test "the secret file belongs to one call, and the next call cannot read it" {
         defer root_tmp.cleanup();
 
         // The same path, the same command, and no grant: nothing is mounted there any more.
-        var ungranted = try runToolCallWith(allocator, &workspace, root_tmp, "run_command", arguments, .{});
+        var ungranted = try runToolCallWith(allocator, workspace, root_tmp, "run_command", arguments, .{});
         defer ungranted.deinit(allocator);
 
         try std.testing.expectEqual(@as(?u8, null), ungranted.fault);

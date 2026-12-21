@@ -659,15 +659,6 @@ pub const Request = union(Verb) {
     pub fn parse(line: []const u8) ParseError!Request {
         const asked = verbOf(line) orelse return error.NoVerb;
         return switch (asked.verb) {
-            .start => .{ .start = .{
-                .project = try field(asked.rest, 0, 2),
-                .message = try field(asked.rest, 1, 2),
-            } },
-            .adopt => .{ .adopt = .{
-                .project = try field(asked.rest, 0, 2),
-                .session = try field(asked.rest, 1, 2),
-            } },
-            .create => .{ .create = .{ .project = try field(asked.rest, 0, 1) } },
             .fork => fork: {
                 const at = try field(asked.rest, 2, 3);
                 break :fork .{ .fork = .{
@@ -676,28 +667,6 @@ pub const Request = union(Verb) {
                     .at = if (std.mem.eql(u8, at, "latest")) null else std.fmt.parseInt(u64, at, 10) catch return error.BadArguments,
                 } };
             },
-            .review => .{ .review = .{
-                .project = try field(asked.rest, 0, 2),
-                .session = try field(asked.rest, 1, 2),
-            } },
-            .select => .{ .select = .{
-                .project = try field(asked.rest, 0, 3),
-                .session = try field(asked.rest, 1, 3),
-                .payload = try field(asked.rest, 2, 3),
-            } },
-            .undo_selection => .{ .undo_selection = .{
-                .project = try field(asked.rest, 0, 2),
-                .session = try field(asked.rest, 1, 2),
-            } },
-            .cancel => .{ .cancel = .{
-                .project = try field(asked.rest, 0, 2),
-                .session = try field(asked.rest, 1, 2),
-            } },
-            .prompt => .{ .prompt = .{
-                .project = try field(asked.rest, 0, 3),
-                .session = try field(asked.rest, 1, 3),
-                .message = try field(asked.rest, 2, 3),
-            } },
             .read => read: {
                 const space = std.mem.indexOfScalar(u8, asked.rest, ' ') orelse
                     return error.BadArguments;
@@ -710,101 +679,6 @@ pub const Request = union(Verb) {
                     ) catch return error.BadArguments,
                 } };
             },
-            .list => .{ .list = .{ .project = try field(asked.rest, 0, 1) } },
-            .projects => .{ .projects = {} },
-            .watch => .{ .watch = .{
-                .project = try field(asked.rest, 0, 3),
-                .session = try field(asked.rest, 1, 3),
-                .after = std.fmt.parseInt(u64, try field(asked.rest, 2, 3), 10) catch
-                    return error.BadArguments,
-            } },
-            .answer => .{
-                .answer = .{
-                    .project = try field(asked.rest, 0, 4),
-                    .session = try field(asked.rest, 1, 4),
-                    .request_id = std.fmt.parseInt(u64, try field(asked.rest, 2, 4), 10) catch
-                        return error.BadArguments,
-                    .decision = Answer.parse(try field(asked.rest, 3, 4)) orelse
-                        return error.BadArguments,
-                },
-            },
-            .auth_status => .{ .auth_status = {} },
-            .auth_local_setup => .{ .auth_local_setup = .{ .credentials = try field(asked.rest, 0, 1) } },
-            .auth_local_login => .{ .auth_local_login = .{ .credentials = try field(asked.rest, 0, 1) } },
-            .auth_oidc_setup => .{ .auth_oidc_setup = .{ .configuration = try field(asked.rest, 0, 1) } },
-            .auth_oidc_begin => .{ .auth_oidc_begin = .{ .input = try field(asked.rest, 0, 1) } },
-            .auth_oidc_exchange => .{ .auth_oidc_exchange = .{ .exchange = try field(asked.rest, 0, 1) } },
-            .auth_session => .{ .auth_session = .{ .token = try field(asked.rest, 0, 1) } },
-            .auth_logout => .{ .auth_logout = .{ .token = try field(asked.rest, 0, 1) } },
-            .auth_authorize => .{ .auth_authorize = .{
-                .token = try field(asked.rest, 0, 4),
-                .resource_kind = try field(asked.rest, 1, 4),
-                .resource_id = try field(asked.rest, 2, 4),
-                .capability = try field(asked.rest, 3, 4),
-            } },
-            .auth_project_create => .{ .auth_project_create = .{
-                .token = try field(asked.rest, 0, 2),
-                .project_json = try field(asked.rest, 1, 2),
-            } },
-            .auth_project_list => .{ .auth_project_list = .{ .token = try field(asked.rest, 0, 1) } },
-            .auth_session_create => .{ .auth_session_create = .{
-                .token = try field(asked.rest, 0, 3),
-                .project = try field(asked.rest, 1, 3),
-                .placement = try field(asked.rest, 2, 3),
-            } },
-            .auth_session_register => .{ .auth_session_register = .{
-                .token = try field(asked.rest, 0, 3),
-                .session = try field(asked.rest, 1, 3),
-                .project = try field(asked.rest, 2, 3),
-            } },
-            .auth_session_register_placed => .{ .auth_session_register_placed = .{
-                .token = try field(asked.rest, 0, 4),
-                .session = try field(asked.rest, 1, 4),
-                .project = try field(asked.rest, 2, 4),
-                .placement = try field(asked.rest, 3, 4),
-            } },
-            .auth_session_member => .{ .auth_session_member = .{
-                .token = try field(asked.rest, 0, 4),
-                .session = try field(asked.rest, 1, 4),
-                .identity = try field(asked.rest, 2, 4),
-                .role = try field(asked.rest, 3, 4),
-            } },
-            .auth_session_people => .{ .auth_session_people = .{
-                .token = try field(asked.rest, 0, 2),
-                .session = try field(asked.rest, 1, 2),
-            } },
-            .auth_session_presence => .{ .auth_session_presence = .{
-                .token = try field(asked.rest, 0, 3),
-                .action = try field(asked.rest, 1, 3),
-                .session = try field(asked.rest, 2, 3),
-            } },
-            .auth_session_host => .{ .auth_session_host = .{
-                .token = try field(asked.rest, 0, 6),
-                .action = try field(asked.rest, 1, 6),
-                .session = try field(asked.rest, 2, 6),
-                .placement = try field(asked.rest, 3, 6),
-                .host_id = try field(asked.rest, 4, 6),
-                .generation = std.fmt.parseInt(u64, try field(asked.rest, 5, 6), 10) catch return error.BadArguments,
-            } },
-            .auth_worker_event => .{ .auth_worker_event = .{
-                .token = try field(asked.rest, 0, 6),
-                .session = try field(asked.rest, 1, 6),
-                .host_id = try field(asked.rest, 2, 6),
-                .generation = std.fmt.parseInt(u64, try field(asked.rest, 3, 6), 10) catch return error.BadArguments,
-                .event_id = std.fmt.parseInt(u64, try field(asked.rest, 4, 6), 10) catch return error.BadArguments,
-                .event_json = try field(asked.rest, 5, 6),
-            } },
-            .auth_worker_read => .{ .auth_worker_read = .{
-                .token = try field(asked.rest, 0, 5),
-                .session = try field(asked.rest, 1, 5),
-                .host_id = try field(asked.rest, 2, 5),
-                .generation = std.fmt.parseInt(u64, try field(asked.rest, 3, 5), 10) catch return error.BadArguments,
-                .after = std.fmt.parseInt(u64, try field(asked.rest, 4, 5), 10) catch return error.BadArguments,
-            } },
-            .auth_worker_token => .{ .auth_worker_token = .{
-                .token = try field(asked.rest, 0, 2),
-                .session = try field(asked.rest, 1, 2),
-            } },
             .auth_people => blk: {
                 if (std.mem.indexOfScalar(u8, asked.rest, '\t') == null) break :blk .{ .auth_people = .{ .token = asked.rest } };
                 break :blk .{ .auth_people = .{
@@ -813,53 +687,7 @@ pub const Request = union(Verb) {
                     .identity = try field(asked.rest, 2, 3),
                 } };
             },
-            .auth_team => .{ .auth_team = .{
-                .token = try field(asked.rest, 0, 6),
-                .action = try field(asked.rest, 1, 6),
-                .team = try field(asked.rest, 2, 6),
-                .identity = try field(asked.rest, 3, 6),
-                .role = try field(asked.rest, 4, 6),
-                .payload = try field(asked.rest, 5, 6),
-            } },
-            .auth_acl => .{ .auth_acl = .{
-                .token = try field(asked.rest, 0, 6),
-                .action = try field(asked.rest, 1, 6),
-                .resource_kind = try field(asked.rest, 2, 6),
-                .resource_id = try field(asked.rest, 3, 6),
-                .rule_id = try field(asked.rest, 4, 6),
-                .payload = try field(asked.rest, 5, 6),
-            } },
-            .auth_provider => .{ .auth_provider = .{
-                .token = try field(asked.rest, 0, 4),
-                .action = try field(asked.rest, 1, 4),
-                .provider_id = try field(asked.rest, 2, 4),
-                .payload = try field(asked.rest, 3, 4),
-            } },
-            .auth_prompt => .{ .auth_prompt = .{
-                .token = try field(asked.rest, 0, 4),
-                .project = try field(asked.rest, 1, 4),
-                .session = try field(asked.rest, 2, 4),
-                .message = try field(asked.rest, 3, 4),
-            } },
-            .auth_cancel => .{ .auth_cancel = .{
-                .token = try field(asked.rest, 0, 3),
-                .project = try field(asked.rest, 1, 3),
-                .session = try field(asked.rest, 2, 3),
-            } },
-            .auth_answer => .{ .auth_answer = .{
-                .token = try field(asked.rest, 0, 5),
-                .project = try field(asked.rest, 1, 5),
-                .session = try field(asked.rest, 2, 5),
-                .request_id = std.fmt.parseInt(u64, try field(asked.rest, 3, 5), 10) catch return error.BadArguments,
-                .decision = Answer.parse(try field(asked.rest, 4, 5)) orelse return error.BadArguments,
-            } },
-            .auth_agent_answer => .{ .auth_agent_answer = .{
-                .token = try field(asked.rest, 0, 5),
-                .project = try field(asked.rest, 1, 5),
-                .session = try field(asked.rest, 2, 5),
-                .request_id = std.fmt.parseInt(u64, try field(asked.rest, 3, 5), 10) catch return error.BadArguments,
-                .answer = try field(asked.rest, 4, 5),
-            } },
+            inline else => |verb| @unionInit(Request, @tagName(verb), try parseFields(@FieldType(Request, @tagName(verb)), asked.rest)),
         };
     }
 
@@ -891,102 +719,32 @@ pub const Request = union(Verb) {
     pub fn write(self: Request, writer: *std.Io.Writer) WriteError!void {
         try self.check();
         switch (self) {
-            .start => |one| try writer.print("start {s}\t{s}\n", .{ one.project, one.message }),
-            .adopt => |one| try writer.print("adopt {s}\t{s}\n", .{ one.project, one.session }),
-            .create => |one| try writer.print("create {s}\n", .{one.project}),
             .fork => |one| if (one.at) |at|
                 try writer.print("fork {s}\t{s}\t{d}\n", .{ one.project, one.session, at })
             else
                 try writer.print("fork {s}\t{s}\tlatest\n", .{ one.project, one.session }),
-            .review => |one| try writer.print("review {s}\t{s}\n", .{ one.project, one.session }),
-            .select => |one| try writer.print("select {s}\t{s}\t{s}\n", .{ one.project, one.session, one.payload }),
-            .undo_selection => |one| try writer.print("undo_selection {s}\t{s}\n", .{ one.project, one.session }),
-            .cancel => |one| try writer.print("cancel {s}\t{s}\n", .{ one.project, one.session }),
-            .prompt => |one| try writer.print(
-                "prompt {s}\t{s}\t{s}\n",
-                .{ one.project, one.session, one.message },
-            ),
             .read => |one| try writer.print("read {s} {d}\n", .{ one.session, one.after }),
-            .list => |one| try writer.print("list {s}\n", .{one.project}),
-            .projects => try writer.writeAll("projects\n"),
-            .watch => |one| try writer.print(
-                "watch {s}\t{s}\t{d}\n",
-                .{ one.project, one.session, one.after },
-            ),
-            .answer => |one| try writer.print("answer {s}\t{s}\t{d}\t{s}\n", .{
-                one.project,
-                one.session,
-                one.request_id,
-                @tagName(one.decision),
-            }),
-            .auth_status => try writer.writeAll("auth_status\n"),
-            .auth_local_setup => |one| try writer.print("auth_local_setup {s}\n", .{one.credentials}),
-            .auth_local_login => |one| try writer.print("auth_local_login {s}\n", .{one.credentials}),
-            .auth_oidc_setup => |one| try writer.print("auth_oidc_setup {s}\n", .{one.configuration}),
-            .auth_oidc_begin => |one| try writer.print("auth_oidc_begin {s}\n", .{one.input}),
-            .auth_oidc_exchange => |one| try writer.print("auth_oidc_exchange {s}\n", .{one.exchange}),
-            .auth_session => |one| try writer.print("auth_session {s}\n", .{one.token}),
-            .auth_logout => |one| try writer.print("auth_logout {s}\n", .{one.token}),
-            .auth_authorize => |one| try writer.print("auth_authorize {s}\t{s}\t{s}\t{s}\n", .{
-                one.token, one.resource_kind, one.resource_id, one.capability,
-            }),
-            .auth_project_create => |one| try writer.print("auth_project_create {s}\t{s}\n", .{
-                one.token, one.project_json,
-            }),
-            .auth_project_list => |one| try writer.print("auth_project_list {s}\n", .{one.token}),
-            .auth_session_create => |one| try writer.print("auth_session_create {s}\t{s}\t{s}\n", .{
-                one.token, one.project, one.placement,
-            }),
-            .auth_session_register => |one| try writer.print("auth_session_register {s}\t{s}\t{s}\n", .{
-                one.token, one.session, one.project,
-            }),
-            .auth_session_register_placed => |one| try writer.print("auth_session_register_placed {s}\t{s}\t{s}\t{s}\n", .{
-                one.token, one.session, one.project, one.placement,
-            }),
-            .auth_session_member => |one| try writer.print("auth_session_member {s}\t{s}\t{s}\t{s}\n", .{
-                one.token, one.session, one.identity, one.role,
-            }),
-            .auth_session_people => |one| try writer.print("auth_session_people {s}\t{s}\n", .{
-                one.token, one.session,
-            }),
-            .auth_session_presence => |one| try writer.print("auth_session_presence {s}\t{s}\t{s}\n", .{
-                one.token, one.action, one.session,
-            }),
-            .auth_session_host => |one| try writer.print("auth_session_host {s}\t{s}\t{s}\t{s}\t{s}\t{d}\n", .{
-                one.token, one.action, one.session, one.placement, one.host_id, one.generation,
-            }),
-            .auth_worker_event => |one| try writer.print("auth_worker_event {s}\t{s}\t{s}\t{d}\t{d}\t{s}\n", .{
-                one.token, one.session, one.host_id, one.generation, one.event_id, one.event_json,
-            }),
-            .auth_worker_read => |one| try writer.print("auth_worker_read {s}\t{s}\t{s}\t{d}\t{d}\n", .{
-                one.token, one.session, one.host_id, one.generation, one.after,
-            }),
-            .auth_worker_token => |one| try writer.print("auth_worker_token {s}\t{s}\n", .{ one.token, one.session }),
             .auth_people => |one| if (std.mem.eql(u8, one.action, "list"))
                 try writer.print("auth_people {s}\n", .{one.token})
             else
                 try writer.print("auth_people {s}\t{s}\t{s}\n", .{ one.token, one.action, one.identity }),
-            .auth_team => |one| try writer.print("auth_team {s}\t{s}\t{s}\t{s}\t{s}\t{s}\n", .{
-                one.token, one.action, one.team, one.identity, one.role, one.payload,
-            }),
-            .auth_acl => |one| try writer.print("auth_acl {s}\t{s}\t{s}\t{s}\t{s}\t{s}\n", .{
-                one.token, one.action, one.resource_kind, one.resource_id, one.rule_id, one.payload,
-            }),
-            .auth_provider => |one| try writer.print("auth_provider {s}\t{s}\t{s}\t{s}\n", .{
-                one.token, one.action, one.provider_id, one.payload,
-            }),
-            .auth_prompt => |one| try writer.print("auth_prompt {s}\t{s}\t{s}\t{s}\n", .{
-                one.token, one.project, one.session, one.message,
-            }),
-            .auth_cancel => |one| try writer.print("auth_cancel {s}\t{s}\t{s}\n", .{
-                one.token, one.project, one.session,
-            }),
-            .auth_answer => |one| try writer.print("auth_answer {s}\t{s}\t{s}\t{d}\t{s}\n", .{
-                one.token, one.project, one.session, one.request_id, @tagName(one.decision),
-            }),
-            .auth_agent_answer => |one| try writer.print("auth_agent_answer {s}\t{s}\t{s}\t{d}\t{s}\n", .{
-                one.token, one.project, one.session, one.request_id, one.answer,
-            }),
+            inline else => |payload, verb| {
+                try writer.writeAll(@tagName(verb));
+                if (@TypeOf(payload) != void) {
+                    const info = @typeInfo(@TypeOf(payload)).@"struct";
+                    inline for (info.field_names, info.field_types, 0..) |name, field_type, index| {
+                        try writer.writeByte(if (index == 0) ' ' else '\t');
+                        const value = @field(payload, name);
+                        switch (field_type) {
+                            []const u8 => try writer.writeAll(value),
+                            u64 => try writer.print("{d}", .{value}),
+                            Answer => try writer.writeAll(@tagName(value)),
+                            else => @compileError("unsupported control request field"),
+                        }
+                    }
+                }
+                try writer.writeByte('\n');
+            },
         }
     }
 };
@@ -1016,6 +774,25 @@ pub const no_verb_text = text: {
     }
     break :text built;
 };
+
+/// Ordinary v1 payloads encode fields in declaration order.
+fn parseFields(T: type, rest: []const u8) Request.ParseError!T {
+    if (T == void) return {};
+    var result: T = undefined;
+    var fields = std.mem.splitScalar(u8, rest, '\t');
+    const info = @typeInfo(T).@"struct";
+    inline for (info.field_names, info.field_types) |name, field_type| {
+        const value = fields.next() orelse return error.BadArguments;
+        @field(result, name) = switch (field_type) {
+            []const u8 => value,
+            u64 => std.fmt.parseInt(u64, value, 10) catch return error.BadArguments,
+            Answer => Answer.parse(value) orelse return error.BadArguments,
+            else => @compileError("unsupported control request field"),
+        };
+    }
+    if (fields.next() != null) return error.BadArguments;
+    return result;
+}
 
 /// Exactly `count` fields; an extra one is refused, not ignored.
 fn field(rest: []const u8, want: usize, count: usize) Request.ParseError![]const u8 {

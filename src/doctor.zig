@@ -187,8 +187,6 @@ pub const Measured = struct {
 
     device_passthrough: bool = palisade.Sandbox.expresses.device_passthrough,
 
-    git_program: ?[]const u8 = null,
-    git_probe_failure: ?[]const u8 = null,
     nix_program: ?[]const u8 = null,
     nix_probe_failure: ?[]const u8 = null,
     /// Which uids a nix build of a session gets. A range needs both a line in
@@ -422,7 +420,6 @@ fn measureHost(
     project_root: []const u8,
     m: *Measured,
 ) void {
-    m.git_program = measureProgram(arena, io, env, "git", &m.git_probe_failure);
     m.nix_program = measureProgram(arena, io, env, "nix", &m.nix_probe_failure);
     m.nix_driver = driverChoice(arena, io, env);
     m.dev_shell = measureDevShell(arena, gpa, io, env, project_root, m.nix_program != null);
@@ -1849,7 +1846,6 @@ pub fn healthy() Measured {
         .pidfd = .ok,
         .tmpfs = .ok,
         .device_passthrough = true,
-        .git_program = "/run/current-system/sw/bin/git",
         .nix_program = "/run/current-system/sw/bin/nix",
         .dev_shell = .{ .read = false },
         .container = .not_installed,
@@ -2059,7 +2055,6 @@ pub fn broken() Measured {
     m.overlayfs = .{ .absent = "the kernel answered that it does not have it" };
     m.pidfd = refused;
     m.tmpfs = refused;
-    m.git_program = null;
     m.nix_program = null;
     m.dev_shell = .{ .failed = "flake.nix does not evaluate" };
     m.container = .{ .unreachable_runtime = "the daemon is not running" };

@@ -408,6 +408,10 @@ test "a fault outlives the arena that load throws away" {
     });
     defer gpa.free(path);
     try host_env.put("PATH", path);
+    try host_env.put("NIX_REMOTE", "daemon");
+    const socket = try std.fs.path.join(gpa, &.{ dir_path, "absent-socket" });
+    defer gpa.free(socket);
+    try host_env.put("NIX_DAEMON_SOCKET_PATH", socket);
 
     var diag: ?Diagnostic = null;
     defer if (diag) |*d| d.deinit(gpa);
@@ -425,16 +429,15 @@ test "a fault outlives the arena that load throws away" {
         return error.SkipZigTest;
     } else |err| {
         if (err == error.ProgramNotFound) return error.SkipZigTest;
-        try std.testing.expectEqual(@as(anyerror, error.EvalFailed), err);
+        try std.testing.expectEqual(@as(anyerror, error.DevEnvFailed), err);
     }
 
     var line: [4096]u8 = undefined;
     const text = try std.fmt.bufPrint(&line, "{f}", .{&diag.?});
-    try std.testing.expect(std.mem.indexOf(u8, text, "evaluating the dev shell failed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "building the dev environment through the Nix daemon failed") != null);
 
-    // The flake states no dev shell, so the evaluator refused on its own. A
-    // `nix` that was never asked wrote no mark, which is what makes this a
-    // test of the evaluation and not of the program beside it.
+    // A missing socket must remain a daemon error after the load arena is freed.
+    try std.testing.expect(std.mem.indexOf(u8, text, "FileNotFound") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "this nix was asked to evaluate") == null);
     try std.testing.expectError(
         error.FileNotFound,

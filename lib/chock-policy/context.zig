@@ -81,40 +81,25 @@ fn note(out: ?*?Diagnostic, value: Diagnostic) bool {
 }
 
 pub fn parse(gpa: std.mem.Allocator, source: [:0]const u8, diag: ?*?Diagnostic) ParseError!Settings {
-    var ast = std.zig.Ast.parse(gpa, source, .{ .mode = .zon }) catch return error.OutOfMemory;
-    defer ast.deinit(gpa);
-    var zoir = try std.zig.ZonGen.generate(gpa, ast, .{ .parse_str_lits = false });
-    defer zoir.deinit(gpa);
+    var doc = try chock_zon.Document.init(gpa, source, .{ .parse_str_lits = false });
+    defer doc.deinit(gpa);
 
     var arena: std.heap.ArenaAllocator = .init(gpa);
     var arena_owned = true;
     defer if (arena_owned) arena.deinit();
 
-    if (zoir.hasCompileErrors()) {
-        var zon_diag: std.zon.parse.Diagnostics = undefined;
-        _ = std.zon.parse.fromZoir(Wire, .{
-            .arena = arena.allocator(),
-            .ast = &ast,
-            .zoir = &zoir,
-            .diagnostics = &zon_diag,
-        }) catch {};
+    if (doc.zoir.hasCompileErrors()) {
+        const zon_diag = doc.syntaxDiagnostics(Wire, arena.allocator());
         if (note(diag, .{ .file_not_zon = .{ .arena = arena, .diag = zon_diag } })) arena_owned = false;
         return error.InvalidContext;
     }
 
-    const node = try findNode(zoir, diag) orelse return .{};
+    const node = (doc.find("context") catch {
+        _ = note(diag, .not_a_struct_literal);
+        return error.InvalidContext;
+    }) orelse return .{};
     var zon_diag: std.zon.parse.Diagnostics = undefined;
-    const wire = chock_zon.fromNode(
-        Wire,
-        gpa,
-        arena.allocator(),
-        source,
-        &ast,
-        &zoir,
-        node,
-        &zon_diag,
-        .{},
-    ) catch |err| switch (err) {
+    const wire = doc.parseBlock(Wire, gpa, arena.allocator(), node, &zon_diag) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ParseZon => {
             if (note(diag, .{ .block_not_valid = .{ .arena = arena, .diag = zon_diag } })) arena_owned = false;
@@ -194,23 +179,6 @@ pub fn load(
     };
     defer gpa.free(source);
     return parse(gpa, source, diag);
-}
-
-fn findNode(zoir: std.zig.Zoir, diag: ?*?Diagnostic) ParseError!?std.zig.Zoir.Node.Index {
-    const root: std.zig.Zoir.Node.Index = .root;
-    switch (root.get(&zoir)) {
-        .struct_literal => |fields| {
-            for (fields.names, 0..) |name, index| {
-                if (std.mem.eql(u8, name.get(&zoir), "context")) return fields.vals.at(@intCast(index));
-            }
-            return null;
-        },
-        .empty_literal => return null,
-        else => {
-            _ = note(diag, .not_a_struct_literal);
-            return error.InvalidContext;
-        },
-    }
 }
 
 const testing = std.testing;

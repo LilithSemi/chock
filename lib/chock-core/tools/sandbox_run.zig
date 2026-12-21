@@ -161,8 +161,8 @@ pub fn launcherRefusal(allocator: std.mem.Allocator, name: []const u8) std.mem.A
     return std.fmt.allocPrint(
         allocator,
         "{s} starts another program, and run_command already runs one program: name that " ++
-            "program itself. Send {{\"argv\":[\"git\",\"status\",\"--short\"]}} rather than " ++
-            "{{\"argv\":[\"{s}\",\"git\",\"status\",\"--short\"]}}. There is no shell here, and no " ++
+            "program itself. Send {{\"argv\":[\"ls\",\"-l\"]}} rather than " ++
+            "{{\"argv\":[\"{s}\",\"ls\",\"-l\"]}}. There is no shell here, and no " ++
             "pipe, no redirect and no expansion, so run one program per call and read its " ++
             "output. To run a program this session built, give its path inside the project: " ++
             "{{\"argv\":[\"./zig-out/bin/tool\",\"--check\"]}} runs that file. A path outside the " ++
@@ -1010,7 +1010,7 @@ test "a shell as argv[0] is refused, and the refusal names the argv array instea
         try std.testing.expect(result.is_error);
         try std.testing.expect(std.mem.indexOf(u8, result.output, "there is no shell") != null);
         try std.testing.expect(std.mem.indexOf(u8, result.output, "argv") != null);
-        try std.testing.expect(std.mem.indexOf(u8, result.output, "\"git\",\"status\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, result.output, "\"ls\",\"-l\"") != null);
     }
 }
 
@@ -1036,7 +1036,7 @@ test "a launcher as argv[0] is refused, whatever it was going to start" {
 
         try std.testing.expect(result.is_error);
         try std.testing.expect(std.mem.indexOf(u8, result.output, launcher) != null);
-        try std.testing.expect(std.mem.indexOf(u8, result.output, "\"git\",\"status\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, result.output, "\"ls\",\"-l\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, result.output, "./zig-out/bin/tool") != null);
     }
 }

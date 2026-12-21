@@ -77,34 +77,6 @@ pub fn nixActionsInto(
     };
 }
 
-pub const nix_opaque_action = nix_action_prefix ++ ".build.opaque";
-
-pub const nix_mirrors_prefix = nix_action_prefix ++ ".build.mirrors";
-
-pub const max_site_bytes = 64;
-
-const digest_bytes = 64;
-
-pub const max_mirror_action_bytes =
-    nix_mirrors_prefix.len + 1 + max_site_bytes + 1 + digest_bytes;
-
-pub fn mirrorActionInto(buffer: []u8, site: []const u8, digest: []const u8) ?[]const u8 {
-    if (buffer.len < max_mirror_action_bytes) return null;
-    if (site.len == 0 or site.len > max_site_bytes) return null;
-    for (site) |character| {
-        if (!std.ascii.isAlphanumeric(character)) return null;
-    }
-    if (digest.len != digest_bytes) return null;
-    for (digest) |character| {
-        if (!std.ascii.isHex(character) or std.ascii.isUpper(character)) return null;
-    }
-    return std.fmt.bufPrint(
-        buffer,
-        nix_mirrors_prefix ++ ".{s}.{s}",
-        .{ site, digest },
-    ) catch null;
-}
-
 fn portedActionInto(
     buffer: []u8,
     prefix: []const u8,
@@ -795,25 +767,6 @@ test "known limitation: a host under a build or eval top level domain shares a p
     const longer = nixActionsInto(&scoped, &either, .build, "example.build", 443).?;
     const shorter = nixActionsInto(&other, &spare, .build, "example", 443).?;
     try testing.expect(!std.mem.eql(u8, longer.phase, shorter.phase));
-}
-
-test "a mirror set is named by its site and the hash of that site's list" {
-    var buffer: [max_mirror_action_bytes]u8 = undefined;
-    const digest = @as([64]u8, @splat('a'));
-
-    try testing.expectEqualStrings(
-        "nix.net.build.mirrors.gnu." ++ digest,
-        mirrorActionInto(&buffer, "gnu", &digest).?,
-    );
-
-    try testing.expect(mirrorActionInto(&buffer, "gnu.evil", &digest) == null);
-    try testing.expect(mirrorActionInto(&buffer, "", &digest) == null);
-    try testing.expect(mirrorActionInto(&buffer, "gnu", &@as([63]u8, @splat('a'))) == null);
-    try testing.expect(mirrorActionInto(&buffer, "gnu", &@as([64]u8, @splat('A'))) == null);
-    try testing.expect(mirrorActionInto(&buffer, "gnu", &@as([64]u8, @splat('z'))) == null);
-
-    var small: [8]u8 = undefined;
-    try testing.expect(mirrorActionInto(&small, "gnu", &digest) == null);
 }
 
 test "a host name becomes an action whose labels run the other way" {

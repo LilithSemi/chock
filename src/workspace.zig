@@ -381,12 +381,11 @@ pub fn pruneWorktrees(
     if (!is_repository) return;
 
     _ = chock_workspace.git.pruneWorktrees(arena, io, env, project_root, null) catch |err| {
-        tty.print(.err, prune_hint, .{ project_root, @errorName(err), project_root });
+        tty.print(.err, prune_hint, .{ project_root, @errorName(err) });
     };
 }
 
-const prune_hint = "chock workspace: the worktree records in {s} could not be pruned ({s}). " ++
-    "Run: git -C {s} worktree prune\n";
+const prune_hint = "chock workspace: the worktree records in {s} could not be pruned ({s}).\n";
 
 const ParseError = error{ HelpWanted, BadArguments };
 
@@ -932,9 +931,7 @@ pub fn selectWorkspace(
         return Exit.usage.code();
     }
 
-    // The selection is built in an index of its own, held in memory. An index
-    // file would need a git process to write it, and that process runs the
-    // filters and the hooks the repository's own configuration names.
+    // Build the selection in an index of its own, held in memory.
     const base_tree = ziggit.peel(arena, &repo, base, .tree) catch |err| {
         sayGitReviewFault(gpa, session_id, "the base commit could not be read", err, &diag);
         return Exit.faulted.code();
@@ -1252,26 +1249,6 @@ fn sayRefFault(command: []const u8, ref: []const u8, err: anyerror, diag: ?chock
     } else {
         tty.print(.err, "chock workspace {s}: {s} could not be read: {s}\n", .{ command, ref, @errorName(err) });
     }
-}
-
-fn selectionGit(
-    arena: std.mem.Allocator,
-    io: std.Io,
-    env: *const std.process.Environ.Map,
-    project_root: []const u8,
-    argv: []const []const u8,
-) ![]const u8 {
-    var output = try chock_workspace.git.run(arena, io, env, project_root, argv, null);
-    defer output.deinit(arena);
-    const code = switch (output.term) {
-        .exited => |one| one,
-        else => return error.GitDidNotExit,
-    };
-    if (code != 0) {
-        tty.print(.err, "chock workspace select: Git refused the selection: {s}", .{output.stderr});
-        return error.GitFailed;
-    }
-    return arena.dupe(u8, std.mem.trimEnd(u8, output.stdout, "\n"));
 }
 
 fn recordSelection(
